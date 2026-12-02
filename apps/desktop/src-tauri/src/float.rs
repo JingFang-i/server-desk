@@ -290,20 +290,33 @@ pub fn hide_float_window(app: AppHandle) {
     }
 }
 
-/// 唤起主窗口（悬浮窗 ↗ / 托盘「打开主界面」），可指定落地页。
-///
-/// 主窗口可能被关闭（只是 hide，进程还在）或最小化：
-/// `unminimize` 必须在 `show` 之前，否则 macOS 上只调 `show` 不会还原最小化的窗口。
+/// 唤起主窗口（悬浮窗或托盘「打开主界面」），可指定落地页。
 #[tauri::command]
 pub fn show_main_window(app: AppHandle, page: Option<String>) -> Result<(), String> {
     let main = app
         .get_webview_window("main")
         .ok_or_else(|| "主窗口不存在".to_string())?;
-    let _ = main.unminimize();
-    let _ = main.show();
-    let _ = main.set_focus();
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::GtkWindowExt;
+
+        let window = main.clone();
+        on_main(&app, move || {
+            // GTK 的显示和取消最小化是异步的，连续调用 set_focus 可能错过。
+            window.gtk_window().map_err(|e| e.to_string())?.present();
+            Ok::<_, String>(())
+        })??;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS 必须先还原最小化的窗口，再显示和聚焦。
+        main.unminimize().map_err(|e| e.to_string())?;
+        main.show().map_err(|e| e.to_string())?;
+        main.set_focus().map_err(|e| e.to_string())?;
+    }
     if let Some(page) = page.filter(|p| !p.is_empty()) {
-        let _ = app.emit("navigate", page);
+        app.emit_to(main.label(), "navigate", page)
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

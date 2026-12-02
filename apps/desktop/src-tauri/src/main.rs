@@ -23,7 +23,9 @@ mod vault;
 
 #[cfg(target_os = "macos")]
 use tauri::menu::SubmenuBuilder;
-use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
+#[cfg(not(target_os = "macos"))]
+use tauri::menu::PredefinedMenuItem;
+use tauri::menu::{MenuBuilder, MenuItem};
 use state::AppState;
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,10 +124,8 @@ fn main() {
                 true,
                 if cfg!(target_os = "macos") { Some("Cmd+L") } else { Some("Ctrl+L") },
             )?;
-            let quit_item = PredefinedMenuItem::quit(app, None)?;
-            let sep_item = PredefinedMenuItem::separator(app)?;
             #[cfg(target_os = "macos")]
-            let menu = {
+            {
                 let sub = SubmenuBuilder::new(app, "ServerDesk")
                     .about(None)
                     .separator()
@@ -135,13 +135,18 @@ fn main() {
                     .separator()
                     .quit()
                     .build()?;
-                MenuBuilder::new(app).item(&sub).build()?
-            };
+                app.set_menu(MenuBuilder::new(app).item(&sub).build()?)?;
+            }
             #[cfg(not(target_os = "macos"))]
-            let menu = MenuBuilder::new(app)
-                .items(&[&check_item, &lock_item, &sep_item, &quit_item])
-                .build()?;
-            app.set_menu(menu.clone())?;
+            if let Some(main) = app.get_webview_window("main") {
+                // 应用级菜单会被后续创建的悬浮窗继承，占用它的绘制区域。
+                let quit_item = PredefinedMenuItem::quit(app, None)?;
+                let sep_item = PredefinedMenuItem::separator(app)?;
+                let menu = MenuBuilder::new(app)
+                    .items(&[&check_item, &lock_item, &sep_item, &quit_item])
+                    .build()?;
+                main.set_menu(menu)?;
+            }
             app.on_menu_event(move |handle, event| {
                 let _ = match event.id().as_ref() {
                     "menu-check-update" => handle.emit("menu-check-update", ()),

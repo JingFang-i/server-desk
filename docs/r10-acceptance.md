@@ -159,8 +159,9 @@ notify_test | ok | auth=granted focused=true channel=native delay=Some(5.0) acce
 - **关闭主窗口 = 收起来，不退出**：`CloseRequested` → `prevent_close()` + `hide()`。
 - **菜单栏托盘**（`tauri` 的 `tray-icon` feature）：打开主界面 / 显示 AI 活动悬浮窗 /
   隐藏 AI 活动悬浮窗 / 退出 ServerDesk。**真正退出只有这里（以及 Cmd+Q）**。
-- **悬浮窗内**：审批徽标点开 → `show_main_window("approvals")`（unminimize → show → focus，
-  并广播 `navigate`）落到审批中心；点某条记录就地展开该次调用的命令内容。
+- **悬浮窗内**：点击待审批文字或角标，唤起主窗口并进入审批中心，收起主窗口已有的审批通知卡片。
+  点某条记录可就地展开该次调用的命令内容。
+- Linux 和 Windows 的原生窗口菜单仅挂载在主窗口。悬浮窗仍支持右键菜单。
 - 主界面原来的右下角活动面板（`ActivityWidget.vue`）已删除，`App.vue` 也不再订阅活动事件。
 - **鹈鹕悬浮窗**（168×118，内联 SVG）
   - 车轮、牙盘/曲柄、脚踏板、鹈鹕的两只脚**同一周期顺时针转**（1.3s；有调用在执行时 0.65s）
@@ -173,7 +174,7 @@ notify_test | ok | auth=granted focused=true channel=native delay=Some(5.0) acce
     同时车尾出现速度线、车身带一圈蓝色辉光；移出即恢复。纯 CSS，无 JS 定时器
   - 左键点鹈鹕，播放一声实录叫声并张嘴。接电话时也可以点击。连续点击会从头播放同一段录音。
   - 空白区和车身可拖动窗口，右键打开原生菜单。
-  - 右上角红色数字角标 = 待审批数，点它直接进审批中心
+  - 右上角红色数字角标显示待审批数。
   - 点击「活动记录」可在固定尺寸的悬浮窗内查看近期记录和展开详情，按 Esc 返回鹈鹕画面。
 - 右键菜单走原生 `Menu::popup`（需要 enable `tauri` 的 `unstable` feature 才能 `Manager::get_window`
   取到 `Window`），选项通过 `float-menu` 事件回到前端处理（前端掌握形态与持久化状态）。
@@ -184,7 +185,9 @@ notify_test | ok | auth=granted focused=true channel=native delay=Some(5.0) acce
   应用版截取 2.76 至 3.16 秒，转为单声道并调整首尾和音量。
 
 **交互验收**：依次加入两条待审批，先处理一条，确认鹈鹕仍接电话。清空最后一条后检查车轮恢复转动。
-骑行和停车时分别点击鹈鹕，确认每次播放一声，审批角标仍能打开审批中心。
+骑行和停车时分别点击鹈鹕，确认每次播放一声。在 Linux AppImage 和 Windows 打包版确认鹈鹕完整可见，
+悬浮窗无原生菜单栏，右键能打开操作菜单。让主窗口弹出审批通知后，分别在主窗口可见、最小化和关闭到托盘时
+点击悬浮窗的待审批文字或角标，确认主窗口进入审批中心、已有通知卡片收起，待审批项仍可处理。
 
 **两个 macOS 坑（都实际踩到过）**：
 

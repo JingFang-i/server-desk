@@ -4880,6 +4880,7 @@ dependencies = [
  "base64 0.22.1",
  "block2",
  "chrono",
+ "gtk",
  "keyring",
  "objc2",
  "rand 0.8.8",

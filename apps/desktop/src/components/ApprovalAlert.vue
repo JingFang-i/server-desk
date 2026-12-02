@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { h, onMounted, onUnmounted, shallowRef } from "vue";
+import { h, onMounted, onUnmounted, shallowRef, watch } from "vue";
 import { NButton, useNotification } from "naive-ui";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, type ApprovalReview, type PendingApproval } from "../api";
@@ -18,6 +18,10 @@ const props = defineProps<{ /** 当前页面：已在审批中心时不再弹卡
 const emit = defineEmits<{ (e: "count", n: number): void; (e: "open"): void }>();
 
 const notification = useNotification();
+watch(() => props.currentPage, (page) => {
+  if (page === "approvals") notification.destroyAll();
+});
+
 const POLL_MS = 3000;
 const REMIND_MS = 30000;
 
@@ -58,11 +62,10 @@ function alertOnce(item: PendingApproval) {
   // 不再弹应用内通知卡遮挡视线（系统通知不受影响，后台场景仍有）。
   playApprovalChime(true);
   if (props.currentPage === "approvals") return;
-  // 接住通知句柄：点击「去审批中心」时立即销毁，而不是等 10s duration 自然过期
   const renderNote = (note: ApprovalReview | null) => note
     ? h(ApprovalReviewNote, { note })
     : null;
-  const n = notification.warning({
+  notification.warning({
     title: "AI 操作待审批",
     duration: 10000,
     keepAliveOnHover: true,
@@ -84,10 +87,7 @@ function alertOnce(item: PendingApproval) {
           {
             size: "tiny",
             type: "primary",
-            onClick: () => {
-              n.destroy();
-              emit("open");
-            },
+            onClick: () => emit("open"),
           },
           { default: () => "去审批中心" }
         ),

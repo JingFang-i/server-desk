@@ -13,7 +13,7 @@ import { useActivityStore, type ActivityItem } from "./stores/activity";
  *   脚在踏板上靠反向旋转保持水平 —— 这样才像在踩车，而不是脚跟着乱甩
  * - 车轮下方是「路面」：滚动显示活动，有待审批时固定显示待处理数量
  * - 点鹈鹕播放叫声；右键打开原生菜单，空白区域可拖动窗口
- * - 右上角红色数字角标 = 待审批数，点它直接进审批中心
+ * - 待审批文字和右上角数字都能打开审批中心
  */
 const activity = useActivityStore();
 const historyOpen = ref(false);
@@ -66,7 +66,7 @@ function openApp() {
   void api.showMainWindow().catch(() => {});
 }
 
-/** 审批角标：点它直接落到主界面的审批中心 */
+/** 打开主界面的审批中心 */
 function openApprovals() {
   void api.showMainWindow("approvals").catch(() => {});
 }
@@ -164,7 +164,7 @@ onUnmounted(() => {
         <i /><i /><i />
       </span>
       <div class="bike-stage">
-        <svg class="bike" viewBox="0 0 180 98" fill="none" aria-hidden="true">
+        <svg class="bike" width="180" height="98" viewBox="0 0 180 98" fill="none" aria-hidden="true">
           <!-- 后轮 -->
           <g class="wheel" style="transform-box: view-box; transform-origin: 46px 76px">
             <circle cx="46" cy="76" r="20" stroke="#e8e8f0" stroke-width="2.6" />
@@ -257,7 +257,10 @@ onUnmounted(() => {
 
       <!-- 骑行时滚动，接电话时固定显示审批数量。 -->
       <div class="road">
-        <span>{{ marqueeText }}</span>
+        <button v-if="answering" type="button" title="打开审批中心" @click.stop="openApprovals">
+          {{ marqueeText }}
+        </button>
+        <span v-else>{{ marqueeText }}</span>
       </div>
 
       <button
@@ -581,15 +584,21 @@ onUnmounted(() => {
   visibility: hidden;
 }
 
-.is-answering .road span {
+.road button {
+  pointer-events: auto;
+  display: block;
   width: 100%;
+  height: 100%;
   padding: 0 4px;
+  border: 0;
+  background: transparent;
   color: #f5c279;
-  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
-  animation: none;
-  transform: translateY(-50%);
+  cursor: pointer;
 }
 
 @media (prefers-reduced-motion: reduce) {
