@@ -59,7 +59,8 @@
 
 可选开启 **AI 智能审查**（`review/` 模块）：AI 的命令在静态判定后再交给一个你配置的
 LLM 做语义审查（放行 / 转人工 / 建议拒绝），结论**只能收紧、永不放宽**；
-支持本地 Ollama 零出网，命令文本脱敏后才发送，审查记录全量落库。
+支持 OpenAI Chat Completions 与 Anthropic Messages 两种协议（本地 Ollama 零出网），
+命令文本脱敏后才发送，审查记录全量落库。
 详见 [docs/r8-ai-review-design.md](docs/r8-ai-review-design.md)。
 
 ## 🚀 快速开始（开发模式）

@@ -201,7 +201,7 @@ export interface McpInfo {
 
 // ---------- AI 智能审查（R8） ----------
 
-export type ReviewProtocol = "openaicompat";
+export type ReviewProtocol = "openaicompat" | "anthropic";
 export type ReviewFailurePolicy = "escalate" | "allow" | "block";
 export type ReviewDenyMode = "escalate" | "reject";
 

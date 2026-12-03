@@ -142,9 +142,14 @@ pub struct Reviewer {
 
 ### 3.2 LLM 客户端
 
-V1 只做 **OpenAI 兼容** `POST {base_url}/chat/completions`（DeepSeek / Kimi / GLM / 硅基流动 / OpenAI / Ollama / LM Studio 全部兼容）。Anthropic `messages` 放 Phase 2。
+支持两种协议，由 `ReviewConfig.protocol` 选择（设置页「协议」下拉）：
 
-请求要点：
+- **OpenAI 兼容**：`POST {base_url}/chat/completions`，`Authorization: Bearer`（DeepSeek / Kimi / GLM / 硅基流动 / OpenAI / Ollama / LM Studio 全部兼容）。
+- **Anthropic Messages**：`POST {base_url}/v1/messages`（BaseUrl 已带 `/v1` 时不再重复拼接），`x-api-key` + `anthropic-version: 2023-06-01` 头（Claude 官方 API 及 Anthropic 兼容网关）。
+
+两种协议均要求 JSON 输出，由提示词约束 + `verdict` 解析器全文扫描兜底；安全限制（https/回环 http、无凭据查询参数、64KB 响应上限、禁重定向）对两者一致。
+
+OpenAI 兼容请求要点：
 
 ```jsonc
 {
@@ -156,10 +161,23 @@ V1 只做 **OpenAI 兼容** `POST {base_url}/chat/completions`（DeepSeek / Kimi
 }
 ```
 
+Anthropic Messages 请求要点（无 `response_format`；`system` 为独立顶层字段）：
+
+```jsonc
+{
+  "model": "<用户配置>",
+  "temperature": 0,
+  "max_tokens": 120,
+  "system": SYSTEM,
+  "messages": [ { "role": "user", "content": payload } ]
+}
+```
+
 - 超时：默认 4000ms（可配 1000–15000），`connect_timeout` 1500ms。
 - 429/5xx：**不重试**（关键路径上等不起），直接走失败策略并计入熔断。
 - 响应超限：读 body 上限 64KB，防供应商返回异常大包。
-- `usage` 里的 token 数落库，用于成本观测。
+- `usage` 里的 token 数落库（OpenAI：`prompt_tokens`/`completion_tokens`；Anthropic：`input_tokens`/`output_tokens`），用于成本观测。
+- Anthropic 响应解析：拼接 `content` 数组中的 `text` 块（跳过 `thinking` 块），字符串形态回退兼容。
 
 ### 3.3 输入序列化与出网隐私（红线相关）
 
@@ -226,7 +244,7 @@ pub struct ReviewConfig {
     pub enabled: bool,
     pub base_url: String,        // 例：https://api.deepseek.com/v1
     pub model: String,           // 例：deepseek-chat
-    pub protocol: Protocol,      // OpenAiCompat（V1）
+    pub protocol: Protocol,      // OpenAiCompat | Anthropic
     pub timeout_ms: u32,         // 默认 4000
     pub max_input_bytes: usize,  // 默认 8192
     pub failure_policy: FailurePolicy, // escalate | allow | block
