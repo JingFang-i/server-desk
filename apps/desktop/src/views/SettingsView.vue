@@ -15,7 +15,7 @@ import {
 } from "naive-ui";
 import { getVersion } from "@tauri-apps/api/app";
 import UpdatePrompt from "../components/UpdatePrompt.vue";
-import { api, type GuardInfo, type GuardRules, type McpInfo, type ReviewConfig, type ReviewEntry, type ReviewInfo, type ReviewTestResult, type VaultStatus } from "../api";
+import { api, type GuardInfo, type GuardRules, type McpInfo, type ReviewConfig, type ReviewEntry, type ReviewInfo, type ReviewProtocol, type ReviewTestResult, type VaultStatus } from "../api";
 import { CHIME_OPTIONS, currentChime, alertAudioState, ensureAudio, setChime } from "../alert";
 import { notifyPermission, notifyPermissionState } from "../notifyStatus";
 import { useServersStore } from "../stores/servers";
@@ -147,6 +147,7 @@ async function testNotification() {
 // ---------- AI 智能审查（R8） ----------
 const rv = ref<ReviewInfo | null>(null);
 const rvEnabled = ref(false);
+const rvProtocol = ref<ReviewProtocol>("openaicompat");
 const rvBaseUrl = ref("");
 const rvModel = ref("");
 const rvKeyInput = ref("");
@@ -160,7 +161,7 @@ const rvTesting = ref(false);
 const rvTestResult = ref<ReviewTestResult | null>(null);
 const rvRecent = ref<ReviewEntry[]>([]);
 
-const providerPresets = [
+const providerPresets: { label: string; baseUrl: string; model: string; protocol?: ReviewProtocol }[] = [
   { label: "本地 Ollama（零出网）", baseUrl: "http://127.0.0.1:11434/v1", model: "openbmb/minicpm5-2b:latest" },
   { label: "LM Studio（零出网）", baseUrl: "http://127.0.0.1:1234/v1", model: "" },
   { label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
@@ -168,15 +169,21 @@ const providerPresets = [
   { label: "智谱 GLM", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
   { label: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "deepseek-ai/DeepSeek-V3" },
   { label: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { label: "Anthropic Claude", baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-5", protocol: "anthropic" },
   { label: "自定义", baseUrl: "", model: "" },
 ];
 const presetOptions = providerPresets.map((p) => ({ label: p.label, value: p.label }));
+const protocolOptions = [
+  { label: "OpenAI Chat Completions", value: "openaicompat" },
+  { label: "Anthropic Messages", value: "anthropic" },
+];
 
 function applyPreset(label: string) {
   const p = providerPresets.find((x) => x.label === label);
   if (!p) return;
   if (p.baseUrl) rvBaseUrl.value = p.baseUrl;
   if (p.model) rvModel.value = p.model;
+  if (p.protocol) rvProtocol.value = p.protocol;
 }
 
 const failurePolicyOptions = [
@@ -200,6 +207,7 @@ async function loadReview() {
   try {
     rv.value = await api.aiReviewInfo();
     rvEnabled.value = rv.value.enabled;
+    rvProtocol.value = rv.value.protocol;
     rvBaseUrl.value = rv.value.baseUrl;
     rvModel.value = rv.value.model;
     rvTimeoutMs.value = rv.value.timeoutMs;
@@ -220,7 +228,7 @@ async function saveReview() {
       enabled: rvEnabled.value,
       baseUrl: rvBaseUrl.value,
       model: rvModel.value,
-      protocol: "openaicompat",
+      protocol: rvProtocol.value,
       timeoutMs: rvTimeoutMs.value,
       maxInputBytes: rv.value?.maxInputBytes ?? 8192,
       maxTokens: rvMaxTokens.value,
@@ -696,10 +704,23 @@ async function copy(text: string, label: string) {
       </div>
       <div class="row">
         <div class="label">
-          <div>BaseUrl</div>
-          <div class="desc">OpenAI 兼容地址；本机服务可用 http://127.0.0.1</div>
+          <div>协议</div>
+          <div class="desc">决定请求格式与端点拼接；预设「Anthropic Claude」会自动选中</div>
         </div>
-        <n-input v-model:value="rvBaseUrl" placeholder="https://api.deepseek.com/v1" style="width: 340px" />
+        <n-select v-model:value="rvProtocol" :options="protocolOptions" style="width: 340px" />
+      </div>
+      <div class="row">
+        <div class="label">
+          <div>BaseUrl</div>
+          <div class="desc">
+            服务根地址，按协议拼接端点：OpenAI → {base}/chat/completions；Anthropic → {base}/v1/messages。本机服务可用 http://127.0.0.1
+          </div>
+        </div>
+        <n-input
+          v-model:value="rvBaseUrl"
+          :placeholder="rvProtocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.deepseek.com/v1'"
+          style="width: 340px"
+        />
       </div>
       <div class="row">
         <div class="label">
@@ -719,7 +740,7 @@ async function copy(text: string, label: string) {
       <div class="row">
         <div class="label">
           <div>模型名称</div>
-          <div class="desc">需兼容 OpenAI chat/completions 协议</div>
+          <div class="desc">需兼容所选协议（OpenAI chat/completions 或 Anthropic messages）</div>
         </div>
         <n-input v-model:value="rvModel" placeholder="openbmb/minicpm5-2b:latest" style="width: 340px" />
       </div>

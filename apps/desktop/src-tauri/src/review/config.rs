@@ -17,12 +17,16 @@ use serde::{Deserialize, Serialize};
 pub const META_CONFIG: &str = "ai_review_config";
 pub const META_KEY_BLOB: &str = "ai_review_key_blob";
 
-/// 通信协议。V1 只实现 OpenAI 兼容（DeepSeek / Kimi / GLM / 硅基流动 /
-/// OpenAI / Ollama / LM Studio 均兼容）；Anthropic 预留 Phase 2。
+/// 通信协议。两种均为单轮、提示词约束 JSON 输出（verdict 解析器容错扫描全文）：
+/// - `OpenAiCompat`：`POST {base_url}/chat/completions`（DeepSeek / Kimi / GLM /
+///   硅基流动 / OpenAI / Ollama / LM Studio 均兼容）；
+/// - `Anthropic`：`POST {base_url}/v1/messages`（Anthropic Messages 协议，
+///   `x-api-key` + `anthropic-version` 头，无 `response_format`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     OpenAiCompat,
+    Anthropic,
 }
 
 impl Default for Protocol {
@@ -185,10 +189,18 @@ impl ReviewConfig {
         {
             return Err("BaseUrl 必须是服务地址，不能携带凭据、查询参数或片段".into());
         }
+        // Anthropic 约定 BaseUrl 不带 /v1（如 https://api.anthropic.com），
+        // 但用户沿用 OpenAI 习惯多写一层 /v1 时避免拼出 /v1/v1/messages。
+        let ends_with_v1 = url.path().trim_end_matches('/').ends_with("/v1");
+        let suffix: &[&str] = match self.protocol {
+            Protocol::OpenAiCompat => &["chat", "completions"],
+            Protocol::Anthropic if ends_with_v1 => &["messages"],
+            Protocol::Anthropic => &["v1", "messages"],
+        };
         url.path_segments_mut()
             .map_err(|_| "BaseUrl 路径无效".to_string())?
             .pop_if_empty()
-            .extend(["chat", "completions"]);
+            .extend(suffix);
         Ok(url)
     }
 
@@ -345,10 +357,26 @@ mod tests {
         let mut c = ReviewConfig::default();
         c.failure_policy = FailurePolicy::Block;
         c.deny_mode = DenyMode::Reject;
-        c.protocol = Protocol::OpenAiCompat;
+        c.protocol = Protocol::Anthropic;
         let json = serde_json::to_string(&c).unwrap();
         let back: ReviewConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn protocol_serializes_as_expected_wire_names() {
+        let wire = |p: Protocol| {
+            serde_json::to_value(ReviewConfig { protocol: p, ..ReviewConfig::default() })
+                .unwrap()["protocol"]
+                .clone()
+        };
+        assert_eq!(wire(Protocol::OpenAiCompat), "openaicompat");
+        assert_eq!(wire(Protocol::Anthropic), "anthropic");
+        // 旧存量配置无 protocol 字段 → 默认 OpenAI 兼容，升级后行为不变
+        let legacy: ReviewConfig =
+            serde_json::from_str(r#"{"enabled":true,"base_url":"https://x.invalid/v1","model":"m"}"#)
+                .unwrap();
+        assert_eq!(legacy.protocol, Protocol::OpenAiCompat);
     }
 
     #[test]
@@ -424,6 +452,24 @@ mod tests {
         }
         c.base_url = "http://[::1]:11434/v1/".into();
         assert_eq!(c.endpoint().unwrap().path(), "/v1/chat/completions");
+    }
+
+    #[test]
+    fn endpoint_appends_anthropic_messages_path() {
+        let mut c = ReviewConfig::default();
+        c.protocol = Protocol::Anthropic;
+        c.base_url = "https://api.anthropic.com".into();
+        assert_eq!(c.endpoint().unwrap().path(), "/v1/messages");
+        // 用户沿用 OpenAI 习惯多写一层 /v1 时，避免拼出 /v1/v1/messages
+        c.base_url = "https://api.anthropic.com/v1".into();
+        assert_eq!(c.endpoint().unwrap().path(), "/v1/messages");
+        c.base_url = "https://gateway.example.com/anthropic/v1/".into();
+        assert_eq!(c.endpoint().unwrap().path(), "/anthropic/v1/messages");
+        // http 限制与 OpenAI 协议一致：仅回环放行
+        c.base_url = "http://127.0.0.1:8082".into();
+        assert!(c.endpoint().is_ok());
+        c.base_url = "http://proxy.example.com".into();
+        assert!(c.endpoint().is_err());
     }
 
     #[test]
