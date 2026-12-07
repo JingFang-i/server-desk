@@ -1,7 +1,9 @@
-//! OpenAI 兼容 `/chat/completions` 客户端（最小实现）。
+//! 审查模型客户端（最小实现），按配置协议二选一：
+//! - OpenAI 兼容 `/chat/completions`（含 `response_format` 不支持时自动退化重试一次）；
+//! - Anthropic Messages `/v1/messages`（`x-api-key` + `anthropic-version` 头，
+//!   无 `response_format`，JSON 输出由提示词约束）。
 //!
 //! R8.1 只承载「测试连接」；R8.3 在其上叠加审查 prompt、JSON 解析容错。
-//! 「`response_format` 不支持时自动退化重试一次」的语义在这里实现。
 //!
 //! 失败语义（关键路径约定）：**不重试** 429/5xx 与网络错误——审查插在每条
 //! AI 命令的关键路径上，等不起退避；失败直接上抛，由失败策略
@@ -23,9 +25,8 @@ pub struct ChatOutcome {
     pub tokens_out: u32,
 }
 
-/// 单轮 chat 调用，要求 JSON 输出。
-/// 供应商不支持 `response_format`（HTTP 400）时自动去掉该字段重试一次；
-/// 错误仅返回状态或通用说明，避免第三方错误正文携带凭据。
+/// 单轮 chat 调用，要求 JSON 输出。按配置的协议分发；错误仅返回状态或
+/// 通用说明，避免第三方错误正文携带凭据。
 pub async fn chat_json(
     http: &reqwest::Client,
     cfg: &ReviewConfig,
@@ -34,9 +35,26 @@ pub async fn chat_json(
     user: &str,
     deadline: Instant,
 ) -> Result<ChatOutcome, String> {
-    debug_assert!(matches!(cfg.protocol, Protocol::OpenAiCompat));
-    let url = cfg.endpoint()?;
+    match cfg.protocol {
+        Protocol::OpenAiCompat => {
+            chat_json_openai(http, cfg, api_key, system, user, deadline).await
+        }
+        Protocol::Anthropic => {
+            chat_json_anthropic(http, cfg, api_key, system, user, deadline).await
+        }
+    }
+}
 
+/// OpenAI 兼容：供应商不支持 `response_format`（HTTP 400）时自动去掉该字段重试一次。
+async fn chat_json_openai(
+    http: &reqwest::Client,
+    cfg: &ReviewConfig,
+    api_key: Option<&str>,
+    system: &str,
+    user: &str,
+    deadline: Instant,
+) -> Result<ChatOutcome, String> {
+    let url = cfg.endpoint()?;
     let started = Instant::now();
     for with_response_format in [true, false] {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -59,17 +77,7 @@ pub async fn chat_json(
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);
         }
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                // 网络/超时：换 response_format 也没用，直接失败
-                return Err(format!(
-                    "请求失败（timeout={}ms）：{}",
-                    cfg.timeout_ms,
-                    if e.is_timeout() { "超时" } else { "无法连接审查服务或发送请求" }
-                ));
-            }
-        };
+        let resp = send(req, cfg).await?;
         let status = resp.status();
         if status.as_u16() == 400 && with_response_format {
             continue;
@@ -82,6 +90,63 @@ pub async fn chat_json(
         return parse_ok(text, started.elapsed().as_millis() as u64);
     }
     Err("审查服务未返回有效响应".into())
+}
+
+/// Anthropic Messages：`system` 独立字段 + 单条 user 消息；鉴权用
+/// `x-api-key`，必须带 `anthropic-version`。无 `response_format` 可重试。
+async fn chat_json_anthropic(
+    http: &reqwest::Client,
+    cfg: &ReviewConfig,
+    api_key: Option<&str>,
+    system: &str,
+    user: &str,
+    deadline: Instant,
+) -> Result<ChatOutcome, String> {
+    let url = cfg.endpoint()?;
+    let started = Instant::now();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("审查请求超时".into());
+    }
+    let body = json!({
+        "model": cfg.model,
+        "temperature": 0,
+        "max_tokens": cfg.max_tokens,
+        "system": system,
+        "messages": [
+            { "role": "user", "content": user },
+        ],
+    });
+    let mut req = http
+        .post(url.clone())
+        .timeout(remaining)
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .json(&body);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.header("x-api-key", key);
+    }
+    let resp = send(req, cfg).await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("审查服务返回 HTTP {}", status.as_u16()));
+    }
+    let body = read_response(resp).await?;
+    let text = std::str::from_utf8(&body).map_err(|_| "审查响应编码无效".to_string())?;
+    parse_anthropic_ok(text, started.elapsed().as_millis() as u64)
+}
+
+/// Anthropic Messages 必需的版本头（当前通用稳定版本）。
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+async fn send(req: reqwest::RequestBuilder, cfg: &ReviewConfig) -> Result<reqwest::Response, String> {
+    req.send().await.map_err(|e| {
+        // 网络/超时：协议与请求体调整都救不了，直接失败
+        format!(
+            "请求失败（timeout={}ms）：{}",
+            cfg.timeout_ms,
+            if e.is_timeout() { "超时" } else { "无法连接审查服务或发送请求" }
+        )
+    })
 }
 
 /// 先遮盖本次请求的已知凭据，再复用通用脱敏。
@@ -150,6 +215,50 @@ fn parse_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String> {
     })
 }
 
+/// 解析 Anthropic Messages 成功响应：拼接 `content` 里的 text 块 + model + usage。
+///
+/// - `content` 是块数组（`{"type":"text","text":...}`），思维链块（`thinking`）跳过；
+/// - 部分 Anthropic 兼容网关直接返回字符串，做回退兼容；
+/// - usage 字段名与 OpenAI 不同：`input_tokens` / `output_tokens`。
+fn parse_anthropic_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String> {
+    let v: Value =
+        serde_json::from_str(text).map_err(|_| "响应不是合法 JSON".to_string())?;
+    let content = match v.get("content") {
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| {
+                let is_text = b.get("type").and_then(Value::as_str) == Some("text");
+                let text = b.get("text").and_then(Value::as_str).unwrap_or_default();
+                (is_text && !text.trim().is_empty()).then_some(text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+        _ => String::new(),
+    };
+    if content.trim().is_empty() {
+        return Err("模型输出为空（可能被 max_tokens 截断，可调大输出预算）".to_string());
+    }
+    let model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let tokens = |pointer: &str| {
+        v.pointer(pointer)
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32
+    };
+    Ok(ChatOutcome {
+        content,
+        model,
+        latency_ms,
+        tokens_in: tokens("/usage/input_tokens"),
+        tokens_out: tokens("/usage/output_tokens"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +301,37 @@ mod tests {
             1,
         ).unwrap();
         assert_eq!(out.content, "结论");
+    }
+
+    #[test]
+    fn parse_anthropic_ok_joins_text_blocks_and_usage() {
+        let raw = r#"{
+            "model": "claude-sonnet-4-5",
+            "content": [
+                { "type": "thinking", "thinking": "先看风险等级", "text": "" },
+                { "type": "text", "text": "{\"verdict\":" },
+                { "type": "text", "text": "\"allow\"}" }
+            ],
+            "usage": { "input_tokens": 512, "output_tokens": 48 }
+        }"#;
+        let out = parse_anthropic_ok(raw, 77).unwrap();
+        assert_eq!(out.content, "{\"verdict\":\n\"allow\"}");
+        assert_eq!(out.model, "claude-sonnet-4-5");
+        assert_eq!(out.latency_ms, 77);
+        assert_eq!(out.tokens_in, 512);
+        assert_eq!(out.tokens_out, 48);
+    }
+
+    #[test]
+    fn parse_anthropic_ok_accepts_string_content_and_rejects_empty() {
+        let out = parse_anthropic_ok(
+            r#"{"content":"{\"verdict\":\"deny\"}","model":"claude-x","usage":{"input_tokens":1,"output_tokens":2}}"#,
+            9,
+        ).unwrap();
+        assert_eq!(out.content, "{\"verdict\":\"deny\"}");
+        assert_eq!(out.tokens_in, 1);
+        assert_eq!(out.tokens_out, 2);
+        assert!(parse_anthropic_ok(r#"{"content":[{"type":"thinking","text":"x"}]}"#, 1).is_err());
+        assert!(parse_anthropic_ok("not json", 1).is_err());
     }
 }

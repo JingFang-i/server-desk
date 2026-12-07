@@ -76,3 +76,15 @@
   如选云端供应商，请在设置页知悉提示后自行评估。
 - 2B 推理模型对模糊命令延迟 6–18s，默认 4s 超时下约半数降级转人工——这是设计内的 fail-closed，
   不是故障；如需更高直通率请调大超时或换更快模型。
+
+## 协议扩展验收：Anthropic Messages（2026-12）
+
+自定义审查供应商在 OpenAI Chat Completions 之外支持 Anthropic Messages 协议：
+
+- 设置页「协议」下拉可选 **OpenAI Chat Completions** / **Anthropic Messages**；预设「Anthropic Claude」（`https://api.anthropic.com` + `claude-sonnet-4-5`）选中后自动切换协议。
+- 端点按协议拼接：OpenAI → `{base}/chat/completions`；Anthropic → `{base}/v1/messages`（BaseUrl 已带 `/v1` 时不重复拼接，避免 `/v1/v1/messages`）。
+- Anthropic 请求：`x-api-key` + `anthropic-version: 2023-06-01` 头，`system` 为顶层字段，无 `response_format`；响应取 `content[].text`（跳过 thinking 块），usage 记 `input_tokens`/`output_tokens`。
+- 安全限制两协议一致：https/仅回环 http、无凭据查询参数、64KB 响应上限、禁重定向、失败策略与熔断共用。
+- 旧存量配置无 `protocol` 字段 → 默认 OpenAI 兼容，升级后行为不变；改协议保存即热生效并清空结论缓存。
+
+自动化验证：`cargo test`（新增 endpoint 拼接 / 协议序列化 / Anthropic 响应解析测试）、`check_vue_imports.py`、`pnpm build` 全部通过。

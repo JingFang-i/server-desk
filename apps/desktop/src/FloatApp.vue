@@ -13,7 +13,7 @@ import { useActivityStore, type ActivityItem } from "./stores/activity";
  *   脚在踏板上靠反向旋转保持水平 —— 这样才像在踩车，而不是脚跟着乱甩
  * - 车轮下方是「路面」：滚动显示活动，有待审批时固定显示待处理数量
  * - 点鹈鹕播放叫声；右键打开原生菜单，空白区域可拖动窗口
- * - 待审批文字和右上角数字都能打开审批中心
+ * - 有待审批时停车接电话：路面提示与右上角角标都点得动，直接进审批中心
  */
 const activity = useActivityStore();
 const historyOpen = ref(false);
@@ -255,10 +255,18 @@ onUnmounted(() => {
         />
       </div>
 
-      <!-- 骑行时滚动，接电话时固定显示审批数量。 -->
+      <!-- 骑行时滚动；接电话时固定显示审批数量，整条路面就是进审批中心的入口。 -->
       <div class="road">
-        <button v-if="answering" type="button" title="打开审批中心" @click.stop="openApprovals">
-          {{ marqueeText }}
+        <button
+          v-if="answering"
+          type="button"
+          class="road-approval"
+          :title="`${approvals} 条 AI 操作待审批，点击进入审批中心`"
+          :aria-label="`${approvals} 条待审批，打开审批中心`"
+          @click.stop="openApprovals"
+        >
+          <span>{{ marqueeText }}</span>
+          <span class="road-approval-go" aria-hidden="true">›</span>
         </button>
         <span v-else>{{ marqueeText }}</span>
       </div>
@@ -531,7 +539,7 @@ onUnmounted(() => {
   border-top: 1px solid rgba(255, 255, 255, 0.1);
   flex-shrink: 0;
 }
-.road span {
+.road > span {
   position: absolute;
   top: 50%;
   left: 0;
@@ -541,6 +549,50 @@ onUnmounted(() => {
   color: #dfe3ec;
   opacity: 0.9;
   animation: road-run var(--road) linear infinite;
+}
+
+/* 停车的路面提示本身就是按钮：点整条路面进审批中心 */
+.road-approval {
+  pointer-events: auto;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 100%;
+  margin: 0;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: #f5c279;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.road-approval span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.road-approval-go {
+  flex: none;
+  transition: transform 0.15s ease;
+}
+.road-approval:hover {
+  background: rgba(245, 194, 121, 0.14);
+  color: #ffd79c;
+}
+.road-approval:hover .road-approval-go {
+  transform: translateX(2px);
+}
+.road-approval:focus-visible {
+  outline: 1px solid #f5c279;
+  outline-offset: -2px;
 }
 @keyframes road-run {
   0% {
@@ -584,35 +636,22 @@ onUnmounted(() => {
   visibility: hidden;
 }
 
-.road button {
-  pointer-events: auto;
-  display: block;
-  width: 100%;
-  height: 100%;
-  padding: 0 4px;
-  border: 0;
-  background: transparent;
-  color: #f5c279;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  cursor: pointer;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .wheel,
   .crank,
   .pedal,
   .rider-bob,
   .phone-pose,
-  .road span,
+  .road > span,
   .streaks i {
     animation: none;
   }
-  .road span {
+  .road > span {
     transform: translate(6px, -50%);
+  }
+  .road-approval,
+  .road-approval-go {
+    transition: none;
   }
   .lower-bill {
     transition: none;
