@@ -26,7 +26,7 @@ import {
   type FormRules,
 } from "naive-ui";
 import { CheckmarkOutline, CopyOutline, FolderOpenOutline, RefreshOutline, ReorderThreeOutline, SearchOutline, ServerOutline } from "@vicons/ionicons5";
-import { api, type LayoutItem, type SaveServerInput, type ServerConfig } from "../api";
+import { api, type AuthMethod, type LayoutItem, type SaveServerInput, type ServerConfig } from "../api";
 import { open, save as save$ } from "@tauri-apps/plugin-dialog";
 import { matchesServer, useServersStore } from "../stores/servers";
 
@@ -666,6 +666,7 @@ const showModal = ref(false);
 const editingId = ref<string | null>(null);
 const formRef = ref<FormInst | null>(null);
 const saving = ref(false);
+const testingForm = ref(false);
 
 interface FormModel {
   name: string;
@@ -730,22 +731,24 @@ function openEdit(row: ServerConfig) {
   showModal.value = true;
 }
 
+function buildAuth(): AuthMethod {
+  return model.authType === "password"
+    ? { type: "password", password: model.password }
+    : {
+        type: "key",
+        privateKey: model.privateKey,
+        passphrase: model.passphrase || null,
+      };
+}
+
 function buildInput(): SaveServerInput {
-  const auth =
-    model.authType === "password"
-      ? { type: "password" as const, password: model.password }
-      : {
-          type: "key" as const,
-          privateKey: model.privateKey,
-          passphrase: model.passphrase || null,
-        };
   return {
     id: editingId.value,
     name: model.name.trim(),
     host: model.host.trim(),
     port: model.port,
     username: model.username.trim(),
-    auth,
+    auth: buildAuth(),
     group: model.group,
     tags: model.tags,
     notes: model.notes,
@@ -794,13 +797,44 @@ async function removeRow(row: ServerConfig) {
   }
 }
 
+function baseName(path: string, fallback: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? fallback;
+}
+
 async function testForm() {
+  if (testingForm.value) return;
+  const host = model.host.trim();
+  const username = model.username.trim();
+  if (!host) {
+    message.warning("请先填写主机地址");
+    return;
+  }
+  if (!username) {
+    message.warning("请先填写用户名");
+    return;
+  }
+  if (model.authType === "password" && !model.password) {
+    message.warning("请先填写登录密码");
+    return;
+  }
+  if (model.authType === "key" && !model.privateKey.trim()) {
+    message.warning("请先填写或导入私钥内容");
+    return;
+  }
+  testingForm.value = true;
   try {
-    const r = await api.testConnection(model.host.trim(), model.port);
+    const r = await api.testSshParams({
+      host,
+      port: model.port,
+      username,
+      auth: buildAuth(),
+    });
     if (r.ok) message.success(r.message);
     else message.error(r.message);
   } catch (e) {
     message.error(String(e));
+  } finally {
+    testingForm.value = false;
   }
 }
 
@@ -818,7 +852,7 @@ async function pickKeyFile() {
     const content = await api.readKeyFile(path);
     model.privateKey = content;
     message.success(
-      `已导入私钥：${path.split("/").pop()}（如有口令请在下方填写）`
+      `已导入私钥：${baseName(path, path)}（如有口令请在下方填写）`
     );
   } catch (e) {
     message.error(String(e));
@@ -852,7 +886,7 @@ async function doUpload() {
   if (!filesTarget.value) return;
   const picked = await open({ title: "选择要上传的本地文件", multiple: false });
   if (typeof picked !== "string") return;
-  const filename = picked.split("/").pop() ?? "file";
+  const filename = baseName(picked, "file");
   const remote = joinRemotePath(uploadRemoteDir.value, filename);
   uploading.value = true;
   try {
@@ -871,7 +905,7 @@ async function doDownload() {
     return;
   }
   const remote = downloadRemotePath.value.trim();
-  const suggested = remote.split("/").pop() ?? "download";
+  const suggested = baseName(remote, "download");
   const save = await save$({
     title: "选择保存位置",
     defaultPath: suggested,
@@ -1186,7 +1220,7 @@ onBeforeUnmount(() => {
       </n-form>
       <template #footer>
         <div style="display: flex; gap: 8px; justify-content: flex-end">
-          <n-button :disabled="!model.host" @click="testForm">测试 TCP 连接</n-button>
+          <n-button :loading="testingForm" :disabled="!model.host.trim()" @click="testForm">测试连接</n-button>
           <n-button @click="showModal = false">取消</n-button>
           <n-button type="primary" :loading="saving" @click="submit">保存</n-button>
         </div>

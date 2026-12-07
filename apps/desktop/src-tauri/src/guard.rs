@@ -685,14 +685,14 @@ impl Guard {
         Decision::Allow
     }
 
-    /// AI 读取远程路径的判定。
+    /// AI 读取远程/本地路径的判定。
     ///
     /// - 凭据/敏感文件（私钥、`/etc/shadow`、`authorized_keys` 等）→ **硬拒**；
     /// - `.env` 家族与 systemd 环境文件 → **转人工审批**（可能含凭据，但用户可决定是否放行，
     ///   内容仍由输出脱敏兜底）；
     /// - `.pem` 文件（证书链 / 私钥）→ **转人工审批**（与命令执行策略一致，按 basename 判定）。
     pub fn evaluate_read_path(&self, path: &str) -> Decision {
-        let lower = path.to_lowercase();
+        let lower = normalize_path_for_guard(path);
         for p in READ_PATH_DENY {
             if lower.contains(p) {
                 return Decision::Blocked(format!(
@@ -732,7 +732,7 @@ impl Guard {
 
     /// AI 写入远程路径的判定：命中禁写黑名单即拒绝；其余一律需人工审批。
     pub fn evaluate_write_path(&self, path: &str) -> Decision {
-        let lower = path.to_lowercase();
+        let lower = normalize_path_for_guard(path);
         for p in WRITE_PATH_DENY {
             if lower.contains(p) {
                 return Decision::Blocked(format!(
@@ -752,6 +752,12 @@ impl Guard {
         }
         s
     }
+}
+
+/// 统一路径分隔符为 `/` 并转小写：使 Windows 本地路径（`C:\Users\...\.ssh\key`）
+/// 与 Unix 远端路径共用同一套敏感路径保护规则，避免反斜杠绕过。
+fn normalize_path_for_guard(path: &str) -> String {
+    path.replace('\\', "/").to_lowercase()
 }
 
 #[cfg(test)]
@@ -1333,5 +1339,20 @@ mod r4_tests {
         assert!(!out.contains("s3cr3t") && !out.contains("bob"), "{out}");
         let out = g.sanitize("app --password=hunter2 --token abcdef");
         assert!(!out.contains("hunter2") && !out.contains("abcdef"), "{out}");
+    }
+
+    #[test]
+    fn windows_backslash_paths_protected() {
+        let g = guard_with(GuardRules::default());
+        assert!(matches!(g.evaluate_read_path(r"C:\Users\alice\.ssh\deploy_key"), Decision::Blocked(_)));
+        assert!(matches!(g.evaluate_read_path(r"C:\Users\alice\.ssh"), Decision::Blocked(_)));
+        assert!(matches!(g.evaluate_read_path(r"C:\Users\alice\.aws\config"), Decision::Blocked(_)));
+        assert!(matches!(g.evaluate_read_path(r"C:\Users\alice\.kube\config"), Decision::Blocked(_)));
+        assert!(matches!(g.evaluate_read_path(r"C:\Users\alice\.docker\config.json"), Decision::Blocked(_)));
+        assert!(matches!(g.evaluate_read_path(r"C:\project\.env"), Decision::NeedsApproval(_)));
+        assert!(matches!(g.evaluate_read_path(r"C:\project\.env.local"), Decision::NeedsApproval(_)));
+        assert!(matches!(g.evaluate_read_path(r"C:\certs\server.pem"), Decision::NeedsApproval(_)));
+        assert!(matches!(g.evaluate_read_path(r"C:\work\app.conf"), Decision::Allow));
+        assert!(matches!(g.evaluate_write_path(r"C:\Users\alice\.ssh\config"), Decision::Blocked(_)));
     }
 }

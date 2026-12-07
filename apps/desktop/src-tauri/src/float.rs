@@ -160,10 +160,48 @@ fn show_float(win: &WebviewWindow) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // SW_SHOWNOACTIVATE：显示窗口但不激活，避免启动或开关悬浮窗时抢走主窗口焦点
+        const SW_SHOWNOACTIVATE: i32 = 4;
+        #[link(name = "user32")]
+        extern "system" {
+            fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd_show: i32) -> i32;
+        }
+        let hwnd = win.hwnd().map_err(|e| e.to_string())?;
+        if hwnd.0.is_null() {
+            return Err("取不到 HWND".into());
+        }
+        unsafe {
+            ShowWindow(hwnd.0, SW_SHOWNOACTIVATE);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         win.show().map_err(|e| e.to_string())
     }
+}
+
+/// 隐藏悬浮窗（Windows 上与 `SW_SHOWNOACTIVATE` 配对，避免被底层可见性缓存忽略）。
+fn hide_float(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        const SW_HIDE: i32 = 0;
+        #[link(name = "user32")]
+        extern "system" {
+            fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd_show: i32) -> i32;
+        }
+        if let Ok(hwnd) = win.hwnd() {
+            if !hwnd.0.is_null() {
+                unsafe {
+                    ShowWindow(hwnd.0, SW_HIDE);
+                }
+                return;
+            }
+        }
+    }
+    let _ = win.hide();
 }
 
 /// 读取持久化开关（缺省开启）。
@@ -249,7 +287,7 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<(), String> {
     } else {
         if let Some(float) = app.get_webview_window(LABEL) {
             save_pos(app, &float); // 隐藏前记住拖动后的位置
-            let _ = float.hide();
+            hide_float(&float);
         }
     }
     // 广播开关状态：主界面侧栏按钮与设置页开关据此同步
@@ -286,7 +324,7 @@ pub fn show_float_window(app: AppHandle) -> Result<(), String> {
 pub fn hide_float_window(app: AppHandle) {
     if let Some(float) = app.get_webview_window(LABEL) {
         save_pos(&app, &float); // 记住拖动后的位置
-        let _ = float.hide();
+        hide_float(&float);
     }
 }
 

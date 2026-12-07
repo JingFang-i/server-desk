@@ -448,6 +448,84 @@ pub async fn test_connection(host: String, port: u16) -> Result<TestResult, Stri
     }
 }
 
+/// 表单内未保存服务器的完整 SSH 认证测试参数。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestSshInput {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: AuthMethod,
+}
+
+/// 表单内未保存服务器的完整 SSH 认证测试（不入连接池、不写 TOFU 指纹）。
+#[tauri::command]
+pub async fn test_ssh_params(
+    state: State<'_, Arc<AppState>>,
+    input: TestSshInput,
+) -> Result<TestResult, String> {
+    let host = input.host.trim().to_string();
+    if host.is_empty() {
+        return Err("主机地址不能为空".into());
+    }
+    if input.port == 0 {
+        return Err("端口不合法".into());
+    }
+    let username = input.username.trim().to_string();
+    if username.is_empty() {
+        return Err("用户名不能为空".into());
+    }
+    match &input.auth {
+        AuthMethod::Password { password } if password.is_empty() => {
+            return Err("密码不能为空".into());
+        }
+        AuthMethod::Key { private_key, .. } if private_key.trim().is_empty() => {
+            return Err("私钥内容不能为空".into());
+        }
+        _ => {}
+    }
+
+    let params = crate::ssh::ConnParams {
+        host: host.clone(),
+        port: input.port,
+        username: username.clone(),
+        auth: input.auth,
+    };
+    let auth_kind = params.auth.kind();
+    let started = std::time::Instant::now();
+    let res = state
+        .ssh
+        .probe(&params, std::time::Duration::from_secs(15))
+        .await;
+    let latency = started.elapsed().as_millis() as u64;
+    let detail = format!("表单 SSH 认证测试 {username}@{host}:{}（{auth_kind}）", input.port);
+    match res {
+        Ok(()) => {
+            ops::audit(&state, "user", None, "ssh_test", &detail, "ok");
+            Ok(TestResult {
+                ok: true,
+                latency_ms: Some(latency),
+                message: format!("SSH 认证成功（{host}:{}，{latency}ms）", input.port),
+            })
+        }
+        Err(e) => {
+            ops::audit(
+                &state,
+                "user",
+                None,
+                "ssh_test",
+                &detail,
+                &truncate(&e, ERROR_MAX),
+            );
+            Ok(TestResult {
+                ok: false,
+                latency_ms: Some(latency),
+                message: e,
+            })
+        }
+    }
+}
+
 /// 已保存服务器的完整 SSH 认证测试（建立连接后立即断开）。
 #[tauri::command]
 pub async fn ssh_test(state: State<'_, Arc<AppState>>, server_id: String) -> Result<TestResult, String> {
@@ -848,6 +926,50 @@ pub struct McpInfo {
     pub config_json: String,
 }
 
+/// 在指定目录中定位 MCP sidecar 可执行文件，兼容带/不带 target triple 及 Windows `.exe` 后缀，
+/// 避免把构建产物（`.d` / `.pdb`）当成可执行入口。
+fn find_sidecar_in_dir(dir: &std::path::Path, is_windows: bool) -> std::path::PathBuf {
+    let exact_name = if is_windows {
+        "serverdesk-mcp.exe"
+    } else {
+        "serverdesk-mcp"
+    };
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("serverdesk-mcp") {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if is_windows {
+                if !lower.ends_with(".exe") {
+                    continue;
+                }
+            } else if lower.ends_with(".d") || lower.ends_with(".pdb") || lower.ends_with(".sig") {
+                continue;
+            }
+            candidates.push(path);
+        }
+    }
+    candidates.sort_by_key(|p| {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        (name != exact_name, name)
+    });
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| dir.join(exact_name))
+}
+
 #[tauri::command]
 pub fn mcp_info(state: State<'_, Arc<AppState>>) -> Result<McpInfo, String> {
     let port = std::fs::read_to_string(state.dir.join("ipc-port"))
@@ -857,6 +979,11 @@ pub fn mcp_info(state: State<'_, Arc<AppState>>) -> Result<McpInfo, String> {
     let token = std::fs::read_to_string(state.dir.join("ipc-token"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
+    let default_name = if cfg!(target_os = "windows") {
+        "serverdesk-mcp.exe"
+    } else {
+        "serverdesk-mcp"
+    };
     let sidecar_path = std::env::current_exe()
         .ok()
         .and_then(|exe| {
@@ -867,27 +994,10 @@ pub fn mcp_info(state: State<'_, Arc<AppState>>) -> Result<McpInfo, String> {
             // sidecar 以 bundle.externalBin 一等公民方式分发：
             // 安装后与主程序同目录，文件名带 target triple 后缀
             // （serverdesk-mcp-aarch64-apple-darwin / -x86_64-pc-windows-msvc.exe 等）。
-            // 扫描主程序同目录下 serverdesk-mcp* 开头的文件，兼容带/不带 triple、.exe。
-            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for e in entries.flatten() {
-                    let name = e.file_name();
-                    let name = name.to_string_lossy();
-                    if name.starts_with("serverdesk-mcp") {
-                        candidates.push(e.path());
-                    }
-                }
-            }
-            candidates.sort();
-            if candidates.is_empty() {
-                candidates.push(dir.join("serverdesk-mcp"));
-            }
-            candidates
-                .iter()
-                .find(|p| p.exists())
-                .map(|p| p.display().to_string())
+            let candidate = find_sidecar_in_dir(dir, cfg!(target_os = "windows"));
+            candidate.exists().then(|| candidate.display().to_string())
         })
-        .unwrap_or_else(|| "serverdesk-mcp".into());
+        .unwrap_or_else(|| default_name.into());
     let config_json = serde_json::to_string_pretty(&serde_json::json!({
         "mcpServers": {
             "serverdesk": {
@@ -981,7 +1091,7 @@ pub fn read_key_file(path: String) -> Result<String, String> {
         return Err(format!("私钥文件超过 {}KB，请确认选择了正确的文件", MAX_KEY_FILE / 1024));
     }
     let content = std::fs::read_to_string(&p).map_err(|e| format!("读取私钥文件失败: {e}"))?;
-    let trimmed = content.trim();
+    let trimmed = content.trim_start_matches('\u{feff}').trim();
     if !trimmed.contains("PRIVATE KEY") {
         return Err("文件内容不像私钥（未找到 PRIVATE KEY 标记），请确认选择了正确的文件".into());
     }
@@ -1114,4 +1224,55 @@ pub fn auto_backup_delete(state: State<'_, Arc<AppState>>, name: String) -> Resu
     crate::backup::delete_auto_backup(&state.dir, &name)?;
     ops::audit(&state, "user", None, "auto_backup_delete", &name, "ok");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_sidecar_in_dir;
+
+    #[test]
+    fn find_sidecar_ignores_debug_artifacts_on_windows() {
+        let dir = std::env::temp_dir().join(format!(
+            "sd-sidecar-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("serverdesk-mcp.d"), b"").expect("write .d");
+        std::fs::write(dir.join("serverdesk-mcp.pdb"), b"").expect("write .pdb");
+        std::fs::write(dir.join("serverdesk-mcp.exe"), b"").expect("write .exe");
+        assert_eq!(
+            find_sidecar_in_dir(&dir, true),
+            dir.join("serverdesk-mcp.exe")
+        );
+
+        std::fs::remove_file(dir.join("serverdesk-mcp.exe")).expect("remove .exe");
+        std::fs::write(dir.join("serverdesk-mcp-x86_64-pc-windows-msvc.exe"), b"")
+            .expect("write triple .exe");
+        assert_eq!(
+            find_sidecar_in_dir(&dir, true),
+            dir.join("serverdesk-mcp-x86_64-pc-windows-msvc.exe")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_sidecar_fallback_name_respects_platform() {
+        let dir = std::env::temp_dir().join(format!(
+            "sd-sidecar-empty-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        assert_eq!(
+            find_sidecar_in_dir(&dir, true),
+            dir.join("serverdesk-mcp.exe")
+        );
+        assert_eq!(
+            find_sidecar_in_dir(&dir, false),
+            dir.join("serverdesk-mcp")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -18,7 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager, UserAttentionType};
 use tauri_plugin_notification::NotificationExt;
 
-/// 系统通知声音名（macOS 系统音；Windows/Linux 无对应资源时由插件忽略）。
+/// 系统通知声音名：macOS 用系统音 Glass，Windows 用 WinRT 默认音 Default。
+#[cfg(target_os = "windows")]
+const NOTIFICATION_SOUND: &str = "Default";
+#[cfg(not(target_os = "windows"))]
 const NOTIFICATION_SOUND: &str = "Glass";
 
 /// 上报窗口标题（避免两处硬编码不一致）。
@@ -159,10 +162,15 @@ pub fn play_system_alert(app: &AppHandle) {
 fn non_macos_sound() {
     #[cfg(target_os = "windows")]
     {
-        // 无需额外依赖，直接触发系统默认提示音
-        let _ = std::process::Command::new("rundll32")
-            .arg("user32.dll,MessageBeep")
-            .spawn();
+        // 直接调 Win32 MessageBeep（MB_ICONASTERISK），避免 rundll32 签名不匹配与子进程开销
+        const MB_ICONASTERISK: u32 = 0x0000_0040;
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBeep(u_type: u32) -> i32;
+        }
+        unsafe {
+            MessageBeep(MB_ICONASTERISK);
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -248,6 +256,8 @@ pub async fn approval_notification_test(app: AppHandle) -> Result<String, String
         // 这条提示要能看完再切走，前端用更长的停留时间展示
         Ok("已安排在 5 秒后投递——现在请立刻切到别的应用（或桌面），横幅会出现在那里。前台时 macOS 不给应用显示横幅，这不是故障。"
             .into())
+    } else if cfg!(target_os = "windows") {
+        Ok("已投递，请看屏幕右下角的通知".into())
     } else {
         Ok("已投递，请看屏幕右上角的通知".into())
     }

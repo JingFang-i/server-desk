@@ -135,6 +135,91 @@ fn make_config() -> Arc<russh::client::Config> {
     })
 }
 
+/// 表单连通性测试用的轻量处理器：只完成握手和认证，不写入 TOFU 指纹库。
+struct ProbeHandler;
+
+impl russh::client::Handler for ProbeHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+/// 规范化私钥文本：剥除 Windows 编辑器可能带入的 UTF-8 BOM 并统一 CRLF 为 LF。
+fn normalize_private_key(raw: &str) -> String {
+    raw.trim_start_matches('\u{feff}').replace("\r\n", "\n")
+}
+
+/// 生成 RSA 公钥认证尝试的哈希算法序列：
+/// - 服务端通过 `server-sig-algs` 明确告知最优算法时直接使用该算法；
+/// - 未收到扩展信息时，按 SHA-512 → SHA-256 → legacy SHA-1 顺序回退尝试。
+fn rsa_hash_candidates(
+    server_best: Option<Option<russh::keys::HashAlg>>,
+) -> Vec<Option<russh::keys::HashAlg>> {
+    match server_best {
+        Some(alg) => vec![alg],
+        None => vec![
+            Some(russh::keys::HashAlg::Sha512),
+            Some(russh::keys::HashAlg::Sha256),
+            None,
+        ],
+    }
+}
+
+/// 在已完成 TCP/SSH 握手的会话上执行凭据认证（密码或公钥）。
+async fn authenticate_session<H: russh::client::Handler>(
+    session: &mut Handle<H>,
+    p: &ConnParams,
+) -> Result<(), String> {
+    match &p.auth {
+        AuthMethod::Password { password } => {
+            let auth_res = session
+                .authenticate_password(&p.username, password)
+                .await
+                .map_err(|e| format!("密码认证过程出错：{e}"))?;
+            if !auth_res.success() {
+                return Err("认证失败：用户名或密码被服务器拒绝".into());
+            }
+        }
+        AuthMethod::Key {
+            private_key,
+            passphrase,
+        } => {
+            let normalized = normalize_private_key(private_key);
+            let key = russh::keys::decode_secret_key(&normalized, passphrase.as_deref())
+                .map_err(|e| format!("解析私钥失败（格式或口令错误）：{e}"))?;
+            let key = Arc::new(key);
+            let candidates = if key.algorithm().is_rsa() {
+                let best = session
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(|e| format!("协商 RSA 签名算法失败：{e}"))?;
+                rsa_hash_candidates(best)
+            } else {
+                vec![None]
+            };
+            for hash_alg in candidates {
+                let auth_res = session
+                    .authenticate_publickey(
+                        &p.username,
+                        russh::keys::PrivateKeyWithHashAlg::new(key.clone(), hash_alg),
+                    )
+                    .await
+                    .map_err(|e| format!("密钥认证过程出错：{e}"))?;
+                if auth_res.success() {
+                    return Ok(());
+                }
+            }
+            return Err("认证失败：私钥被服务器拒绝".into());
+        }
+    }
+    Ok(())
+}
+
 impl SshPool {
     pub fn new() -> Self {
         Self {
@@ -150,6 +235,26 @@ impl SshPool {
         server_id: &str,
     ) -> Option<Handle<HostKeyVerifier>> {
         pool.sessions.remove(server_id)
+    }
+
+    /// 表单未保存时的完整 SSH 认证探测（不入池、不落盘主机指纹）。
+    pub async fn probe(&self, p: &ConnParams, timeout: Duration) -> Result<(), String> {
+        let addr = format!("{}:{}", p.host, p.port);
+        let run = async {
+            let mut session =
+                russh::client::connect(make_config(), (p.host.as_str(), p.port), ProbeHandler)
+                    .await
+                    .map_err(|e| format!("SSH 连接失败：{e}"))?;
+            authenticate_session(&mut session, p).await?;
+            let _ = session
+                .disconnect(Disconnect::ByApplication, "test", "en")
+                .await;
+            Ok::<(), String>(())
+        };
+        match tokio::time::timeout(timeout, run).await {
+            Ok(res) => res,
+            Err(_) => Err(format!("SSH 连接超时（>{}s）：{addr}", timeout.as_secs())),
+        }
     }
 
     /// 建立并认证连接（含 TOFU 校验），成功返回会话句柄。
@@ -170,32 +275,7 @@ impl SshPool {
                 // 优先呈现主机密钥校验结论
                 format!("SSH 连接失败：{e}")
             })?;
-        // 连接失败时若为主机密钥问题，给出更明确的信息
-        match &p.auth {
-            AuthMethod::Password { password } => {
-                let auth_res = session
-                    .authenticate_password(&p.username, password)
-                    .await
-                    .map_err(|e| format!("密码认证过程出错：{e}"))?;
-                if !auth_res.success() {
-                    return Err("认证失败：用户名或密码被服务器拒绝".into());
-                }
-            }
-            AuthMethod::Key { private_key, passphrase } => {
-                let key = russh::keys::decode_secret_key(private_key, passphrase.as_deref())
-                    .map_err(|e| format!("解析私钥失败（格式或口令错误）：{e}"))?;
-                let auth_res = session
-                    .authenticate_publickey(
-                        &p.username,
-                        russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
-                    )
-                    .await
-                    .map_err(|e| format!("密钥认证过程出错：{e}"))?;
-                if !auth_res.success() {
-                    return Err("认证失败：私钥被服务器拒绝".into());
-                }
-            }
-        }
+        authenticate_session(&mut session, p).await?;
         Ok(session)
     }
 
@@ -656,6 +736,51 @@ fn bytes_to_string(buf: Vec<u8>) -> String {
 mod tests {
     use super::*;
     use crate::store::Store;
+
+    #[test]
+    fn normalize_private_key_strips_bom_and_crlf() {
+        let raw = "\u{feff}-----BEGIN OPENSSH PRIVATE KEY-----\r\nabc\r\ndef\r\n-----END OPENSSH PRIVATE KEY-----\r\n";
+        let normalized = normalize_private_key(raw);
+        assert_eq!(
+            normalized,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\ndef\n-----END OPENSSH PRIVATE KEY-----\n"
+        );
+    }
+
+    #[test]
+    fn normalize_private_key_decodes_openssh_ed25519_with_bom_and_crlf() {
+        let kp = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]);
+        let sk = russh::keys::PrivateKey::from(kp);
+        let pem = sk
+            .to_openssh(russh::keys::ssh_key::LineEnding::CRLF)
+            .expect("导出 OpenSSH 私钥失败");
+        let with_bom = format!("\u{feff}{}", pem.as_str());
+        let normalized = normalize_private_key(&with_bom);
+        let decoded = russh::keys::decode_secret_key(&normalized, None)
+            .expect("规范化后的私钥应可被 russh 正常解码");
+        assert_eq!(decoded.algorithm(), russh::keys::Algorithm::Ed25519);
+    }
+
+    #[test]
+    fn rsa_hash_candidates_prefers_server_negotiated_and_falls_back() {
+        assert_eq!(
+            rsa_hash_candidates(Some(Some(russh::keys::HashAlg::Sha512))),
+            vec![Some(russh::keys::HashAlg::Sha512)]
+        );
+        assert_eq!(
+            rsa_hash_candidates(Some(Some(russh::keys::HashAlg::Sha256))),
+            vec![Some(russh::keys::HashAlg::Sha256)]
+        );
+        assert_eq!(rsa_hash_candidates(Some(None)), vec![None]);
+        assert_eq!(
+            rsa_hash_candidates(None),
+            vec![
+                Some(russh::keys::HashAlg::Sha512),
+                Some(russh::keys::HashAlg::Sha256),
+                None,
+            ]
+        );
+    }
 
     /// 反向冒烟：github.com:22 是真实 SSH 服务（禁用密码认证）。
     /// 用错误凭据连接，预期走到「认证被拒」分支，验证握手与认证链路。

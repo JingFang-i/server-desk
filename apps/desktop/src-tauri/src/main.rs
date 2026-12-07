@@ -36,8 +36,9 @@ use tauri::{Emitter, Manager};
 /// 启动时把标准输出/错误重定向到 NUL 设备，日志安全丢弃。
 #[cfg(all(windows, not(debug_assertions)))]
 mod win_stdio {
-    const STD_OUTPUT_HANDLE: u32 = 1;
-    const STD_ERROR_HANDLE: u32 = 2;
+    // Win32 标准句柄常量：STD_OUTPUT_HANDLE = (DWORD)-11，STD_ERROR_HANDLE = (DWORD)-12
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
 
     extern "system" {
         fn SetStdHandle(nStdHandle: u32, hHandle: *mut core::ffi::c_void) -> i32;
@@ -357,6 +358,7 @@ fn main() {
             commands::rename_server_group,
             // 连接测试
             commands::test_connection,
+            commands::test_ssh_params,
             commands::ssh_test,
             // SSH 连接池
             commands::ssh_connect,

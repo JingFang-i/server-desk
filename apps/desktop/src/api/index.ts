@@ -47,6 +47,13 @@ export interface TestResult {
   message: string;
 }
 
+export interface TestSshInput {
+  host: string;
+  port: number;
+  username: string;
+  auth: AuthMethod;
+}
+
 export interface VaultStatus {
   initialized: boolean;
   unlocked: boolean;
@@ -316,6 +323,8 @@ export const api = {
   // 连接测试
   testConnection: (host: string, port: number) =>
     invoke<TestResult>("test_connection", { host, port }),
+  testSshParams: (input: TestSshInput) =>
+    invoke<TestResult>("test_ssh_params", { input }),
   sshTest: (serverId: string) => invoke<TestResult>("ssh_test", { serverId }),
   // SSH 连接池
   sshConnect: (serverId: string) => invoke<void>("ssh_connect", { serverId }),

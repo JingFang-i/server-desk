@@ -22,6 +22,7 @@ import { useServersStore } from "../stores/servers";
 
 const message = useMessage();
 const serversStore = useServersStore();
+const isMac = /Mac/.test(navigator.platform);
 const status = ref<VaultStatus | null>(null);
 const autoLockMinutes = ref<number>(0);
 const keychain = ref(false);
@@ -522,12 +523,17 @@ async function copy(text: string, label: string) {
         <div class="label">
           <div>系统通知（后台可达）</div>
           <div class="desc">
-            启动时会在「未授权」状态下自动申请一次系统通知权限；投递走 macOS
-            UserNotifications（通知中心里能看到 ServerDesk 这个应用）。
-            窗口在前台时系统会抑制横幅（这是 macOS 的行为），此时只响提示音；
-            请切到其他应用后再验证横幅。
-            <template v-if="notifyPerm === 'dev'">
-              当前为<strong>开发模式</strong>——没有应用包身份，系统通知走回退通道，请以打包版验证。
+            <template v-if="isMac">
+              启动时会在「未授权」状态下自动申请一次系统通知权限；投递走 macOS
+              UserNotifications（通知中心里能看到 ServerDesk 这个应用）。
+              窗口在前台时系统会抑制横幅（这是 macOS 的行为），此时只响提示音；
+              请切到其他应用后再验证横幅。
+              <template v-if="notifyPerm === 'dev'">
+                当前为<strong>开发模式</strong>——没有应用包身份，系统通知走回退通道，请以打包版验证。
+              </template>
+            </template>
+            <template v-else>
+              通过系统通知中心投递后台提醒；如未收到横幅，请检查系统通知权限以及专注助手/勿扰模式。
             </template>
           </div>
         </div>
@@ -577,8 +583,13 @@ async function copy(text: string, label: string) {
           <div class="desc">
             「试听系统音」直接播放 OS 提示音（不经过 WebView 音频上下文，可用来排除浏览器自动播放策略）；
             「发送测试通知」走正式投递路径并把系统的报错带回来。
-            窗口在前台时 macOS 不会给应用显示横幅（没有实现通知 delegate 的应用会被直接丢弃，这是系统规则），
-            所以前台点击会<strong>延迟 5 秒投递</strong>——请在这 5 秒内切到别的应用（或桌面）看右上角
+            <template v-if="isMac">
+              窗口在前台时 macOS 不会给应用显示横幅（没有实现通知 delegate 的应用会被直接丢弃，这是系统规则），
+              所以前台点击会<strong>延迟 5 秒投递</strong>——请在这 5 秒内切到别的应用（或桌面）看右上角
+            </template>
+            <template v-else>
+              点击后请留意屏幕通知横幅。
+            </template>
           </div>
         </div>
         <div style="display: flex; gap: 8px; align-items: center">
