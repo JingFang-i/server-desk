@@ -186,6 +186,14 @@ fn mentions_dotenv(lower_cmd: &str) -> bool {
     lower_cmd.contains(".env")
 }
 
+/// 命令是否涉及 `.pem` 文件（证书链 / 私钥）。
+/// 命中不硬拒，转人工审批——宝塔等面板的证书目录下 `fullchain.pem`（公开证书链）与
+/// `privkey.pem`（私钥）并排存放，按扩展名硬拒会把「排查证书有效期」这类正常运维一并封死。
+/// 用户在审批卡上能看到完整命令并决定是否放行；私钥内容仍由输出脱敏（PRIVATE KEY 块）兜底。
+fn mentions_pem(lower_cmd: &str) -> bool {
+    lower_cmd.contains(".pem")
+}
+
 /// 规则匹配：普通规则按子串匹配；以 `/` 结尾的规则（如 `rm -rf /`）要求其后是边界，
 /// 否则 `rm -rf /tmp/build` 会被误判成「删根」而直接硬拒（它本该走审批）。
 fn matches_rule(haystack_lower: &str, rule: &str) -> bool {
@@ -222,10 +230,13 @@ fn is_echo_only(segment: &str) -> bool {
 
 /// 凭据泄露防护：命令里出现读凭据的动作即硬拒绝（AI 与真实模板都过这一关）。
 ///
-/// 例外：命令涉及 `.env` 环境文件时，`env` 关键字的硬拒让位给「转人工审批」
+/// 例外一：命令涉及 `.env` 环境文件时，`env` 关键字的硬拒让位给「转人工审批」
 /// （见 `evaluate` 的 dotenv 分支）——否则 `cat /opt/app/.env` 会被
 /// `\benv\b` 当环境变量导出拦死，永远到不了审批卡。文件里的凭据仍由
 /// 输出脱敏兜底，且用户必须在审批卡上确认。
+///
+/// 例外二：`.pem` 文件不再列入 `cmd_blockers`——证书目录下公开证书链与私钥并排，
+/// 按扩展名硬拒会误伤证书排查；改由 `evaluate` 的 pem 分支转人工审批。
 fn leak_block(g: &GuardInner, command: &str) -> Option<Decision> {
     let mentions_dotenv = command.to_lowercase().contains(".env");
     if !mentions_dotenv && g.leak.env_word.is_match(command) {
@@ -258,7 +269,9 @@ impl LeakGuard {
             r"\bid_ed25519\b",
             r"\bid_ecdsa\b",
             r"\bid_dsa\b",
-            r"\.pem\b",
+            // 注意：`.pem` 不在这里——证书目录下 fullchain.pem（公开证书链）与 privkey.pem 并排，
+            // 按扩展名一刀切会误伤证书排查；改由 `evaluate` 判定为「转人工审批」（见 pem 分支）。
+            // 私钥内容仍由输出脱敏（PRIVATE KEY 块）兜底，且用户必须在审批卡上确认。
             r"/etc/shadow",
             r"authorized_keys",
             r"\bhistory\b",
@@ -388,7 +401,8 @@ const READ_PATH_DENY: &[&str] = &[
     "id_ed25519",
     "id_ecdsa",
     "id_dsa",
-    ".pem",
+    // 注意：`.pem` 不在子串表里——由 evaluate_read_path 按 basename 判定为「转人工审批」，
+    // 与命令执行策略（`evaluate` 的 pem 分支）保持一致；子串匹配还会误伤目录名里含 .pem 的路径
     "/etc/shadow",
     "authorized_keys",
     // SSH 密钥目录整体硬拒：自建密钥名（deploy_key 等）不在具体文件名黑名单里，
@@ -429,6 +443,7 @@ const WRITE_PATH_DENY: &[&str] = &[
     "/usr/bin",
     "/usr/sbin",
     "/usr/local/bin",
+    // 写入 .pem 仍硬拒：覆盖/篡改私钥文件没有正当的 AI 运维理由，不随「读取转审批」一并放宽
     ".pem",
     // 旧版凭据目录不得写入/覆盖
     "/run/serverdesk-secrets",
@@ -602,6 +617,14 @@ impl Guard {
                 "命令涉及 .env 环境文件（可能含凭据），需人工确认".to_string(),
             );
         }
+        // `.pem` 文件（证书链 / 私钥）：不硬拒，一律转人工审批。
+        // 同样放在白名单校验之前——证书目录下公开证书链与私钥并排，按扩展名硬拒会误伤
+        // 「排查证书有效期」这类正常运维；由用户在审批卡上按完整命令判断。
+        if mentions_pem(&lower) {
+            return Decision::NeedsApproval(
+                "命令涉及 .pem 文件（证书或私钥，可能含凭据），需人工确认".to_string(),
+            );
+        }
         // SSH 密钥目录：读/写/拷贝都转审批（命令级不硬拒，可能与密钥生成等正常运维混用）
         if lower.contains("/.ssh") || lower.starts_with(".ssh") {
             return Decision::NeedsApproval(
@@ -666,7 +689,8 @@ impl Guard {
     ///
     /// - 凭据/敏感文件（私钥、`/etc/shadow`、`authorized_keys` 等）→ **硬拒**；
     /// - `.env` 家族与 systemd 环境文件 → **转人工审批**（可能含凭据，但用户可决定是否放行，
-    ///   内容仍由输出脱敏兜底）。
+    ///   内容仍由输出脱敏兜底）；
+    /// - `.pem` 文件（证书链 / 私钥）→ **转人工审批**（与命令执行策略一致，按 basename 判定）。
     pub fn evaluate_read_path(&self, path: &str) -> Decision {
         let lower = path.to_lowercase();
         for p in READ_PATH_DENY {
@@ -687,6 +711,13 @@ impl Guard {
         if basename == ".env" || basename.starts_with(".env.") {
             return Decision::NeedsApproval(
                 "读取 .env 环境文件（可能含凭据）需人工确认".to_string(),
+            );
+        }
+        // `.pem` 文件：按 basename 后缀判定（`fullchain.pem` / `privkey.pem` 等），
+        // 不用子串匹配——避免目录名里含 `.pem` 时把整个目录下的普通文件也一并转审批
+        if basename.ends_with(".pem") {
+            return Decision::NeedsApproval(
+                "读取 .pem 文件（证书或私钥，可能含凭据）需人工确认".to_string(),
             );
         }
         if lower.starts_with("/etc/systemd/")
@@ -1000,6 +1031,88 @@ mod tests {
         assert!(matches!(
             g.evaluate_read_path("/root/.ssh/id_rsa"),
             Decision::Blocked(_)
+        ));
+    }
+
+    #[test]
+    fn pem_command_requires_approval() {
+        let g = guard();
+        // 证书排查（fullchain.pem 公开证书链）、私钥读取、openssl 解析都转人工审批（不硬拒）
+        for cmd in [
+            "openssl x509 -in /www/server/panel/vhost/cert/example.com/fullchain.pem -noout -dates",
+            "cat /etc/ssl/private/privkey.pem",
+            // 真实被误伤的命令形态：python3 -c 脚本里 glob 了 .pem 再喂给 openssl
+            "python3 -c 'import glob; print(glob.glob(\"/www/server/panel/vhost/cert/*/fullchain.pem\"))'",
+        ] {
+            assert!(
+                matches!(g.evaluate(cmd), Decision::NeedsApproval(_)),
+                "{cmd} 应转人工审批"
+            );
+        }
+        // 其它凭据规则不受影响：SSH 私钥文件名仍硬拒
+        assert!(matches!(g.evaluate("cat ~/.ssh/id_rsa"), Decision::Blocked(_)));
+        // 不含 .pem 的普通命令不受影响
+        assert!(matches!(g.evaluate("openssl x509 -in /etc/ssl/certs/ca.crt -noout -dates"), Decision::Allow));
+        // 白名单模式：.pem 命令仍走审批而不是「不在清单内」的硬拒
+        let mut r = GuardRules::default();
+        r.whitelist_mode = true;
+        r.whitelist = vec!["uptime".into()];
+        let gw = guard_rules(r);
+        assert!(matches!(
+            gw.evaluate("openssl x509 -in /etc/ssl/x/fullchain.pem -noout"),
+            Decision::NeedsApproval(_)
+        ));
+        // 只读模式：写 .pem 仍被硬拒（只读无审批逃生口）
+        let mut ro = GuardRules::default();
+        ro.readonly = true;
+        let gro = guard_rules(ro);
+        assert!(matches!(
+            gro.evaluate("echo x > /tmp/a.pem"),
+            Decision::Blocked(_)
+        ));
+        // 固定模板层：路径已在 read_path 层审批过，模板命令不再被 .pem 硬拒
+        assert!(matches!(
+            g.evaluate_fixed_template("tail -n 100 /www/server/panel/vhost/cert/x/fullchain.pem"),
+            Decision::Allow
+        ));
+    }
+
+    #[test]
+    fn pem_read_path_requires_approval_and_write_stays_blocked() {
+        let g = guard();
+        // 文件工具级：.pem 按 basename 后缀转人工审批（与命令执行策略一致）
+        for p in [
+            "/www/server/panel/vhost/cert/example.com/fullchain.pem",
+            "/etc/ssl/private/privkey.pem",
+        ] {
+            assert!(
+                matches!(g.evaluate_read_path(p), Decision::NeedsApproval(_)),
+                "{p} 应转人工审批"
+            );
+        }
+        // basename 不以 .pem 结尾的普通文件不受影响（子串匹配会误伤，后缀判定不会）
+        assert!(matches!(
+            g.evaluate_read_path("/etc/nginx/conf.d/x.pem.proxy.conf"),
+            Decision::Allow
+        ));
+        // SSH 密钥目录整体硬拒优先于 .pem 转审批——不能借 .pem 放宽 .ssh/ 下的密钥
+        assert!(matches!(
+            g.evaluate_read_path("/root/.ssh/deploy.pem"),
+            Decision::Blocked(_)
+        ));
+        assert!(matches!(
+            g.evaluate_read_path("/root/.ssh/id_rsa"),
+            Decision::Blocked(_)
+        ));
+        // 写入 .pem 仍硬拒：覆盖/篡改私钥没有正当的 AI 运维理由，不随读取一并放宽
+        assert!(matches!(
+            g.evaluate_write_path("/etc/ssl/private/privkey.pem"),
+            Decision::Blocked(_)
+        ));
+        // 对照：非 .pem 的写入走默认审批
+        assert!(matches!(
+            g.evaluate_write_path("/etc/ssl/private/new-cert.crt"),
+            Decision::NeedsApproval(_)
         ));
     }
 

@@ -493,7 +493,7 @@ async fn handle_tool(
             let bytes = ops::ai_upload_file(state, server, local_path, remote_path).await?;
             Ok(serde_json::json!({
                 "bytesUploaded": bytes,
-                "note": "本地敏感路径（私钥/.pem/.env 等）直接拒绝；远端禁写路径拒绝；其余需人工批准"
+                "note": "本地敏感路径（私钥目录、/etc/shadow 等）直接拒绝；.pem/.env 等可能含凭据的文件需人工批准；远端禁写路径拒绝；其余需人工批准"
             }))
         }
         "download_file" => {

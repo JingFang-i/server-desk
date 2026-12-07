@@ -166,7 +166,7 @@ fn tools_json() -> Value {
                 },
                 {
                     "name": "upload_file",
-                    "description": "把本机（ServerDesk 所在电脑）文件上传到服务器。本地敏感路径（私钥/.pem/.env 等）直接拒绝；远端禁写路径直接拒绝；其余需用户人工批准（120 秒超时）。上限 512MB。",
+                    "description": "把本机（ServerDesk 所在电脑）文件上传到服务器。本地敏感路径（私钥目录、/etc/shadow 等）直接拒绝；.pem/.env 等可能含凭据的文件需用户人工批准；远端禁写路径直接拒绝；其余同样需用户人工批准（120 秒超时）。上限 512MB。",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
