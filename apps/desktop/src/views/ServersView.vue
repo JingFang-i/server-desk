@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onActivated, onDeactivated, reactive, ref, watch } from "vue";
+import { computed, h, nextTick, onActivated, onBeforeUnmount, onDeactivated, reactive, ref, watch } from "vue";
 import {
   NAlert,
   NButton,
@@ -20,13 +20,12 @@ import {
   NTree,
   useDialog,
   useMessage,
-  type TreeDropInfo,
   type TreeOption,
   type DropdownOption,
   type FormInst,
   type FormRules,
 } from "naive-ui";
-import { FolderOpenOutline, RefreshOutline, SearchOutline, ServerOutline } from "@vicons/ionicons5";
+import { CheckmarkOutline, CopyOutline, FolderOpenOutline, RefreshOutline, ReorderThreeOutline, SearchOutline, ServerOutline } from "@vicons/ionicons5";
 import { api, type LayoutItem, type SaveServerInput, type ServerConfig } from "../api";
 import { open, save as save$ } from "@tauri-apps/plugin-dialog";
 import { matchesServer, useServersStore } from "../stores/servers";
@@ -120,6 +119,8 @@ onActivated(() => {
   document.addEventListener("visibilitychange", onVisibleRefresh);
 });
 onDeactivated(() => {
+  cancelDrag();
+  closeServerMenu();
   statusVersion++;
   window.clearInterval(statusTimer);
   window.removeEventListener("focus", refreshConnStatus);
@@ -138,7 +139,7 @@ function onVisibleRefresh() {
 const keyword = ref("");
 const failedOnly = ref(false);
 const DEFAULT_GROUP = "默认分组";
-const UNGROUPED_KEY = "g:__ungrouped__";
+const UNGROUPED_KEY = "g:";
 const filtering = computed(() => Boolean(keyword.value.trim() || failedOnly.value));
 const connectedCount = computed(() => store.servers.filter(({ id }) => connState(id) === "connected").length);
 const failedCount = computed(() => store.servers.filter(({ id }) => connState(id) === "error").length);
@@ -186,7 +187,7 @@ const treeData = computed<TreeOption[]>(() => {
       children: children.map((s) => serverNode(s)),
     });
   }
-  if (ungrouped.length) {
+  if (ungrouped.length || (!filtering.value && groups.size > 0)) {
     nodes.push({
       key: UNGROUPED_KEY,
       label: `${DEFAULT_GROUP}（${ungrouped.length}）`,
@@ -205,7 +206,11 @@ function serverNode(s: ServerConfig): TreeOption {
     key: s.id,
     label: s.name,
     prefix: () => h("span", { class: `srv-dot s-${connState(s.id)}`, "aria-hidden": "true" }),
-    suffix: () => h("span", { class: "tree-status" }, connLabels[connState(s.id)]),
+    suffix: () => [
+      h("span", { class: "tree-status" }, connLabels[connState(s.id)]),
+      canReorder.value && h(NIcon, { size: 16, class: "tree-grip", title: "拖动排序或换组", "aria-hidden": "true" },
+        { default: () => h(ReorderThreeOutline) }),
+    ],
     isServerNode: true,
     server: s,
   };
@@ -300,8 +305,110 @@ watch(() => props.focusRequest, async (request) => {
 
 const groupOptions = computed(() => store.groups.map((g) => ({ label: g, value: g })));
 
+const serverMenu = ref<{ id: string; x: number; y: number } | null>(null);
+const serverMenuOptions: DropdownOption[] = [{ label: "编辑服务器信息", key: "edit" }];
+
+function closeServerMenu() {
+  serverMenu.value = null;
+}
+
+function editFromServerMenu() {
+  const server = store.servers.find(({ id }) => id === serverMenu.value?.id);
+  closeServerMenu();
+  if (server) openEdit(server);
+}
+
 // ---------- 拖拽排序 / 拖到其它分组 ----------
 const savingLayout = ref(false);
+const canReorder = computed(() =>
+  !filtering.value && !store.loading && !store.loadError && !savingLayout.value && !saving.value && !renaming.value
+);
+const treeScroll = ref<HTMLElement | null>(null);
+
+type DropTarget = { key: string; position: "before" | "after" | "inside" };
+const draggingId = ref<string | null>(null);
+const dropTarget = ref<DropTarget | null>(null);
+let pointer: { id: number; serverId: string; x: number; y: number } | null = null;
+let scrollFrame = 0;
+
+function treeNodeProps({ option }: { option: TreeOption }) {
+  const key = String(option.key);
+  const isServer = Boolean((option as NodeExt).server);
+  const position = dropTarget.value?.key === key ? dropTarget.value.position : null;
+  return {
+    "data-layout-key": key,
+    class: [
+      isServer && canReorder.value && "tree-draggable",
+      draggingId.value === key && "tree-dragging",
+      position && `tree-drop-${position}`,
+    ],
+    onContextmenu(event: MouseEvent) {
+      if (!isServer) {
+        closeServerMenu();
+        return;
+      }
+      event.preventDefault();
+      cancelDrag();
+      serverMenu.value = { id: key, x: event.clientX, y: event.clientY };
+    },
+    onPointerdown(event: PointerEvent) {
+      if (!isServer || !canReorder.value || pointer || !event.isPrimary || event.button !== 0) return;
+      pointer = { id: event.pointerId, serverId: key, x: event.clientX, y: event.clientY };
+      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    },
+  };
+}
+
+function findDropTarget(x: number, y: number): DropTarget | null {
+  const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-layout-key]");
+  const key = row?.dataset.layoutKey;
+  if (!row || !key || key === draggingId.value || !treeScroll.value?.contains(row)) return null;
+  const { top, height } = row.getBoundingClientRect();
+  const position = nodeInfo.value.get(key)?.isGroupNode ? "inside" : y < top + height / 2 ? "before" : "after";
+  return { key, position };
+}
+
+function updateDragTarget(x: number, y: number) {
+  cancelAnimationFrame(scrollFrame);
+  dropTarget.value = findDropTarget(x, y);
+  const scroll = treeScroll.value;
+  if (!scroll) return;
+  const bounds = scroll.getBoundingClientRect();
+  if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return;
+  const step = y < bounds.top + 24 ? -8 : y > bounds.bottom - 24 ? 8 : 0;
+  if (step === 0) return;
+  scrollFrame = requestAnimationFrame(() => {
+    const previous = scroll.scrollTop;
+    scroll.scrollTop += step;
+    if (scroll.scrollTop !== previous) updateDragTarget(x, y);
+  });
+}
+
+function moveDrag(event: PointerEvent) {
+  if (pointer?.id !== event.pointerId || !canReorder.value) return;
+  if (!draggingId.value) {
+    if (Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) < 5) return;
+    draggingId.value = pointer.serverId;
+    // 开始拖动后把捕获转到列表容器，松手时不会触发原行的点击。
+    treeScroll.value?.setPointerCapture(event.pointerId);
+  }
+  updateDragTarget(event.clientX, event.clientY);
+}
+
+function cancelDrag() {
+  cancelAnimationFrame(scrollFrame);
+  pointer = null;
+  draggingId.value = null;
+  dropTarget.value = null;
+}
+
+function endDrag(event: PointerEvent) {
+  if (pointer?.id !== event.pointerId) return;
+  const id = draggingId.value;
+  const target = id && findDropTarget(event.clientX, event.clientY);
+  cancelDrag();
+  if (id && target && canReorder.value) void moveServer(id, target);
+}
 
 /** 分组名归一：空白 → null（默认分组），与后端 group_name 的语义保持一致 */
 function normGroup(group: string | null | undefined): string | null {
@@ -317,15 +424,6 @@ function flattenedOrder(): ServerConfig[] {
   for (const name of names) flat.push(...groups.get(name)!);
   flat.push(...ungrouped);
   return flat;
-}
-
-/**
- * 允许拖放：搜索态直接禁止（列表是过滤后的子集，按它算出的顺序会错）。
- * 具体的合法性（只搬服务器、分组不可拖）在 onDrop 里判定——
- * naive-ui 的 allowDrop 回调拿不到 dragNode，这里拦不住「拖分组」。
- */
-function allowDrop() {
-  return !filtering.value && !savingLayout.value;
 }
 
 /** 提交整表新顺序 + 分组归属（后端单事务落库），失败回滚本地状态 */
@@ -352,7 +450,7 @@ async function commitLayout(flat: ServerConfig[]) {
 }
 
 function canMove(step: number) {
-  if (!allowDrop() || !selectedServer.value) return false;
+  if (!canReorder.value || !selectedServer.value) return false;
   const flat = flattenedOrder();
   const index = flat.findIndex(({ id }) => id === selectedKey.value);
   const target = flat[index + step];
@@ -368,36 +466,32 @@ async function moveWithinGroup(row: ServerConfig, step: number) {
   await commitLayout(flat);
 }
 
-/**
- * 落点规则：
- * - 落到分组行里（inside）→ 移到该分组末尾
- * - 落到服务器行前/后 → 在目标所在分组内排序
- * 分组本身不可拖动（按名称排序），搜索态不可拖。
- */
-async function onDrop({ node, dragNode, dropPosition }: TreeDropInfo) {
-  if (!allowDrop()) return;
-  const target = node as NodeExt;
-  const moving = (dragNode as NodeExt).server;
+/** 以当前列表计算落点，分组行表示组尾，服务器行表示紧邻该服务器。 */
+async function moveServer(id: string, { key, position }: DropTarget) {
+  const original = flattenedOrder();
+  const moving = original.find((s) => s.id === id);
+  const target = nodeInfo.value.get(key);
   if (!moving || !target) return;
 
-  const flat = flattenedOrder().filter((s) => s.id !== moving.id);
+  const flat = original.filter((s) => s.id !== moving.id);
   let group: string | null;
   let insertAt: number;
   if (target.isGroupNode) {
     group = normGroup(target.groupName);
-    const members = flat.filter((s) => normGroup(s.group) === group);
-    const last = members[members.length - 1];
-    insertAt = last ? flat.findIndex((s) => s.id === last.id) + 1 : flat.length;
+    const last = flat.map((s) => normGroup(s.group)).lastIndexOf(group);
+    insertAt = last === -1 ? flat.length : last + 1;
   } else if (target.server) {
     group = normGroup(target.server.group);
     const index = flat.findIndex((s) => s.id === target.server!.id);
     if (index < 0) return;
-    insertAt = dropPosition === "before" ? index : index + 1;
+    insertAt = position === "before" ? index : index + 1;
   } else {
     return;
   }
 
   flat.splice(insertAt, 0, { ...moving, group });
+  if (group === normGroup(moving.group) && flat.every((s, index) => s.id === original[index].id)) return;
+  if (target.isGroupNode) collapsedGroups.delete(key);
   await commitLayout(flat);
 }
 
@@ -807,6 +901,26 @@ const authLabel = (s: ServerConfig) =>
     : `SSH 私钥${s.auth.passphrase ? "（带口令）" : ""}`;
 
 const selectedConnState = computed(() => selectedServer.value ? connState(selectedServer.value.id) : "disconnected");
+watch(canReorder, (allowed) => { if (!allowed) cancelDrag(); });
+
+/** 复制服务器名称：成功后图标短暂变为对勾 */
+const nameCopied = ref(false);
+let nameCopiedTimer: ReturnType<typeof setTimeout> | null = null;
+async function copyServerName(server: ServerConfig) {
+  try {
+    await navigator.clipboard.writeText(server.name);
+    nameCopied.value = true;
+    message.success("已复制服务器名称");
+    if (nameCopiedTimer) clearTimeout(nameCopiedTimer);
+    nameCopiedTimer = setTimeout(() => (nameCopied.value = false), 1200);
+  } catch {
+    message.warning("复制失败，请手动选择文本复制");
+  }
+}
+onBeforeUnmount(() => {
+  cancelDrag();
+  if (nameCopiedTimer) clearTimeout(nameCopiedTimer);
+});
 </script>
 
 <template>
@@ -840,13 +954,19 @@ const selectedConnState = computed(() => selectedServer.value ? connState(select
           <span>仅显示连接失败</span>
           <button @click="failedOnly = false">清除筛选</button>
         </div>
-        <div class="tree-scroll">
-          <n-tree v-if="treeData.length" block-line :draggable="!filtering"
-            :allow-drop="allowDrop" :data="treeData" :selected-keys="selectedKeys" :expanded-keys="expandedKeys"
-            @update:selected-keys="onSelect" @update:expanded-keys="updateExpanded" @drop="onDrop" />
+        <div ref="treeScroll" class="tree-scroll" :class="{ 'tree-scroll-dragging': draggingId }"
+          @pointermove="moveDrag" @pointerup="endDrag" @pointercancel="cancelDrag"
+          @lostpointercapture.self="cancelDrag" @scroll="closeServerMenu">
+          <n-tree v-if="treeData.length" block-line :node-props="treeNodeProps"
+            :data="treeData" :selected-keys="selectedKeys" :expanded-keys="expandedKeys"
+            @update:selected-keys="onSelect" @update:expanded-keys="updateExpanded" />
           <n-empty v-else size="small" class="tree-empty"
             :description="store.loading ? '正在加载服务器…' : store.loadError ? '请刷新重试' : filtering ? '没有匹配的服务器' : '还没有服务器'" />
         </div>
+        <n-dropdown trigger="manual" placement="bottom-start" role="menu" aria-label="服务器右键菜单"
+          :show="serverMenu !== null" :x="serverMenu?.x" :y="serverMenu?.y" :options="serverMenuOptions"
+          :node-props="() => ({ role: 'menuitem' })"
+          @clickoutside="closeServerMenu" @update:show="closeServerMenu" @select="editFromServerMenu" />
         <div v-if="savingLayout" class="tree-foot" role="status">正在保存排序…</div>
       </aside>
 
@@ -855,7 +975,17 @@ const selectedConnState = computed(() => selectedServer.value ? connState(select
           <div class="detail-identity">
             <div class="server-glyph"><n-icon :component="ServerOutline" size="23" /></div>
             <div class="detail-heading">
-              <h2 ref="detailTitle" tabindex="-1" class="detail-name">{{ selectedServer.name }}</h2>
+              <div class="detail-name-row">
+                <h2 ref="detailTitle" tabindex="-1" class="detail-name">{{ selectedServer.name }}</h2>
+                <n-button
+                  quaternary size="tiny" class="copy-name-btn"
+                  :title="nameCopied ? '已复制' : '复制服务器名称'"
+                  :aria-label="`复制服务器名称 ${selectedServer.name}`"
+                  @click="copyServerName(selectedServer)"
+                >
+                  <n-icon :component="nameCopied ? CheckmarkOutline : CopyOutline" size="14" />
+                </n-button>
+              </div>
               <div class="detail-sub">
                 <code>{{ selectedServer.host }}:{{ selectedServer.port }}</code>
                 <span>{{ selectedServer.username }}</span>
@@ -941,7 +1071,7 @@ const selectedConnState = computed(() => selectedServer.value ? connState(select
             <n-button v-if="!selectedGroup.isUngrouped" @click="openRename">重命名分组</n-button>
           </div>
           <p class="hint" style="margin: 12px 0 0">
-            左侧列表支持拖动：拖到某台服务器前/后 = 组内排序，拖到分组行上 = 移入该分组。
+            拖到服务器行的上半部或下半部，可插入该行的前面或后面。拖到分组标题会移到组尾。
             分组按名称排序，名称可在此重命名。
           </p>
         </n-card>
@@ -1194,6 +1324,15 @@ const selectedConnState = computed(() => selectedServer.value ? connState(select
 .tree-scroll :deep(.n-tree-node-content) { padding-left: 5px; }
 .tree-scroll :deep(.n-tree-node-content__text) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-scroll :deep(.tree-status) { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.tree-scroll :deep(.tree-grip) { color: var(--muted); }
+.tree-scroll :deep(.tree-draggable), .tree-scroll :deep(.tree-draggable .n-tree-node-content) {
+  cursor: grab; touch-action: none; user-select: none;
+}
+.tree-scroll-dragging, .tree-scroll-dragging :deep(.n-tree-node *) { cursor: grabbing; }
+.tree-scroll :deep(.tree-dragging) { opacity: 0.5; }
+.tree-scroll :deep(.tree-drop-before) { box-shadow: inset 0 2px var(--accent); }
+.tree-scroll :deep(.tree-drop-after) { box-shadow: inset 0 -2px var(--accent); }
+.tree-scroll :deep(.tree-drop-inside) { outline: 2px solid var(--accent); outline-offset: -2px; }
 .tree-scroll :deep(.n-tree-node--selected .n-tree-node-content) {
   box-shadow: inset 2px 0 var(--accent);
   animation: tree-select var(--motion-fast) ease-out;
@@ -1206,6 +1345,9 @@ const selectedConnState = computed(() => selectedServer.value ? connState(select
 .detail-identity { flex-wrap: wrap; }
 .detail-heading { flex: 1; min-width: 0; }
 .detail-name { font-size: 20px; font-weight: 680; margin: 0; overflow-wrap: anywhere; }
+.detail-name-row { display: flex; align-items: center; gap: 4px; }
+.copy-name-btn { opacity: 0.5; transition: opacity 0.15s; }
+.copy-name-btn:hover, .copy-name-btn:focus-visible { opacity: 1; }
 .detail-sub { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .server-glyph {
   display: grid; place-items: center; width: 42px; height: 42px; flex: none;

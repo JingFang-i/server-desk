@@ -59,7 +59,7 @@ export const useServersStore = defineStore("servers", {
       if (generation !== this.generation) return saved;
       const idx = this.servers.findIndex((s) => s.id === saved.id);
       if (idx >= 0) this.servers.splice(idx, 1, saved);
-      else this.servers.unshift(saved);
+      else this.servers.push(saved);
       return saved;
     },
     async remove(id: string) {
