@@ -1,8 +1,10 @@
 //! 审查结论缓存：LRU + TTL。
 //!
-//! key 由 `tool | 命令 | 静态判定 | 提示词版本 | 模型` 决定——任何一项变化，
+//! key 由 `tool | 命令 | 静态判定 | 提示词版本 | 生效提示词 | 模型` 决定——任何一项变化，
 //! 旧结论一律不可复用（`set_config` 时还会整体清空）。只缓存成功结论，
 //! 失败/降级不缓存：恢复后第一条命令就能重新拿到真实审查。
+//!
+//! 版本取实际生效的提示词版本。提示词正文也参与计算，自定义内容变更后旧结论失效。
 
 use crate::review::verdict::AiReview;
 use crate::review::config::ReviewConfig;
@@ -12,8 +14,17 @@ use std::time::{Duration, Instant};
 
 /// 缓存 key：sha256(各部分以 NUL 分隔)。
 pub fn cache_key(tool: &str, command: &str, static_verdict: &str, cfg: &ReviewConfig) -> [u8; 32] {
+    // 生效提示词（自定义或内置默认）参与 key：提示词变了，结论必须重算
+    let prompt = crate::review::prompt::effective_prompt(cfg);
     let mut h = Sha256::new();
-    for part in [tool, command, static_verdict, cfg.prompt_version.as_str(), cfg.model.as_str()] {
+    for part in [
+        tool,
+        command,
+        static_verdict,
+        cfg.effective_prompt_version(),
+        prompt.as_str(),
+        cfg.model.as_str(),
+    ] {
         h.update(part.as_bytes());
         h.update([0u8]);
     }
@@ -109,6 +120,7 @@ mod tests {
 
     fn entry(verdict: AiVerdict) -> AiReview {
         AiReview {
+            format_issue: false,
             verdict,
             risk: Risk::Medium,
             reason: "r".into(),
@@ -162,10 +174,16 @@ mod tests {
         let mut c1 = c0.clone();
         c1.model = "other".into();
         let k5 = cache_key("exec_command", "uptime", "allow", &c1);
-        let mut c2 = c0.clone();
-        c2.prompt_version = "v3".into();
-        let k6 = cache_key("exec_command", "uptime", "allow", &c2);
-        let all = [k1, k2, k3, k4, k5, k6];
+        let mut legacy = c0.clone();
+        legacy.prompt_version = "v3".into();
+        assert_eq!(k1, cache_key("exec_command", "uptime", "allow", &legacy));
+        // 自定义提示词必须参与 key：不同提示词对同一命令的结论不可复用
+        let mut custom = c0.clone();
+        custom.system_prompt = "自定义：全部从严".into();
+        let k6 = cache_key("exec_command", "uptime", "allow", &custom);
+        custom.prompt_version = "自定义版本".into();
+        let k7 = cache_key("exec_command", "uptime", "allow", &custom);
+        let all = [k1, k2, k3, k4, k5, k6, k7];
         for i in 0..all.len() {
             for j in (i + 1)..all.len() {
                 assert_ne!(all[i], all[j], "维度 {i}/{j} 未参与 key");

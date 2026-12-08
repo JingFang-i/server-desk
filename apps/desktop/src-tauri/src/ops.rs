@@ -216,8 +216,14 @@ fn start_static_approval(
     server_id: Option<&str>,
     approval_label: &str,
 ) -> tokio::sync::oneshot::Receiver<bool> {
-    let (id, rx) = register_approval(state, server_id.unwrap_or_default(), approval_label, command, None);
-    if state.reviewer.config().enabled {
+    let waiting = state.reviewer.config().enabled.then(|| crate::approvals::ApprovalReview {
+        verdict: "pending",
+        risk: None,
+        reason: "模型意见就绪后会更新，当前可按静态规则处理审批".into(),
+        cached: false,
+    });
+    let (id, rx) = register_approval(state, server_id.unwrap_or_default(), approval_label, command, waiting.as_ref());
+    if waiting.is_some() {
         let state = Arc::clone(state);
         let command = command.to_string();
         let server_id = server_id.map(str::to_string);
@@ -232,10 +238,8 @@ fn start_static_approval(
                 },
                 server_id.as_deref(),
             ).await;
-            if let Some(note) = outcome.ai_note {
-                if state.approvals.set_ai_note(&id, note) {
-                    let _ = state.handle.emit("approvals-updated", ());
-                }
+            if state.approvals.set_ai_note(&id, outcome.ai_note) {
+                let _ = state.handle.emit("approvals-updated", ());
             }
         }));
     }

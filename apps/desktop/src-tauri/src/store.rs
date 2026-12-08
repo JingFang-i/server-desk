@@ -731,7 +731,8 @@ impl Store {
         let mut stmt = conn
             .prepare(
                 "SELECT id,ts,tool,server_name,ai_verdict,final_verdict,risk,reason,categories,\
-                 model,latency_ms,cached,error FROM ai_review_log ORDER BY id DESC LIMIT ?1",
+                 model,latency_ms,cached,error,static_verdict,command_digest \
+                 FROM ai_review_log ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|e| format!("查询审查日志失败: {e}"))?;
         let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<crate::review::ReviewEntry> {
@@ -749,6 +750,8 @@ impl Store {
                 latency_ms: r.get(10)?,
                 cached: r.get::<_, i64>(11)? != 0,
                 error: r.get(12)?,
+                static_verdict: r.get(13)?,
+                command_digest: r.get(14)?,
             })
         };
         let rows = stmt
@@ -931,6 +934,8 @@ mod tests {
         assert_eq!(all[0].categories, vec!["data", "network"], "categories JSON 往返");
         assert_eq!(all[0].latency_ms, 42);
         assert_eq!(all[0].server_name, "web-01");
+        assert_eq!(all[0].static_verdict, "allow");
+        assert_eq!(all[0].command_digest, "uptime");
         assert_eq!(store.recent_reviews(1).unwrap().len(), 1, "limit 生效");
         store.set_meta(crate::review::config::META_CONFIG, "fixture").unwrap();
         store.set_meta(crate::review::config::META_KEY_BLOB, "fixture").unwrap();

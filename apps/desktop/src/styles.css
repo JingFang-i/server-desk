@@ -21,6 +21,22 @@
 
 * { box-sizing: border-box; }
 
+/* 桌面应用默认禁止文字选中：避免点击/拖动时出现蓝色选区。
+   输入控件与内容型标签（日志、命令、配置 JSON 等 pre/code）放行——
+   复制命令与日志是本工具的核心操作，不能禁。 */
+* {
+  user-select: none;
+  -webkit-user-select: none;
+}
+input, textarea, [contenteditable="true"] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+pre, code {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 html, body, #app {
   height: 100%;
   margin: 0;

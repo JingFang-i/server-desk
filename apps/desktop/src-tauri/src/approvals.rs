@@ -73,12 +73,12 @@ impl Approvals {
     }
 
     /// 审批可能已被处理，只有有效待审批项才更新意见。
-    pub fn set_ai_note(&self, id: &str, note: ApprovalReview) -> bool {
+    pub fn set_ai_note(&self, id: &str, note: Option<ApprovalReview>) -> bool {
         let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = entries.get_mut(id).filter(|e| e.deadline > Instant::now()) else {
             return false;
         };
-        entry.pending.ai_note = Some(note);
+        entry.pending.ai_note = note;
         true
     }
 
@@ -115,17 +115,19 @@ impl Approvals {
 fn review_note_updates_pending_entry_only() {
     let approvals = Approvals::default();
     let (tx, mut rx) = oneshot::channel();
-    let pending = approvals.create("server", "服务器", "uptime", None, tx);
-    assert!(approvals.pending()[0].ai_note.is_none());
+    let waiting = ApprovalReview { verdict: "pending", risk: None, reason: String::new(), cached: false };
+    let pending = approvals.create("server", "服务器", "uptime", Some(&waiting), tx);
+    assert_eq!(approvals.pending()[0].ai_note.as_ref().unwrap().verdict, "pending");
+    assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     let note = ApprovalReview {
         verdict: "review",
         risk: Some("medium"),
         reason: "建议人工确认".into(),
         cached: false,
     };
-    assert!(approvals.set_ai_note(&pending.id, note.clone()));
+    assert!(approvals.set_ai_note(&pending.id, Some(note.clone())));
     assert_eq!(approvals.pending()[0].ai_note.as_ref().map(|note| note.reason.as_str()), Some("建议人工确认"));
     assert!(approvals.decide(&pending.id, true));
     assert_eq!(rx.try_recv(), Ok(true));
-    assert!(!approvals.set_ai_note(&pending.id, note));
+    assert!(!approvals.set_ai_note(&pending.id, Some(note)));
 }

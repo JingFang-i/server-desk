@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   NButton,
@@ -157,13 +157,19 @@ const rvMaxTokens = ref(120);
 const rvFailurePolicy = ref("escalate");
 const rvDenyMode = ref("escalate");
 const rvSendCtx = ref(false);
+const rvSystemPrompt = ref("");
+const rvDefaultPrompt = ref("");
 const rvSaving = ref(false);
 const rvTesting = ref(false);
 const rvTestResult = ref<ReviewTestResult | null>(null);
 const rvRecent = ref<ReviewEntry[]>([]);
+const rvRecentLoading = ref(false);
+let rvDraftVersion = 0;
 
-const providerPresets: { label: string; baseUrl: string; model: string; protocol?: ReviewProtocol }[] = [
-  { label: "本地 Ollama（零出网）", baseUrl: "http://127.0.0.1:11434/v1", model: "openbmb/minicpm5-2b:latest" },
+const providerPresets: {
+  label: string; baseUrl: string; model: string; protocol?: ReviewProtocol; timeoutMs?: number; maxTokens?: number;
+}[] = [
+  { label: "本地 Ollama（零出网）", baseUrl: "http://127.0.0.1:11434/v1", model: "openbmb/minicpm5-2b:latest", timeoutMs: 15000, maxTokens: 1024 },
   { label: "LM Studio（零出网）", baseUrl: "http://127.0.0.1:1234/v1", model: "" },
   { label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
   { label: "月之暗面 Kimi", baseUrl: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },
@@ -183,8 +189,10 @@ function applyPreset(label: string) {
   const p = providerPresets.find((x) => x.label === label);
   if (!p) return;
   if (p.baseUrl) rvBaseUrl.value = p.baseUrl;
-  if (p.model) rvModel.value = p.model;
-  if (p.protocol) rvProtocol.value = p.protocol;
+  if (p.baseUrl) rvModel.value = p.model;
+  rvProtocol.value = p.protocol ?? "openaicompat";
+  if (p.timeoutMs !== undefined) rvTimeoutMs.value = p.timeoutMs;
+  if (p.maxTokens !== undefined) rvMaxTokens.value = p.maxTokens;
 }
 
 const failurePolicyOptions = [
@@ -199,51 +207,116 @@ const denyModeOptions = [
 
 function verdictTagType(v: string): "success" | "warning" | "error" | "default" {
   if (v === "allow") return "success";
-  if (v === "review") return "warning";
-  if (v === "deny") return "error";
+  if (v === "review" || v === "approval" || v === "error") return "warning";
+  if (v === "deny" || v === "blocked") return "error";
   return "default";
+}
+
+const verdictLabels: Record<string, string> = {
+  allow: "放行", review: "建议审批", deny: "建议拒绝", error: "降级",
+  skipped: "未送审", approval: "需审批", blocked: "已拦截",
+};
+
+function fillReviewForm(info: ReviewInfo) {
+  rv.value = info;
+  rvEnabled.value = info.enabled;
+  rvProtocol.value = info.protocol;
+  rvBaseUrl.value = info.baseUrl;
+  rvModel.value = info.model;
+  rvTimeoutMs.value = info.timeoutMs;
+  rvMaxTokens.value = info.maxTokens;
+  rvFailurePolicy.value = info.failurePolicy;
+  rvDenyMode.value = info.denyMode;
+  rvSendCtx.value = info.sendServerContext;
+  rvDefaultPrompt.value = info.defaultSystemPrompt;
+  rvSystemPrompt.value = info.systemPrompt.trim() || info.defaultSystemPrompt;
+  rvKeyInput.value = "";
 }
 
 async function loadReview() {
   try {
-    rv.value = await api.aiReviewInfo();
-    rvEnabled.value = rv.value.enabled;
-    rvProtocol.value = rv.value.protocol;
-    rvBaseUrl.value = rv.value.baseUrl;
-    rvModel.value = rv.value.model;
-    rvTimeoutMs.value = rv.value.timeoutMs;
-    rvMaxTokens.value = rv.value.maxTokens;
-    rvFailurePolicy.value = rv.value.failurePolicy;
-    rvDenyMode.value = rv.value.denyMode;
-    rvSendCtx.value = rv.value.sendServerContext;
-    rvRecent.value = await api.aiReviewRecent(20);
+    fillReviewForm(await api.aiReviewInfo());
+    await refreshReviewRecords();
   } catch (e) {
     message.error(String(e));
   }
 }
 
+async function refreshReviewRecords() {
+  rvRecentLoading.value = true;
+  try {
+    rvRecent.value = await api.aiReviewRecent(20);
+  } catch (e) {
+    message.error(String(e));
+  } finally {
+    rvRecentLoading.value = false;
+  }
+}
+
+/**
+ * 系统提示词相对后端保存值是否被改过。
+ * 为空视为「与默认一致」——用户清空编辑框等于恢复默认。
+ */
+const rvPromptDirty = computed(() => {
+  const saved = rv.value?.systemPrompt.trim() ?? "";
+  const current = rvSystemPrompt.value.trim();
+  if (!current) return saved !== ""; // 清空 = 想回到默认
+  return current !== (saved || rv.value?.defaultSystemPrompt.trim() || "");
+});
+
+/** 编辑框填回内置默认提示词（保存后生效） */
+function restoreDefaultPrompt() {
+  rvSystemPrompt.value = rvDefaultPrompt.value;
+}
+
+const rvDraft = computed<Omit<ReviewConfig, "enabled">>(() => ({
+  baseUrl: rvBaseUrl.value.trim().replace(/\/+$/, ""),
+  model: rvModel.value.trim(),
+  protocol: rvProtocol.value,
+  timeoutMs: rvTimeoutMs.value ?? rv.value?.timeoutMs ?? 4000,
+  maxInputBytes: rv.value?.maxInputBytes ?? 8192,
+  maxTokens: rvMaxTokens.value ?? rv.value?.maxTokens ?? 120,
+  failurePolicy: rvFailurePolicy.value as ReviewConfig["failurePolicy"],
+  denyMode: rvDenyMode.value as ReviewConfig["denyMode"],
+  reviewFiles: rv.value?.reviewFiles ?? false,
+  sendServerContext: rvSendCtx.value,
+  cacheTtlSecs: rv.value?.cacheTtlSecs ?? 1800,
+  promptVersion: rv.value?.promptVersion ?? "v4",
+  systemPrompt: rvSystemPrompt.value.trim() === rvDefaultPrompt.value.trim() ? "" : rvSystemPrompt.value.trim(),
+}));
+
+watch([rvBaseUrl, rvProtocol], () => { rvKeyInput.value = ""; }, { flush: "sync" });
+watch([rvDraft, rvKeyInput], () => {
+  rvDraftVersion += 1;
+  rvTestResult.value = null;
+}, { flush: "sync" });
+
+const rvNeedsTest = computed(() => {
+  if (!rvEnabled.value) return false;
+  const saved = rv.value;
+  const draft = rvDraft.value;
+  return !saved?.enabled || !!rvKeyInput.value.trim() ||
+    draft.baseUrl !== saved.baseUrl || draft.protocol !== saved.protocol || draft.model !== saved.model ||
+    draft.systemPrompt !== saved.systemPrompt || draft.timeoutMs !== saved.timeoutMs ||
+    draft.maxTokens !== saved.maxTokens || draft.sendServerContext !== saved.sendServerContext;
+});
+const rvSaveNeedsTest = computed(() => rvNeedsTest.value && !rvTestResult.value?.ok);
+
 async function saveReview() {
+  if (rvSaving.value || rvSaveNeedsTest.value) return;
+  const enabled = rvEnabled.value;
+  const saved = rv.value;
+  // 关闭时使用当前已保存的配置，未完成的草稿不会影响关闭操作。
+  const disabling = !enabled && saved?.enabled;
+  const cfg: ReviewConfig = { ...(disabling ? saved : rvDraft.value), enabled };
+  const key = disabling ? undefined : rvKeyInput.value.trim() || undefined;
+  const version = rvDraftVersion;
   rvSaving.value = true;
   try {
-    const cfg: ReviewConfig = {
-      enabled: rvEnabled.value,
-      baseUrl: rvBaseUrl.value,
-      model: rvModel.value,
-      protocol: rvProtocol.value,
-      timeoutMs: rvTimeoutMs.value,
-      maxInputBytes: rv.value?.maxInputBytes ?? 8192,
-      maxTokens: rvMaxTokens.value,
-      failurePolicy: rvFailurePolicy.value as ReviewConfig["failurePolicy"],
-      denyMode: rvDenyMode.value as ReviewConfig["denyMode"],
-      reviewFiles: rv.value?.reviewFiles ?? false,
-      sendServerContext: rvSendCtx.value,
-      cacheTtlSecs: rv.value?.cacheTtlSecs ?? 1800,
-      promptVersion: rv.value?.promptVersion ?? "v2",
-    };
-    // 端点变更时，后端会移除旧 Key；保存成功后清空输入框
-    rv.value = await api.aiReviewSave(cfg, rvKeyInput.value.trim() || undefined);
-    rvKeyInput.value = "";
-    message.success(rv.value.enabled ? "AI 审查配置已保存并热生效" : "AI 审查已关闭");
+    const info = await api.aiReviewSave(cfg, key);
+    if (!disabling && version === rvDraftVersion && enabled === rvEnabled.value) fillReviewForm(info);
+    else rv.value = info;
+    message.success(info.enabled ? "AI 审查配置已保存并热生效" : "AI 审查已关闭");
   } catch (e) {
     message.error(String(e));
   } finally {
@@ -252,15 +325,15 @@ async function saveReview() {
 }
 
 async function testReview() {
+  if (rvTesting.value || rvSaving.value) return;
   rvTesting.value = true;
   rvTestResult.value = null;
+  const version = rvDraftVersion;
   try {
-    const r = await api.aiReviewTest();
-    rvTestResult.value = r;
-    if (r.ok) message.success(`连通正常：${r.model || "模型"}（${r.latencyMs}ms）`);
-    else message.error(r.error || "测试失败");
+    const result = await api.aiReviewTest({ ...rvDraft.value, enabled: rvEnabled.value }, rvKeyInput.value.trim() || undefined);
+    if (version === rvDraftVersion) rvTestResult.value = result;
   } catch (e) {
-    message.error(String(e));
+    if (version === rvDraftVersion) message.error(String(e));
   } finally {
     rvTesting.value = false;
   }
@@ -696,13 +769,13 @@ async function copy(text: string, label: string) {
     <n-card id="sec-review" title="AI 智能审查（实验性）" size="small" style="max-width: 720px; margin-top: 16px">
       <p class="hint" style="margin: 0 0 6px">
         启用后，AI 的每条命令在静态规则判定之后，会再交给一个你配置的模型做语义安全审查；
-        结论只会让判定更严格（放行/转人工/建议拒绝）。待审命令文本会先做凭据脱敏再发送到所选服务——
-        选「本地 Ollama / LM Studio」可完全零出网。
+        结论只会让判定更严格。所选服务会收到系统提示词、工具、静态判定和待审命令。
+        服务器上下文默认关闭。使用本机模型可将这些信息留在本机。
       </p>
       <div class="row">
         <div class="label">
           <div>启用 AI 审查</div>
-          <div class="desc">关闭时行为与此功能上线前完全一致（静态规则 + 人工审批 + 审计）</div>
+          <div class="desc">当前{{ rv?.enabled ? "已启用" : "已关闭" }}，保存后应用开关变更。</div>
         </div>
         <n-switch v-model:value="rvEnabled" />
       </div>
@@ -737,7 +810,8 @@ async function copy(text: string, label: string) {
         <div class="label">
           <div>API Key</div>
           <div class="desc">
-            保存后仅显示掩码（{{ rv?.keyMask || "未配置" }}）。地址变更时请填写新 Key，留空会清除旧 Key。
+            已保存：{{ rv?.keyMask || "未配置" }}。远端服务必填，本机回环可留空。
+            切换地址或协议后，请按新服务要求填写 Key。
           </div>
         </div>
         <n-input
@@ -774,14 +848,14 @@ async function copy(text: string, label: string) {
       <div class="row">
         <div class="label">
           <div>审查失败时（超时 / 网络 / 解析）</div>
-          <div class="desc">连续失败 3 次进入 60s 熔断，冷却期内不再调用模型</div>
+          <div class="desc">此设置处理静态规则放行后的失败。连续失败 3 次后暂停调用模型 60 秒。</div>
         </div>
         <n-select v-model:value="rvFailurePolicy" :options="failurePolicyOptions" style="width: 220px" />
       </div>
       <div class="row">
         <div class="label">
           <div>AI 判「拒绝」时</div>
-          <div class="desc">转人工审批保留你的最终裁决权；直接拒绝不产生审批卡</div>
+          <div class="desc">「直接拒绝」只适用于静态规则原本放行的命令。静态规则要求审批时，模型异步补充意见。</div>
         </div>
         <n-select v-model:value="rvDenyMode" :options="denyModeOptions" style="width: 220px" />
       </div>
@@ -792,31 +866,64 @@ async function copy(text: string, label: string) {
         </div>
         <n-switch v-model:value="rvSendCtx" />
       </div>
+      <div class="row rv-prompt-row">
+        <div class="label">
+          <div>系统提示词（可自定义）</div>
+          <div class="desc">
+            告诉模型如何判定命令风险的角色设定与标准。当前内容即生效内容：
+            与内置默认一致时按默认处理（后续版本升级默认会自动跟随），改动后按你写的判定。
+            提示词随请求发送给所选服务，请勿填写凭据或其他敏感信息。
+          </div>
+        </div>
+        <n-button size="small" :disabled="!rvPromptDirty" @click="restoreDefaultPrompt">恢复默认</n-button>
+      </div>
+      <textarea
+        v-model="rvSystemPrompt"
+        class="rules-input rv-prompt-input"
+        rows="14"
+        spellcheck="false"
+        aria-label="AI 审查系统提示词"
+      />
+      <p v-if="rvPromptDirty" class="hint" style="margin: 6px 0 0">
+        提示词有未保存的改动，点下方「保存 AI 审查配置」后生效；保存会清空旧的审查结论缓存
+      </p>
       <div class="row">
         <div class="label">
-          <div>连通性测试</div>
-          <div class="desc">用一条固定的安全命令真实调用一次模型</div>
+          <div>试审当前配置</div>
+          <div class="desc">用固定只读样本 uptime 验证判定。审查关闭时也可以试审。</div>
         </div>
-        <n-button size="small" :loading="rvTesting" :disabled="!rvEnabled" @click="testReview">测试连接</n-button>
+        <n-button size="small" :loading="rvTesting" :disabled="rvSaving || !rv || !rvDraft.baseUrl || !rvDraft.model" @click="testReview">试审</n-button>
       </div>
       <div v-if="rvTestResult" class="test-result" :class="rvTestResult.ok ? 'ok' : 'bad'">
-        <template v-if="rvTestResult.ok">
-          ✓ {{ rvTestResult.model }}（{{ rvTestResult.latencyMs }}ms）：{{ rvTestResult.content || "（空响应）" }}
-        </template>
-        <template v-else>✗ {{ rvTestResult.error }}</template>
+        <div>{{ rvTestResult.responseReceived ? "已收到模型输出" : "未取得模型输出" }} · {{ rvTestResult.latencyMs }} ms</div>
+        <div>模型判定 {{ verdictLabels[rvTestResult.aiVerdict] }} · 最终判定 {{ verdictLabels[rvTestResult.finalVerdict] }}</div>
+        <div v-if="rvTestResult.model">{{ rvTestResult.model }}</div>
+        <div v-if="rvTestResult.error">{{ rvTestResult.error }}</div>
+        <div v-if="rvTestResult.reason && rvTestResult.reason !== rvTestResult.error">{{ rvTestResult.reason }}</div>
       </div>
       <template #footer>
-        <n-button type="primary" :loading="rvSaving" @click="saveReview">保存 AI 审查配置</n-button>
+        <n-button type="primary" :loading="rvSaving" :disabled="!rv || rvSaveNeedsTest" @click="saveReview">保存 AI 审查配置</n-button>
+        <span v-if="rvSaveNeedsTest" class="hint rv-save-hint">当前配置试审通过后可保存启用</span>
       </template>
-      <div class="rv-recent-title">最近审查记录</div>
-      <n-empty v-if="!rvRecent.length" size="small" description="暂无记录（审查产生的结论会显示在这里）" />
+      <div class="rv-recent-title">
+        <span>最近审查记录</span>
+        <n-button size="tiny" :loading="rvRecentLoading" @click="refreshReviewRecords">刷新</n-button>
+      </div>
+      <n-empty v-if="!rvRecentLoading && !rvRecent.length" size="small" description="暂无审查记录" />
       <div v-for="e in rvRecent" :key="e.id" class="rv-recent-item">
-        <n-tag size="small" :type="verdictTagType(e.aiVerdict)" :bordered="false">
-          {{ e.aiVerdict }}{{ e.cached ? "·缓存" : "" }}
-        </n-tag>
-        <span class="rv-tool">{{ e.tool }}</span>
-        <span class="rv-reason">{{ e.reason || e.error || "—" }}</span>
-        <span class="rv-latency">{{ e.latencyMs }}ms</span>
+        <div class="rv-record-row">
+          <time :datetime="e.ts">{{ new Date(e.ts).toLocaleString() }}</time>
+          <span class="rv-tool">{{ e.tool }}</span>
+          <span v-if="e.model">{{ e.model }}</span>
+          <span>{{ e.latencyMs }} ms{{ e.cached ? "（缓存）" : "" }}</span>
+        </div>
+        <div class="rv-record-row">
+          <n-tag size="small" :type="verdictTagType(e.staticVerdict)" :bordered="false">静态 {{ verdictLabels[e.staticVerdict] }}</n-tag>
+          <n-tag size="small" :type="verdictTagType(e.aiVerdict)" :bordered="false">AI {{ verdictLabels[e.aiVerdict] }}</n-tag>
+          <n-tag size="small" :type="verdictTagType(e.finalVerdict)" :bordered="false">最终 {{ verdictLabels[e.finalVerdict] }}</n-tag>
+        </div>
+        <div v-if="e.commandDigest" class="rv-tool">{{ e.commandDigest }}</div>
+        <div v-if="e.reason" class="rv-reason">{{ e.reason }}</div>
       </div>
     </n-card>
 
@@ -1008,32 +1115,40 @@ async function copy(text: string, label: string) {
   background: rgba(232, 128, 128, 0.08);
 }
 .rv-recent-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   margin-top: 16px;
   font-weight: 600;
   font-size: 13px;
 }
+/* 提示词行：说明文字很长，按钮顶部对齐而不是垂直居中 */
+.rv-prompt-row { align-items: flex-start; }
+.rv-prompt-row .n-button { margin-top: 2px; flex-shrink: 0; }
+.rv-prompt-input { margin-top: 2px; }
 .rv-recent-item {
+  display: grid;
+  gap: 4px;
+  padding: 9px 0;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.1);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.rv-record-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 0;
-  border-bottom: 1px dashed rgba(255, 255, 255, 0.06);
-  font-size: 12px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
 }
 .rv-tool {
   font-family: ui-monospace, Menlo, monospace;
   opacity: 0.7;
-  flex-shrink: 0;
 }
 .rv-reason {
-  flex: 1;
   opacity: 0.85;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
-.rv-latency {
-  opacity: 0.5;
-  flex-shrink: 0;
+.rv-save-hint {
+  margin-inline-start: 8px;
 }
 </style>

@@ -62,6 +62,8 @@ pub struct AiReview {
     pub verdict: AiVerdict,
     pub risk: Risk,
     pub reason: String,
+    /// 结论字段有缺失或无效，保留保守判定并标记降级。
+    pub format_issue: bool,
     /// 风险类别（模型输出，最多取 4 个）：destructive/credential/network/
     /// privilege/service/data/unknown；缺失为空。仅展示与日志用，不参与合并序。
     /// 消费方：R8.4 审批卡展示、R8.5 审查日志（当前先采集）。
@@ -81,6 +83,7 @@ impl AiReview {
             verdict: AiVerdict::Review,
             risk: Risk::Medium,
             reason: reason.to_owned(),
+            format_issue: false,
             categories: Vec::new(),
             cached: false,
             latency_ms: 0,
@@ -152,8 +155,9 @@ pub(super) fn parse_redacted(
                 "destructive" | "credential" | "network" | "privilege" | "service" | "data" | "unknown"
             )))
         });
+        let format_issue = verdict.is_none() || risk.is_none() || reason.is_empty() || !categories_valid;
         let (verdict, reason) = match verdict {
-            Some(AiVerdict::Allow) if risk.is_none() || reason.is_empty() || !categories_valid => {
+            Some(AiVerdict::Allow) if format_issue => {
                 (AiVerdict::Review, "模型放行结论缺少必填字段或字段无效，需人工确认".into())
             }
             Some(verdict) => (verdict, if reason.is_empty() {
@@ -173,6 +177,7 @@ pub(super) fn parse_redacted(
                 verdict,
                 risk: risk.unwrap_or(Risk::Medium),
                 reason,
+                format_issue,
                 categories: parse_categories(&v, &redact),
                 cached: false,
                 latency_ms: 0,
@@ -186,7 +191,9 @@ pub(super) fn parse_redacted(
         return Ok(review);
     }
     if objects.iter().any(|obj| serde_json::from_str::<serde_json::Value>(obj).is_ok()) {
-        return Ok(AiReview::manual_confirmation("模型输出缺少审查结论，需人工确认"));
+        let mut review = AiReview::manual_confirmation("模型输出缺少审查结论，需人工确认");
+        review.format_issue = true;
+        return Ok(review);
     }
     Err("响应中未找到可解析的 JSON 对象".to_string())
 }
@@ -309,6 +316,7 @@ mod tests {
 
     fn ai(verdict: AiVerdict) -> Result<AiReview, String> {
         Ok(AiReview {
+            format_issue: false,
             verdict,
             risk: Risk::Medium,
             reason: "测试理由".to_string(),

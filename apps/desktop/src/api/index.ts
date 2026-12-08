@@ -78,7 +78,7 @@ export interface ExecResult {
 }
 
 export interface ApprovalReview {
-  verdict: "allow" | "review" | "deny" | "error";
+  verdict: "pending" | "local" | "allow" | "review" | "deny" | "error";
   risk: "low" | "medium" | "high" | "critical" | null;
   reason: string;
   cached: boolean;
@@ -230,20 +230,26 @@ export interface ReviewConfig {
   sendServerContext: boolean;
   cacheTtlSecs: number;
   promptVersion: string;
+  /** 自定义系统提示词；留空 = 使用内置默认 */
+  systemPrompt: string;
 }
 
 export interface ReviewInfo extends ReviewConfig {
   hasKey: boolean;
   /** sk-****abcd 形态掩码；明文 Key 永不出后端 */
   keyMask: string;
+  /** 内置默认提示词：设置页展示与「恢复默认」用 */
+  defaultSystemPrompt: string;
 }
 
 export interface ReviewTestResult {
   ok: boolean;
+  responseReceived: boolean;
   latencyMs: number;
   model: string;
-  /** 模型原始输出（截断，仅诊断用） */
-  content: string;
+  aiVerdict: string;
+  finalVerdict: string;
+  reason: string;
   error: string;
 }
 
@@ -252,6 +258,8 @@ export interface ReviewEntry {
   ts: string;
   tool: string;
   serverName: string;
+  commandDigest: string;
+  staticVerdict: string;
   /** allow | review | deny | error | skipped */
   aiVerdict: string;
   /** allow | approval | blocked */
@@ -371,7 +379,8 @@ export const api = {
   aiReviewInfo: () => invoke<ReviewInfo>("ai_review_info"),
   aiReviewSave: (config: ReviewConfig, apiKey?: string) =>
     invoke<ReviewInfo>("ai_review_save", { config, apiKey: apiKey ?? null }),
-  aiReviewTest: () => invoke<ReviewTestResult>("ai_review_test"),
+  aiReviewTest: (config: ReviewConfig, apiKey?: string) =>
+    invoke<ReviewTestResult>("ai_review_test", { config, apiKey: apiKey ?? null }),
   aiReviewRecent: (limit?: number) => invoke<ReviewEntry[]>("ai_review_recent", { limit }),
   // 备份与恢复
   backupInfo: () => invoke<BackupInfo>("backup_info"),

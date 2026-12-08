@@ -723,7 +723,7 @@ pub fn ai_review_info(
     Ok(state.reviewer.info(&state.store, &state.vault))
 }
 
-/// 保存审查配置并热生效。同一端点留空保留 Key，端点变更时移除旧 Key。
+/// 保存审查配置并热生效。端点和协议均相同时，留空保留已保存 Key。
 /// Key 加密落盘；审计只记配置事实与「key 是否更新」，绝不记 Key 本体。
 #[tauri::command]
 pub fn ai_review_save(
@@ -746,9 +746,8 @@ pub fn ai_review_save(
         "ai_review_save",
         &truncate(
             &format!(
-                "AI 审查配置：enabled={} model={} timeout={}ms 失败策略={} 拒绝策略={} key={}",
+                "AI 审查配置：enabled={} timeout={}ms 失败策略={} 拒绝策略={} key={}",
                 saved.enabled,
-                saved.model,
                 saved.timeout_ms,
                 saved.failure_policy.as_str(),
                 saved.deny_mode.as_str(),
@@ -761,81 +760,28 @@ pub fn ai_review_save(
     Ok(state.reviewer.info(&state.store, &state.vault))
 }
 
-/// 连通性测试结果：`ok=false` 时 error 带原因，前端直接展示。
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewTestResult {
-    pub ok: bool,
-    pub latency_ms: u64,
-    pub model: String,
-    /// 模型原始输出（截断展示，仅诊断用；R8.3 起由正式解析器消费）
-    pub content: String,
-    pub error: String,
-}
-
-/// 连通性测试：用一条固定的安全命令真实调用一次模型。
-/// 不产生审查日志（R8.5），但写审计；错误信息已单行化截断。
+/// 试审设置页草稿，只记录脱敏后的诊断结果。
 #[tauri::command]
-pub async fn ai_review_test(state: State<'_, Arc<AppState>>) -> Result<ReviewTestResult, String> {
-    let state = state.inner().clone();
-    let (cfg, _, key) = state.reviewer.request_settings(&state.store, &state.vault);
-    if !cfg.enabled {
-        return Err("AI 审查未启用：请先开启并保存配置".into());
-    }
-    let key = key?.filter(|k| !k.trim().is_empty());
-    let Some(key) = key else {
-        return Err("未配置 API Key".into());
+pub async fn ai_review_test(
+    state: State<'_, Arc<AppState>>,
+    config: crate::review::ReviewConfig,
+    api_key: Option<String>,
+) -> Result<crate::review::ReviewTestResult, String> {
+    let result = state.reviewer
+        .test_draft(&state.store, &state.vault, &state.guard, config, api_key.as_deref())
+        .await;
+    let (detail, outcome) = match &result {
+        Ok(test) => (
+            format!(
+                "AI 草稿试审：模型判定={} 最终判定={} {}ms",
+                test.ai_verdict, test.final_verdict, test.latency_ms,
+            ),
+            if test.ok { "ok" } else { "error" },
+        ),
+        Err(_) => ("AI 草稿试审：配置校验未通过".into(), "error"),
     };
-    let outcome = crate::review::client::chat_json(
-        state.reviewer.http(&cfg)?,
-        &cfg,
-        Some(&key),
-        "你是服务器运维命令的安全审查员。只输出 JSON，不要解释。",
-        r#"{"tool":"exec_command","command":"uptime"}"#,
-        std::time::Instant::now() + std::time::Duration::from_millis(u64::from(cfg.timeout_ms)),
-    )
-    .await;
-    match outcome {
-        Ok(o) => {
-            let model = crate::review::client::redact(&state.guard, &key, &o.model);
-            let content = crate::review::client::redact(&state.guard, &key, &o.content);
-            ops::audit(
-                &state,
-                "user",
-                None,
-                "ai_review_test",
-                &truncate(
-                    &format!("AI 审查连通性测试：model={model} {}ms", o.latency_ms),
-                    AUDIT_DETAIL_MAX,
-                ),
-                "ok",
-            );
-            Ok(ReviewTestResult {
-                ok: true,
-                latency_ms: o.latency_ms,
-                model,
-                content: truncate(&content, 120),
-                error: String::new(),
-            })
-        }
-        Err(e) => {
-            ops::audit(
-                &state,
-                "user",
-                None,
-                "ai_review_test",
-                &truncate(&format!("AI 审查连通性测试失败：{e}"), AUDIT_DETAIL_MAX),
-                "error",
-            );
-            Ok(ReviewTestResult {
-                ok: false,
-                latency_ms: 0,
-                model: cfg.model,
-                content: String::new(),
-                error: truncate(&e, ERROR_MAX),
-            })
-        }
-    }
+    ops::audit(&state, "user", None, "ai_review_test", &detail, outcome);
+    result
 }
 
 /// 最近审查记录（`ai_review_log` 表，新→旧），设置页展示。
@@ -844,7 +790,11 @@ pub fn ai_review_recent(
     state: State<'_, Arc<AppState>>,
     limit: Option<i64>,
 ) -> Result<Vec<crate::review::ReviewEntry>, String> {
-    state.store.recent_reviews(limit.unwrap_or(20))
+    let mut entries = state.store.recent_reviews(limit.unwrap_or(20))?;
+    for entry in &mut entries {
+        entry.command_digest = state.guard.sanitize(&entry.command_digest);
+    }
+    Ok(entries)
 }
 
 // ---------- 审批 ----------

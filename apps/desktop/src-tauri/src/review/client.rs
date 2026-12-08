@@ -150,8 +150,11 @@ async fn send(req: reqwest::RequestBuilder, cfg: &ReviewConfig) -> Result<reqwes
 }
 
 /// 先遮盖本次请求的已知凭据，再复用通用脱敏。
-pub(crate) fn redact(guard: &crate::guard::Guard, key: &str, text: &str) -> String {
-    guard.sanitize(&text.replace(key, "[REDACTED]"))
+pub(crate) fn redact(guard: &crate::guard::Guard, key: Option<&str>, text: &str) -> String {
+    match key.filter(|key| !key.is_empty()) {
+        Some(key) => guard.sanitize(&text.replace(key, "[REDACTED]")),
+        None => guard.sanitize(text),
+    }
 }
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;

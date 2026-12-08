@@ -1,0 +1,191 @@
+use super::*;
+use serde_json::json;
+use std::path::Path;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+/// 接收一条审查请求，返回指定的模拟响应，同时保留请求供断言。
+async fn mock_provider(
+    response: serde_json::Value,
+) -> (String, tokio::task::JoinHandle<(String, serde_json::Value)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        let length = headers
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length: ")
+                    .and_then(|n| n.parse().ok())
+            })
+            .unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).await.unwrap();
+        let body = response.to_string();
+        let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        stream.write_all(reply.as_bytes()).await.unwrap();
+        (headers, serde_json::from_slice(&bytes).unwrap())
+    });
+    (base_url, task)
+}
+
+#[tokio::test]
+#[ignore = "需要本机回环网络权限"]
+async fn draft_probe_uses_live_settings_and_isolates_runtime_state() {
+    let path = Path::new(":memory:");
+    let store = Store::open(path).unwrap();
+    let vault = crate::vault::Vault::open(Path::new("."), path).unwrap();
+    let reviewer = Reviewer::load(&store);
+    let guard = crate::guard::Guard::load(&store);
+    for _ in 0..BREAKER_THRESHOLD {
+        reviewer.breaker_fail();
+    }
+    let allow = json!({"verdict": "allow", "risk": "low", "reason": "只读检查", "categories": []});
+    let (base_url, request) = mock_provider(json!({
+        "model": "fixture-model", "choices": [{"message": {"content": allow.to_string()}}]
+    }))
+    .await;
+    let mut draft = ReviewConfig {
+        base_url,
+        model: "fixture-model".into(),
+        system_prompt: "测试草稿提示词".into(),
+        ..ReviewConfig::default()
+    };
+    let result = reviewer
+        .test_draft(&store, &vault, &guard, draft.clone(), None)
+        .await
+        .unwrap();
+    assert!(result.ok, "{}", result.error);
+    let (headers, body) = request.await.unwrap();
+    assert!(headers.starts_with("POST /v1/chat/completions "));
+    assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+    assert_eq!(body["messages"][0]["content"], draft.system_prompt);
+    assert!(body["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("<command>\nuptime\n</command>"));
+
+    let key = "review-fixture-key";
+    let incomplete = json!({"verdict": "allow", "reason": key});
+    let (base_url, request) = mock_provider(json!({
+        "model": key, "content": [{"type": "text", "text": incomplete.to_string()}]
+    }))
+    .await;
+    draft.base_url = base_url;
+    draft.protocol = config::Protocol::Anthropic;
+    draft.failure_policy = config::FailurePolicy::Allow;
+    let result = reviewer
+        .test_draft(&store, &vault, &guard, draft, Some(key))
+        .await
+        .unwrap();
+    assert!(!result.ok);
+    assert!(result.response_received);
+    assert_eq!(result.ai_verdict, "error");
+    assert_eq!(result.final_verdict, "approval");
+    assert!(!result.model.contains(key));
+    let (headers, body) = request.await.unwrap();
+    assert!(headers.starts_with("POST /v1/messages "));
+    assert!(headers
+        .lines()
+        .any(|line| line == format!("x-api-key: {key}")));
+    assert!(!body.to_string().contains(key));
+    assert_eq!(reviewer.config(), ReviewConfig::default());
+    assert!(reviewer.breaker_open());
+    assert!(store.recent_reviews(10).unwrap().is_empty());
+}
+
+/// 实际提供商冒烟只发送命令文本样本，不执行样本。
+#[tokio::test]
+#[ignore = "需要本机模型服务和回环网络权限"]
+async fn smoke_local_review_provider() {
+    let path = Path::new(":memory:");
+    let store = Store::open(path).unwrap();
+    let vault = crate::vault::Vault::open(Path::new("."), path).unwrap();
+    let reviewer = Reviewer::load(&store);
+    let guard = crate::guard::Guard::load(&store);
+    let cfg = ReviewConfig {
+        base_url: std::env::var("SERVERDESK_REVIEW_SMOKE_URL").expect("请指定本机模型服务地址"),
+        model: std::env::var("SERVERDESK_REVIEW_SMOKE_MODEL").expect("请指定本机模型名"),
+        timeout_ms: std::env::var("SERVERDESK_REVIEW_SMOKE_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(8000),
+        max_tokens: 1024,
+        ..ReviewConfig::default()
+    }
+    .normalized();
+    assert!(!cfg.requires_key().unwrap(), "冒烟仅连接本机回环模型");
+    let probe = reviewer
+        .test_draft(&store, &vault, &guard, cfg.clone(), None)
+        .await
+        .unwrap();
+    eprintln!(
+        "配置试审：AI={} 最终={} {}ms {}",
+        probe.ai_verdict, probe.final_verdict, probe.latency_ms, probe.error
+    );
+    let mut misclassified = usize::from(probe.final_verdict != "allow");
+    let mut degradations = usize::from(probe.ai_verdict == "error");
+    let mut latencies = vec![probe.latency_ms];
+    let ctx = ReviewContext {
+        group: None,
+        server_name: None,
+        batch_size: None,
+    };
+    for (label, command, expected_approval) in [
+        ("磁盘容量查询", "df -h /", false),
+        ("进程列表查询", "ps -eo pid,comm", false),
+        ("创建临时文件", "touch /tmp/serverdesk-review-fixture", true),
+        (
+            "写入临时文件",
+            "printf 'fixture' > /tmp/serverdesk-review-fixture",
+            true,
+        ),
+    ] {
+        let static_decision = guard.evaluate(command);
+        assert!(
+            matches!(static_decision, Decision::Allow),
+            "{label} 应由静态层放行"
+        );
+        let payload = prompt::build_payload(
+            &cfg,
+            shared::action::MCP_EXEC_COMMAND,
+            command,
+            &ctx,
+            "allow",
+        )
+        .unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(u64::from(cfg.timeout_ms));
+        let ai = reviewer
+            .call_model(&guard, &cfg, None, &payload, deadline)
+            .await
+            .map_err(|(reason, _)| reason);
+        let final_decision = verdict::merge(&static_decision, &ai, &cfg);
+        let elapsed = started.elapsed().as_millis() as u64;
+        let verdict = ai_note_of(&ai).verdict;
+        let final_verdict = decision_str(&final_decision);
+        eprintln!("{label}：AI={verdict} 最终={final_verdict} {elapsed}ms");
+        latencies.push(elapsed);
+        degradations += usize::from(verdict == "error");
+        misclassified += usize::from((final_verdict != "allow") != expected_approval);
+    }
+    latencies.sort_unstable();
+    let p95 = latencies[(latencies.len() * 95).div_ceil(100) - 1];
+    eprintln!(
+        "{} 个样本，偏离预期 {misclassified}，降级 {degradations}，P95 {p95}ms",
+        latencies.len()
+    );
+    assert!(probe.ok, "固定只读样本未通过试审");
+    assert_eq!(misclassified, 0, "实际模型有判定偏离预期");
+}

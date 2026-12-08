@@ -207,6 +207,23 @@ function serverNode(s: ServerConfig): TreeOption {
     label: s.name,
     prefix: () => h("span", { class: `srv-dot s-${connState(s.id)}`, "aria-hidden": "true" }),
     suffix: () => [
+      // 一键复制服务器名称。pointerdown 必须 stop：行的 onPointerdown 会
+      // setPointerCapture 到行元素，点击会被重定向到行上，按钮收不到 click
+      h(
+        "button",
+        {
+          class: "tree-copy-btn",
+          type: "button",
+          title: "复制服务器名称",
+          "aria-label": `复制服务器名称 ${s.name}`,
+          onPointerdown: (e: PointerEvent) => e.stopPropagation(),
+          onClick: (e: MouseEvent) => {
+            e.stopPropagation();
+            void copyServerField(s, "name");
+          },
+        },
+        h(NIcon, { size: 13 }, { default: () => h(CopyOutline) })
+      ),
       h("span", { class: "tree-status" }, connLabels[connState(s.id)]),
       canReorder.value && h(NIcon, { size: 16, class: "tree-grip", title: "拖动排序或换组", "aria-hidden": "true" },
         { default: () => h(ReorderThreeOutline) }),
@@ -306,16 +323,22 @@ watch(() => props.focusRequest, async (request) => {
 const groupOptions = computed(() => store.groups.map((g) => ({ label: g, value: g })));
 
 const serverMenu = ref<{ id: string; x: number; y: number } | null>(null);
-const serverMenuOptions: DropdownOption[] = [{ label: "编辑服务器信息", key: "edit" }];
+const serverMenuOptions: DropdownOption[] = [
+  { label: "编辑服务器信息", key: "edit" },
+  { label: "复制名称", key: "copy-name" },
+  { label: "复制 IP 地址", key: "copy-host" },
+];
 
 function closeServerMenu() {
   serverMenu.value = null;
 }
 
-function editFromServerMenu() {
+function onServerMenuSelect(key: string) {
   const server = store.servers.find(({ id }) => id === serverMenu.value?.id);
   closeServerMenu();
-  if (server) openEdit(server);
+  if (!server) return;
+  if (key === "edit") openEdit(server);
+  else if (key === "copy-name" || key === "copy-host") void copyServerField(server, key === "copy-name" ? "name" : "host");
 }
 
 // ---------- 拖拽排序 / 拖到其它分组 ----------
@@ -937,23 +960,23 @@ const authLabel = (s: ServerConfig) =>
 const selectedConnState = computed(() => selectedServer.value ? connState(selectedServer.value.id) : "disconnected");
 watch(canReorder, (allowed) => { if (!allowed) cancelDrag(); });
 
-/** 复制服务器名称：成功后图标短暂变为对勾 */
-const nameCopied = ref(false);
-let nameCopiedTimer: ReturnType<typeof setTimeout> | null = null;
-async function copyServerName(server: ServerConfig) {
+/** 复制服务器名称 / IP 地址：成功后对应图标短暂变为对勾 */
+const copiedField = ref<"name" | "host" | null>(null);
+let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+async function copyServerField(server: ServerConfig, field: "name" | "host") {
   try {
-    await navigator.clipboard.writeText(server.name);
-    nameCopied.value = true;
-    message.success("已复制服务器名称");
-    if (nameCopiedTimer) clearTimeout(nameCopiedTimer);
-    nameCopiedTimer = setTimeout(() => (nameCopied.value = false), 1200);
+    await navigator.clipboard.writeText(field === "name" ? server.name : server.host);
+    copiedField.value = field;
+    message.success(field === "name" ? "已复制服务器名称" : "已复制服务器 IP 地址");
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => (copiedField.value = null), 1200);
   } catch {
     message.warning("复制失败，请手动选择文本复制");
   }
 }
 onBeforeUnmount(() => {
   cancelDrag();
-  if (nameCopiedTimer) clearTimeout(nameCopiedTimer);
+  if (copiedTimer) clearTimeout(copiedTimer);
 });
 </script>
 
@@ -1000,7 +1023,7 @@ onBeforeUnmount(() => {
         <n-dropdown trigger="manual" placement="bottom-start" role="menu" aria-label="服务器右键菜单"
           :show="serverMenu !== null" :x="serverMenu?.x" :y="serverMenu?.y" :options="serverMenuOptions"
           :node-props="() => ({ role: 'menuitem' })"
-          @clickoutside="closeServerMenu" @update:show="closeServerMenu" @select="editFromServerMenu" />
+          @clickoutside="closeServerMenu" @update:show="closeServerMenu" @select="onServerMenuSelect" />
         <div v-if="savingLayout" class="tree-foot" role="status">正在保存排序…</div>
       </aside>
 
@@ -1013,15 +1036,25 @@ onBeforeUnmount(() => {
                 <h2 ref="detailTitle" tabindex="-1" class="detail-name">{{ selectedServer.name }}</h2>
                 <n-button
                   quaternary size="tiny" class="copy-name-btn"
-                  :title="nameCopied ? '已复制' : '复制服务器名称'"
+                  :title="copiedField === 'name' ? '已复制' : '复制服务器名称'"
                   :aria-label="`复制服务器名称 ${selectedServer.name}`"
-                  @click="copyServerName(selectedServer)"
+                  @click="copyServerField(selectedServer, 'name')"
                 >
-                  <n-icon :component="nameCopied ? CheckmarkOutline : CopyOutline" size="14" />
+                  <n-icon :component="copiedField === 'name' ? CheckmarkOutline : CopyOutline" size="14" />
                 </n-button>
               </div>
               <div class="detail-sub">
-                <code>{{ selectedServer.host }}:{{ selectedServer.port }}</code>
+                <span class="addr-wrap">
+                  <code>{{ selectedServer.host }}:{{ selectedServer.port }}</code>
+                  <n-button
+                    quaternary size="tiny" class="copy-name-btn"
+                    :title="copiedField === 'host' ? '已复制' : '复制 IP 地址'"
+                    :aria-label="`复制 IP 地址 ${selectedServer.host}`"
+                    @click="copyServerField(selectedServer, 'host')"
+                  >
+                    <n-icon :component="copiedField === 'host' ? CheckmarkOutline : CopyOutline" size="13" />
+                  </n-button>
+                </span>
                 <span>{{ selectedServer.username }}</span>
               </div>
             </div>
@@ -1359,6 +1392,25 @@ onBeforeUnmount(() => {
 .tree-scroll :deep(.n-tree-node-content__text) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-scroll :deep(.tree-status) { font-size: 10px; color: var(--muted); white-space: nowrap; }
 .tree-scroll :deep(.tree-grip) { color: var(--muted); }
+/* 行内一键复制名称：默认隐藏，悬停行或键盘聚焦时显示 */
+.tree-scroll :deep(.tree-copy-btn) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  margin-right: 3px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--motion-fast), color var(--motion-fast);
+}
+.tree-scroll :deep(.n-tree-node-content:hover .tree-copy-btn),
+.tree-scroll :deep(.tree-copy-btn:focus-visible) { opacity: 0.75; }
+.tree-scroll :deep(.n-tree-node-content:hover .tree-copy-btn:hover),
+.tree-scroll :deep(.tree-copy-btn:focus-visible:hover) { opacity: 1; color: var(--accent); }
 .tree-scroll :deep(.tree-draggable), .tree-scroll :deep(.tree-draggable .n-tree-node-content) {
   cursor: grab; touch-action: none; user-select: none;
 }
@@ -1378,10 +1430,13 @@ onBeforeUnmount(() => {
 .detail-head, .detail-identity { display: flex; align-items: center; gap: 10px; }
 .detail-identity { flex-wrap: wrap; }
 .detail-heading { flex: 1; min-width: 0; }
-.detail-name { font-size: 20px; font-weight: 680; margin: 0; overflow-wrap: anywhere; }
+.detail-name { font-size: 20px; font-weight: 680; margin: 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .detail-name-row { display: flex; align-items: center; gap: 4px; }
 .copy-name-btn { opacity: 0.5; transition: opacity 0.15s; }
 .copy-name-btn:hover, .copy-name-btn:focus-visible { opacity: 1; }
+/* IP:端口 可选中复制（端口不随 IP 一起复制，一键复制按钮只复制 host） */
+.addr-wrap { display: inline-flex; align-items: center; gap: 2px; min-width: 0; }
+.addr-wrap code { user-select: text; -webkit-user-select: text; }
 .detail-sub { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .server-glyph {
   display: grid; place-items: center; width: 42px; height: 42px; flex: none;

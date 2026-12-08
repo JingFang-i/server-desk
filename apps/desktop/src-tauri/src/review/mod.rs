@@ -26,6 +26,7 @@ use crate::store::{ReviewLogRow, Store};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 /// 审查调用独立限流（次/分钟）：与工具调用限流分开，保护审查 API 成本。
 /// 超限时应用配置的失败策略，并标记降级审计。
@@ -108,10 +109,32 @@ impl Reviewer {
         &self,
         store: &Store,
         vault: &crate::vault::Vault,
-    ) -> (ReviewConfig, u64, Result<Option<zeroize::Zeroizing<String>>, String>) {
+    ) -> (ReviewConfig, u64, Result<Option<Zeroizing<String>>, String>) {
         let settings = self.cfg.read().unwrap_or_else(|p| p.into_inner());
         let key = if settings.0.enabled { config::load_api_key(store, vault) } else { Ok(None) };
         (settings.0.clone(), settings.1, key)
+    }
+
+    /// 草稿试审和正式保存共用凭据选择规则，避免切换服务时复用旧 Key。
+    fn resolve_key(
+        store: &Store,
+        vault: &crate::vault::Vault,
+        previous: &ReviewConfig,
+        draft: &ReviewConfig,
+        new_key: Option<&str>,
+    ) -> Result<Option<Zeroizing<String>>, String> {
+        let key = match new_key.map(str::trim).filter(|key| !key.is_empty()) {
+            Some(key) => Some(Zeroizing::new(key.to_owned())),
+            None if previous.same_service(draft) => config::load_api_key(store, vault)?,
+            None => None,
+        };
+        if draft.requires_key()? && key.is_none() {
+            return Err("远端审查服务需要配置 API Key".into());
+        }
+        if key.as_deref().is_some_and(|key| config_contains_key(draft, key)) {
+            return Err("模型名称或审查提示词含有 API Key，请移除后重试".into());
+        }
+        Ok(key)
     }
 
     pub fn set_config(
@@ -122,16 +145,20 @@ impl Reviewer {
         key: Option<&str>,
     ) -> Result<(), String> {
         let mut settings = self.cfg.write().unwrap_or_else(|p| p.into_inner());
-        let previous_endpoint = settings.0.endpoint().ok();
-        let same_endpoint = settings.0.base_url == cfg.base_url
-            || (previous_endpoint.is_some() && previous_endpoint == cfg.endpoint().ok());
-        let key_blob = match key.map(str::trim).filter(|k| !k.is_empty()) {
+        let key = key.map(str::trim).filter(|key| !key.is_empty());
+        if cfg.enabled && key.is_none() {
+            Self::resolve_key(store, vault, &settings.0, &cfg, key)?;
+        }
+        let key_blob = match key {
             Some(key) => {
                 cfg.endpoint()?;
+                if config_contains_key(&cfg, key) {
+                    return Err("模型名称或审查提示词含有 API Key，请移除后重试".into());
+                }
                 let dek = vault.dek().map_err(|e| e.to_string())?;
                 Some(config::encode_key_blob(&dek, key)?)
             }
-            None if !same_endpoint => Some(String::new()),
+            None if !settings.0.same_service(&cfg) => Some(String::new()),
             None => None,
         };
         save_config(store, &cfg, key_blob.as_deref())?;
@@ -163,6 +190,91 @@ impl Reviewer {
         let url = cfg.endpoint()?;
         let client = if config::is_loopback(&url) { &self.local_http } else { &self.http };
         client.as_ref().ok_or_else(|| "无法初始化审查 HTTP 客户端".to_string())
+    }
+
+    /// 草稿试审只发固定样本，运行期缓存、熔断、日志和审批队列均不参与。
+    pub(crate) async fn test_draft(
+        &self,
+        store: &Store,
+        vault: &crate::vault::Vault,
+        guard: &crate::guard::Guard,
+        cfg: ReviewConfig,
+        key: Option<&str>,
+    ) -> Result<ReviewTestResult, String> {
+        let cfg = cfg.normalized();
+        cfg.validate()?;
+        cfg.endpoint()?;
+        if cfg.model.is_empty() {
+            return Err("请填写审查模型名称".into());
+        }
+        let key = {
+            let settings = self.cfg.read().unwrap_or_else(|p| p.into_inner());
+            Self::resolve_key(store, vault, &settings.0, &cfg, key)?
+        };
+        let key = key.as_deref().map(String::as_str);
+        let ctx = ReviewContext {
+            group: None,
+            server_name: None,
+            batch_size: None,
+        };
+        let static_decision = Decision::Allow;
+        let payload = prompt::build_payload(
+            &cfg,
+            shared::action::MCP_EXEC_COMMAND,
+            "uptime",
+            &ctx,
+            decision_str(&static_decision),
+        )?;
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(u64::from(cfg.timeout_ms));
+        let result = self.call_model(guard, &cfg, key, &payload, deadline).await;
+        let response_received = !matches!(&result, Err((_, "call_failed")));
+        let ai = result.map_err(|(reason, _)| reason);
+        let final_decision = verdict::merge(&static_decision, &ai, &cfg);
+        let note = ai_note_of(&ai);
+        let error = match &ai {
+            Ok(review) if review.format_issue => "模型返回的判定字段不完整或无效".into(),
+            Ok(review) if review.verdict != verdict::AiVerdict::Allow => {
+                "只读样本 uptime 的预期判定为放行".into()
+            }
+            Ok(_) => String::new(),
+            Err(reason) => reason.clone(),
+        };
+        Ok(ReviewTestResult {
+            ok: error.is_empty(),
+            response_received,
+            latency_ms: ai.as_ref().map_or_else(
+                |_| started.elapsed().as_millis() as u64,
+                |review| review.latency_ms,
+            ),
+            model: ai.as_ref().map(|review| review.model.clone())
+                .unwrap_or_else(|_| client::redact(guard, key, &cfg.model)),
+            ai_verdict: note.verdict,
+            final_verdict: decision_str(&final_decision),
+            reason: note.reason,
+            error,
+        })
+    }
+
+    async fn call_model(
+        &self,
+        guard: &crate::guard::Guard,
+        cfg: &ReviewConfig,
+        key: Option<&str>,
+        payload: &str,
+        deadline: Instant,
+    ) -> Result<verdict::AiReview, (String, &'static str)> {
+        let http = self.http(cfg).map_err(|reason| (reason, "call_failed"))?;
+        let out = client::chat_json(http, cfg, key, &prompt::effective_prompt(cfg), payload, deadline)
+            .await
+            .map_err(|reason| (crate::text::summary(&reason, 120), "call_failed"))?;
+        let mut review = verdict::parse_redacted(&out.content, |text| client::redact(guard, key, text))
+            .map_err(|reason| (reason, "parse"))?;
+        review.latency_ms = out.latency_ms;
+        review.model = crate::text::summary(&client::redact(guard, key, &out.model), 120);
+        review.tokens_in = out.tokens_in;
+        review.tokens_out = out.tokens_out;
+        Ok(review)
     }
 
     async fn permit(&self) -> tokio::sync::SemaphorePermit<'_> {
@@ -206,6 +318,23 @@ impl Reviewer {
     }
 }
 
+fn config_contains_key(cfg: &ReviewConfig, key: &str) -> bool {
+    !key.is_empty() && (cfg.model.contains(key) || prompt::effective_prompt(cfg).contains(key))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewTestResult {
+    pub ok: bool,
+    pub response_received: bool,
+    pub latency_ms: u64,
+    pub model: String,
+    pub ai_verdict: &'static str,
+    pub final_verdict: &'static str,
+    pub reason: String,
+    pub error: String,
+}
+
 #[cfg(test)]
 #[test]
 fn endpoint_change_clears_legacy_key_without_replacement() {
@@ -225,6 +354,37 @@ fn endpoint_change_clears_legacy_key_without_replacement() {
     assert!(!config::has_key(&store));
     assert_eq!(config::load_config(&store), cfg);
 }
+
+#[cfg(test)]
+#[test]
+fn protocol_change_does_not_reuse_saved_key() {
+    let path = std::path::Path::new(":memory:");
+    let store = Store::open(path).unwrap();
+    let vault = crate::vault::Vault::open(std::path::Path::new("."), path).unwrap();
+    let mut cfg = ReviewConfig {
+        base_url: "https://provider.example.invalid/v1".into(),
+        model: "fixture-model".into(),
+        ..ReviewConfig::default()
+    };
+    config::save_config(&store, &cfg, Some("fixture-blob")).unwrap();
+    let reviewer = Reviewer::load(&store);
+    cfg.protocol = config::Protocol::Anthropic;
+    let error = Reviewer::resolve_key(&store, &vault, &reviewer.config(), &cfg, None).unwrap_err();
+    assert_eq!(error, "远端审查服务需要配置 API Key");
+    cfg.enabled = true;
+    assert!(reviewer.set_config(&store, &vault, cfg.clone(), None).is_err());
+    assert!(config::has_key(&store));
+    cfg.enabled = false;
+    reviewer.set_config(&store, &vault, cfg.clone(), None).unwrap();
+    assert!(!config::has_key(&store));
+    cfg.base_url = "http://127.0.0.1:11434/v1".into();
+    cfg.enabled = true;
+    reviewer.set_config(&store, &vault, cfg.clone(), None).unwrap();
+    assert_eq!(reviewer.config(), cfg);
+}
+
+#[cfg(test)]
+mod probe_tests;
 
 /// 审查步骤的结构化输出：合并后的最终判定 + 给审批卡展示的 AI 意见。
 pub struct ReviewOutcome {
@@ -252,14 +412,13 @@ pub(crate) async fn review_and_merge(
     ctx: &ReviewContext<'_>,
     server_id: Option<&str>,
 ) -> ReviewOutcome {
+    let started = Instant::now();
     let (cfg, generation, api_key) = state.reviewer.request_settings(&state.store, &state.vault);
     if !cfg.enabled {
         return ReviewOutcome::plain(static_decision);
     }
-    let redact = |text: &str| match &api_key {
-        Ok(Some(key)) if !key.is_empty() => client::redact(&state.guard, key, text),
-        _ => state.guard.sanitize(text),
-    };
+    let key_text = api_key.as_ref().ok().and_then(Option::as_deref).map(String::as_str);
+    let redact = |text: &str| client::redact(&state.guard, key_text, text);
     let safe_command = redact(command);
     let safe_group = ctx.group.map(redact);
     let safe_name = ctx.server_name.map(redact);
@@ -276,17 +435,26 @@ pub(crate) async fn review_and_merge(
             return ReviewOutcome::plain(Decision::Blocked("审查配置已变化，请重新提交".into()));
         }
         let decision = verdict::merge(&static_decision, &ai, &cfg);
+        let skipped = matches!(tag, "blocked_by_static" | "credential_input" | "input_budget");
         let (label, cached) = match &ai {
+            _ if skipped => ("skipped", false),
+            Ok(review) if review.format_issue && review.verdict != verdict::AiVerdict::Deny => {
+                ("error", false)
+            }
             Ok(review) => (review.verdict.as_str(), review.cached),
-            Err(_) if tag == "blocked_by_static" => ("skipped", false),
             Err(_) => ("error", false),
         };
         let mut outcome = record_review(
             state, server_id, tool, command, &safe_command, static_str, label, &decision,
-            ai.as_ref().ok(), tag, cached, &cfg, &safe_ctx,
+            &ai, tag, cached, started.elapsed().as_millis() as i64, &cfg, &safe_ctx,
         );
         if tag != "blocked_by_static" {
-            outcome.ai_note = Some(ai_note_of(&ai));
+            let mut note = ai_note_of(&ai);
+            if skipped {
+                note.verdict = "local";
+                note.risk = None;
+            }
+            outcome.ai_note = Some(note);
         }
         outcome
     };
@@ -294,18 +462,22 @@ pub(crate) async fn review_and_merge(
         return finish(Err("静态规则硬拒".into()), "blocked_by_static");
     }
 
-    if safe_command != command || api_key.as_ref().ok().and_then(Option::as_ref)
-        .is_some_and(|key| !key.is_empty() && cfg.model.contains(key.as_str()))
-    {
+    if safe_command != command || key_text.is_some_and(|key| config_contains_key(&cfg, key)) {
         // 命中凭据规则的命令由本地人工判断，避免将部分脱敏的参数送出。
         let reason = "识别到可能含凭据的命令或审查配置，需人工确认";
         return finish(Ok(verdict::AiReview::manual_confirmation(reason)), "credential_input");
     }
-    let payload = prompt::build_payload(&cfg, tool, &safe_command, &safe_ctx, static_str);
+    let payload = match prompt::build_payload(&cfg, tool, &safe_command, &safe_ctx, static_str) {
+        Ok(payload) => payload,
+        Err(reason) => {
+            return finish(Ok(verdict::AiReview::manual_confirmation(&reason)), "input_budget");
+        }
+    };
     let key = cache::request_key(tool, command, static_str, &cfg, &payload, generation);
     let ttl = Duration::from_secs(cfg.cache_ttl_secs);
     let api_key = match api_key {
-        Ok(Some(key)) if !key.trim().is_empty() => key,
+        Ok(Some(key)) => Some(key),
+        Ok(None) if cfg.requires_key() == Ok(false) => None,
         Ok(_) => return finish(Err("未配置审查 API Key".into()), "no_key"),
         Err(e) => return finish(Err(format!("读取审查 API Key 失败：{e}")), "key_error"),
     };
@@ -334,26 +506,12 @@ pub(crate) async fn review_and_merge(
     if state.review_rate.check(REVIEW_RATE_PER_MIN).is_err() {
         return finish(Err("审查速率已达上限".into()), "rate_limited");
     }
-    let response = match state.reviewer.http(&cfg) {
-        Ok(http) => client::chat_json(
-            http, &cfg, Some(&api_key), &prompt::system_prompt(), &payload, deadline,
-        ).await,
-        Err(e) => Err(e),
-    };
-    let (ai, tag) = match response {
-        Ok(out) => match verdict::parse_redacted(&out.content, |text| {
-            client::redact(&state.guard, &api_key, text)
-        }) {
-            Ok(mut review) => {
-                review.latency_ms = out.latency_ms;
-                review.model = client::redact(&state.guard, &api_key, &out.model);
-                review.tokens_in = out.tokens_in;
-                review.tokens_out = out.tokens_out;
-                (Ok(review), "")
-            }
-            Err(e) => (Err(e), "parse"),
-        },
-        Err(e) => (Err(crate::text::summary(&e, 120)), "call_failed"),
+    let (ai, tag) = match state.reviewer.call_model(
+        &state.guard, &cfg, api_key.as_deref().map(String::as_str), &payload, deadline,
+    ).await {
+        Ok(review) if review.format_issue => (Ok(review), "format"),
+        Ok(review) => (Ok(review), ""),
+        Err((reason, tag)) => (Err(reason), tag),
     };
     {
         let settings = state.reviewer.cfg.read().unwrap_or_else(|p| p.into_inner());
@@ -361,7 +519,7 @@ pub(crate) async fn review_and_merge(
             match &ai {
                 Ok(review) => {
                     state.reviewer.breaker_success();
-                    if ttl > Duration::ZERO {
+                    if ttl > Duration::ZERO && !review.format_issue {
                         state.reviewer.cache_put(key, review.clone());
                     }
                 }
@@ -385,22 +543,6 @@ fn decision_str(d: &Decision) -> &'static str {
     }
 }
 
-/// 跳过/失败场景的人读文案（日志 reason 字段）。
-fn skip_reason_text(tag: &str) -> String {
-    match tag {
-        "blocked_by_static" => "静态规则硬拒，未送审".to_string(),
-        "credential_input" => "可能包含凭据，未送审".to_string(),
-        "rate_limited" => "审查限流，已应用失败策略".to_string(),
-        "queue_timeout" => "等待审查并发额度超时".to_string(),
-        "breaker" => "熔断冷却中，未调用模型".to_string(),
-        "key_error" => "读取审查 API Key 失败".to_string(),
-        "no_key" => "未配置审查 API Key".to_string(),
-        "parse" => "模型输出无法解析为结论".to_string(),
-        "call_failed" => "模型调用失败（网络/超时/HTTP 错误）".to_string(),
-        other => format!("跳过/失败：{other}"),
-    }
-}
-
 /// 每次审查统一出口：写审计行 + 落 `ai_review_log` 结构化日志。
 /// 审计 outcome 约定：`ok:ai_review:*` 正常；`ai_review:degraded:*` 降级显红。
 #[allow(clippy::too_many_arguments)]
@@ -413,18 +555,17 @@ fn record_review(
     static_verdict: &str,
     ai_verdict: &str,
     final_decision: &Decision,
-    ai: Option<&verdict::AiReview>,
+    ai: &Result<verdict::AiReview, String>,
     error_tag: &str,
     cached: bool,
+    elapsed_ms: i64,
     cfg: &ReviewConfig,
     ctx: &ReviewContext<'_>,
 ) -> ReviewOutcome {
     // 审计行
-    let outcome = if error_tag == "credential_input" {
-        "ok:ai_review:skipped:credential_input".to_string()
-    } else if ai_verdict == "skipped" {
+    let outcome = if ai_verdict == "skipped" {
         format!("ok:ai_review:skipped:{error_tag}")
-    } else if ai_verdict == "error" {
+    } else if ai_verdict == "error" || error_tag == "format" {
         format!("ai_review:degraded:{error_tag}")
     } else {
         format!(
@@ -436,22 +577,24 @@ fn record_review(
     audit_review(state, server_id, tool, safe_command, &outcome);
 
     // 结构化日志（正文只存脱敏摘要 + hash，不落原始命令全文）
-    let (risk, reason, categories, model, latency, tokens_in, tokens_out) = match ai {
-        Some(v) => (
+    let (risk, reason, categories, model, tokens_in, tokens_out) = match ai {
+        Ok(v) => (
             v.risk.as_str().to_string(),
-            v.reason.clone(),
+            if v.format_issue {
+                crate::text::summary(&format!("模型判定字段不完整或无效。{}", v.reason), 200)
+            } else {
+                v.reason.clone()
+            },
             v.categories.clone(),
             v.model.clone(),
-            v.latency_ms as i64,
             if cached { 0 } else { v.tokens_in as i64 },
             if cached { 0 } else { v.tokens_out as i64 },
         ),
-        None => (
+        Err(reason) => (
             String::new(),
-            skip_reason_text(error_tag),
+            crate::text::summary(reason, 200),
             Vec::new(),
             String::new(),
-            0,
             0,
             0,
         ),
@@ -472,7 +615,7 @@ fn record_review(
         reason: reason.clone(),
         categories,
         model,
-        latency_ms: latency,
+        latency_ms: elapsed_ms,
         tokens_in,
         tokens_out,
         cached,
@@ -508,7 +651,11 @@ fn audit_review(
 fn ai_note_of(ai: &Result<verdict::AiReview, String>) -> crate::approvals::ApprovalReview {
     match ai {
         Ok(review) => crate::approvals::ApprovalReview {
-            verdict: review.verdict.as_str(),
+            verdict: if review.format_issue && review.verdict != verdict::AiVerdict::Deny {
+                "error"
+            } else {
+                review.verdict.as_str()
+            },
             risk: Some(review.risk.as_str()),
             reason: review.reason.clone(),
             cached: review.cached,
@@ -530,6 +677,8 @@ pub struct ReviewEntry {
     pub ts: String,
     pub tool: String,
     pub server_name: String,
+    pub command_digest: String,
+    pub static_verdict: String,
     /// AI 原始判定：allow | review | deny | error | skipped
     pub ai_verdict: String,
     /// 合并后的最终判定：allow | approval | blocked

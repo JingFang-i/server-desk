@@ -5,6 +5,8 @@ import type { ApprovalReview } from "../api";
 defineProps<{ note: ApprovalReview }>();
 
 const verdictLabels = {
+  pending: { label: "等待 AI 审查意见", type: "default" },
+  local: { label: "本地规则转人工", type: "warning" },
   allow: { label: "AI 未发现额外风险", type: "success" },
   review: { label: "AI 建议人工确认", type: "warning" },
   deny: { label: "AI 建议拒绝", type: "error" },

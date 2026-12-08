@@ -124,10 +124,18 @@ pub struct ReviewConfig {
     /// 审查结论缓存 TTL（秒），0 = 不缓存（R8.2 接入缓存）
     #[serde(alias = "cache_ttl_secs")]
     pub cache_ttl_secs: u64,
-    /// 提示词版本：改 prompt 必须一起升版本，缓存 key 与日志都带它
+    /// 自定义提示词使用的版本，内置提示词以代码中的版本为准。
     #[serde(alias = "prompt_version")]
     pub prompt_version: String,
+    /// 自定义系统提示词；留空白 = 使用内置默认（`prompt::system_prompt`）。
+    /// 保存时钳制长度（UTF-8 边界安全），缓存 key 掺入生效提示词（cache::cache_key）。
+    #[serde(alias = "system_prompt")]
+    pub system_prompt: String,
 }
+
+/// 自定义系统提示词的字节上限：给模型配置留足空间，同时防止把超大文本
+/// 拼进每次审查请求拖垮小模型（本地 2B 模型上下文有限）。
+pub const SYSTEM_PROMPT_MAX_BYTES: usize = 20000;
 
 impl Default for ReviewConfig {
     fn default() -> Self {
@@ -144,13 +152,22 @@ impl Default for ReviewConfig {
             review_files: false,
             send_server_context: false,
             cache_ttl_secs: 1800,
-            // v2：few-shot 锚定判定粒度（R8.3）；缓存 key 含此版本，升版本即失效旧结论
-            prompt_version: "v2".to_string(),
+            prompt_version: crate::review::prompt::DEFAULT_PROMPT_VERSION.to_string(),
+            // 空 = 使用内置默认提示词
+            system_prompt: String::new(),
         }
     }
 }
 
 impl ReviewConfig {
+    pub(super) fn effective_prompt_version(&self) -> &str {
+        if self.system_prompt.trim().is_empty() {
+            crate::review::prompt::DEFAULT_PROMPT_VERSION
+        } else {
+            &self.prompt_version
+        }
+    }
+
     /// 保存前的归一化：去空白、钳制数值范围。
     pub fn normalized(mut self) -> Self {
         self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
@@ -159,6 +176,15 @@ impl ReviewConfig {
         self.max_input_bytes = self.max_input_bytes.clamp(1024, 65536);
         self.max_tokens = self.max_tokens.clamp(64, 4096);
         self.cache_ttl_secs = self.cache_ttl_secs.min(86400);
+        self.system_prompt = self.system_prompt.trim().to_string();
+        // 超长按 UTF-8 边界安全截断（截断后的提示词仍完整可用，只是少了尾巴）
+        if self.system_prompt.len() > SYSTEM_PROMPT_MAX_BYTES {
+            let mut end = SYSTEM_PROMPT_MAX_BYTES;
+            while end > 0 && !self.system_prompt.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.system_prompt.truncate(end);
+        }
         self
     }
 
@@ -175,6 +201,16 @@ impl ReviewConfig {
             return Err("prompt_version 不能为空".into());
         }
         Ok(())
+    }
+
+    pub(super) fn requires_key(&self) -> Result<bool, String> {
+        Ok(!is_loopback(&self.endpoint()?))
+    }
+
+    pub(super) fn same_service(&self, other: &Self) -> bool {
+        self.protocol == other.protocol
+            && (self.base_url == other.base_url
+                || self.endpoint().is_ok_and(|url| other.endpoint().is_ok_and(|other| url == other)))
     }
 
     pub fn endpoint(&self) -> Result<reqwest::Url, String> {
@@ -300,6 +336,10 @@ pub struct ReviewInfo {
     pub send_server_context: bool,
     pub cache_ttl_secs: u64,
     pub prompt_version: String,
+    /// 自定义系统提示词（空白 = 使用默认）；原样回传供编辑，绝不含 Key
+    pub system_prompt: String,
+    /// 内置默认提示词：设置页展示与「恢复默认」用
+    pub default_system_prompt: String,
     pub has_key: bool,
     pub key_mask: String,
 }
@@ -328,7 +368,9 @@ impl ReviewInfo {
             review_files: cfg.review_files,
             send_server_context: cfg.send_server_context,
             cache_ttl_secs: cfg.cache_ttl_secs,
-            prompt_version: cfg.prompt_version.clone(),
+            prompt_version: cfg.effective_prompt_version().to_string(),
+            system_prompt: cfg.system_prompt.clone(),
+            default_system_prompt: crate::review::prompt::system_prompt(),
             has_key: has_key(store),
             key_mask,
         }
@@ -421,6 +463,37 @@ mod tests {
         assert_eq!(n.max_input_bytes, 1024);
         assert_eq!(n.max_tokens, 64);
         assert_eq!(n.cache_ttl_secs, 86400);
+    }
+
+    #[test]
+    fn normalized_trims_and_clamps_system_prompt() {
+        let mut c = ReviewConfig::default();
+        c.system_prompt = "  自定义提示词  \n".into();
+        assert_eq!(c.normalized().system_prompt, "自定义提示词", "两侧空白去除");
+        // 多字节字符不得被切碎在字节边界上
+        let mut c = ReviewConfig::default();
+        c.system_prompt = "判".repeat(SYSTEM_PROMPT_MAX_BYTES / 3 + 50);
+        let n = c.normalized();
+        assert!(n.system_prompt.len() <= SYSTEM_PROMPT_MAX_BYTES, "超长必须钳制");
+        assert!(std::panic::catch_unwind(|| n.system_prompt.chars().count()).is_ok());
+    }
+
+    /// 存量配置的内置提示词与版本随应用升级，自定义配置按原版本生效。
+    #[test]
+    fn legacy_config_without_system_prompt_uses_default() {
+        let back: ReviewConfig =
+            serde_json::from_str(r#"{"enabled":true,"base_url":"https://x.invalid/v1","model":"m"}"#)
+                .unwrap();
+        assert_eq!(back.system_prompt, "");
+        assert_eq!(back.prompt_version, "v4");
+        let mut legacy: ReviewConfig = serde_json::from_str(
+            r#"{"enabled":true,"base_url":"https://x.invalid/v1","model":"m","promptVersion":"v2"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.prompt_version, "v2");
+        assert_eq!(legacy.effective_prompt_version(), "v4");
+        legacy.system_prompt = "自定义提示词".into();
+        assert_eq!(legacy.effective_prompt_version(), "v2");
     }
 
     #[test]
