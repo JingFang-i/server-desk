@@ -41,9 +41,10 @@ gh secret set APPLE_PASSWORD --repo JingFang-i/server-desk --body "xxxx-xxxx-xxx
 
 ## 配好后会发生什么
 
-- 打 tag 发版 → macOS job 自动：导入证书 → `codesign` 用 Developer ID 签 .app → `notarytool` 公证 → staple → 打 dmg/更新包 → 产物自动挂 Release。
-- 用户下载 dmg → 双击直接打开，**不再有「已损坏」或任何安全提示**。
-- Secrets 未配置时 macOS job 不受影响（走 adhoc），其他平台照常——可以随时补配，不用改任何代码。
+- 推送发布标签后，macOS job 在测试通过后导入证书。sidecar 签名预检与 Tauri 打包共用同一个临时钥匙串，钥匙串在打包后清理。Tauri 完成 Developer ID 签名、公证与 staple 后上传 DMG 和更新包。
+- CI 的 macOS 发布需要配置签名凭据。侧重钥匙串和时间戳的预检最多运行 3 分钟，macOS 打包及公证步骤最多运行 30 分钟。
+
+已有 Release 缺少 macOS 产物时，可从 `main` 手动运行 `release.yml`，填写 `macos_release_tag`。这会使用当前流水线的签名流程构建标签对应的应用，并把 macOS 安装包与更新条目补到原 Release。
 
 ## 验证（配好 Secrets 后发一版检查）
 

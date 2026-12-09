@@ -6,6 +6,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      macos_release_tag:
+        description: 已有 Release 的标签，填写后只补发 macOS
+        type: string
+        required: false
 
 jobs:
   build:
@@ -14,19 +19,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macos-latest # Apple Silicon
-            rust_targets: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin
-          - platform: windows-latest # x64
-            rust_targets: ""
-            args: ""
-          - platform: ubuntu-22.04 # Debian/Ubuntu x64（glibc 2.35，兼容 Debian 12+）
-            rust_targets: x86_64-unknown-linux-gnu
-            args: --target x86_64-unknown-linux-gnu
+        platform: ${{ fromJSON(inputs.macos_release_tag && '["macos-latest"]' || '["macos-latest","windows-latest","ubuntu-22.04"]') }}
     runs-on: ${{ matrix.platform }}
+    env:
+      RELEASE_TAG: ${{ inputs.macos_release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+      RUST_TARGET: ${{ (matrix.platform == 'macos-latest' && 'aarch64-apple-darwin') || (matrix.platform == 'ubuntu-22.04' && 'x86_64-unknown-linux-gnu') || '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.macos_release_tag && format('refs/tags/{0}', inputs.macos_release_tag) || github.ref }}
+          fetch-depth: 0
+
+      - name: Verify existing release for macOS recovery
+        if: inputs.macos_release_tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "v$(jq -r '.version' apps/desktop/src-tauri/tauri.conf.json)" = "$RELEASE_TAG"
+          test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')" = false
 
       - name: Install Linux deps (Tauri)
         if: matrix.platform == 'ubuntu-22.04'
@@ -55,7 +66,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_targets }}
+          targets: ${{ env.RUST_TARGET }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -73,40 +84,42 @@ jobs:
       - name: Build MCP sidecar (bundled as app resource)
         run: cargo build --release -p serverdesk-mcp
 
-      # macOS 顺序敏感：先建钥匙串 → 签 target 里的 sidecar 原件 → 再复制进
-      # src-tauri/resources（bundler 随后整包签名+公证；保留钥匙串在 search list
-      # 供 bundler 的 APPLE_SIGNING_IDENTITY 使用）
-      - name: Setup macOS signing keychain
-        if: runner.os == 'macOS'
-        run: bash scripts/setup-macos-keychain.sh
-        working-directory: apps/desktop
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-
-      - name: Codesign MCP sidecar (macOS)
-        if: runner.os == 'macOS'
-        run: codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$GITHUB_WORKSPACE/target/release/serverdesk-mcp"
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-
-      - name: Stage sidecar into bundle resources
+      - name: Stage sidecar for workspace tests
         run: node scripts/stage-sidecar.mjs
         working-directory: apps/desktop
 
       - name: Run tests
         run: cargo test --workspace
 
+      # 签名使用同一个临时钥匙串。补发时从流水线提交读取签名脚本，应用源码仍来自发布标签。
+      - name: Setup macOS signing keychain
+        if: runner.os == 'macOS'
+        run: git show "$GITHUB_WORKFLOW_SHA:apps/desktop/scripts/setup-macos-keychain.sh" | bash
+        shell: bash
+        timeout-minutes: 3
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+
+      - name: Verify Developer ID signing on MCP sidecar
+        if: runner.os == 'macOS'
+        timeout-minutes: 3
+        run: |
+          sidecar="$GITHUB_WORKSPACE/target/release/serverdesk-mcp"
+          codesign --force --options runtime --timestamp --keychain "$SERVERDESK_SIGNING_KEYCHAIN" --sign "$APPLE_SIGNING_IDENTITY" "$sidecar"
+          codesign --verify --strict "$sidecar"
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+
       - uses: tauri-apps/tauri-action@v0
+        timeout-minutes: ${{ matrix.platform == 'macos-latest' && 30 || 360 }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # macOS Developer ID 签名 + 公证（ secrets 配好前 macOS 走 adhoc，不影响其他平台 ）
+          # 构建使用已导入的 Developer ID。证书变量只传给导入步骤，避免 Tauri 再次导入。
           # 方式一：开发者证书 .p12 + 公证专用密码（appleid.apple.com 生成）
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -117,6 +130,10 @@ jobs:
           APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseName: ${{ startsWith(github.ref, 'refs/tags/') && format('ServerDesk {0}', github.ref_name) || '' }}
-          args: ${{ matrix.args }}
+          tagName: ${{ env.RELEASE_TAG }}
+          releaseName: ${{ env.RELEASE_TAG && format('ServerDesk {0}', env.RELEASE_TAG) || '' }}
+          args: ${{ env.RUST_TARGET && format('--target {0}', env.RUST_TARGET) || '' }}
+
+      - name: Remove temporary signing keychain
+        if: always() && runner.os == 'macOS' && env.SERVERDESK_SIGNING_KEYCHAIN != ''
+        run: security delete-keychain "$SERVERDESK_SIGNING_KEYCHAIN"
