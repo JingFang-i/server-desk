@@ -181,8 +181,8 @@ impl Reviewer {
         if draft.requires_key()? && key.is_none() {
             return Err("远端审查服务需要配置 API Key".into());
         }
-        if key.as_deref().is_some_and(|key| config_contains_key(draft, key)) {
-            return Err("审查配置的公开字段含有 API Key，请移除后重试".into());
+        if let Some(key) = &key {
+            check_config_key(draft, key)?;
         }
         Ok(key)
     }
@@ -195,10 +195,8 @@ impl Reviewer {
         update: KeyUpdate<'_>,
     ) -> Result<(), String> {
         let mut settings = self.cfg.write().unwrap_or_else(|p| p.into_inner());
-        if display::display_key(store, vault).ok().flatten().as_deref()
-            .is_some_and(|key| config_contains_key(&cfg, key))
-        {
-            return Err("审查配置的公开字段含有 API Key，请移除后重试".into());
+        if let Ok(Some(key)) = display::display_key(store, vault) {
+            check_config_key(&cfg, &key)?;
         }
         if cfg.enabled {
             Self::resolve_key(store, vault, &settings.config, &cfg, update)?;
@@ -206,9 +204,7 @@ impl Reviewer {
         let key_blob = match update {
             KeyUpdate::Replace(key) => {
                 cfg.endpoint()?;
-                if config_contains_key(&cfg, key) {
-                    return Err("审查配置的公开字段含有 API Key，请移除后重试".into());
-                }
+                check_config_key(&cfg, key)?;
                 let dek = vault.dek().map_err(|e| e.to_string())?;
                 Some(config::encode_key_blob(&dek, key)?)
             }
@@ -451,9 +447,28 @@ impl Reviewer {
     }
 }
 
-fn config_contains_key(cfg: &ReviewConfig, key: &str) -> bool {
-    !key.is_empty() && (cfg.base_url.contains(key) || cfg.model.contains(key)
-        || cfg.prompt_version.contains(key) || prompt::effective_prompt(cfg).contains(key))
+/// 仅返回命中字段和处理方法，避免把字段内容或密钥带入错误信息。
+fn check_config_key(cfg: &ReviewConfig, key: &str) -> Result<(), &'static str> {
+    if key.is_empty() {
+        return Ok(());
+    }
+    if cfg.base_url.contains(key) {
+        return Err("BaseUrl 中包含与 API Key 相同的文本。请检查服务根地址，仅在 API Key 输入框填写密钥。");
+    }
+    if cfg.model.contains(key) {
+        return Err("模型名称中包含与 API Key 相同的文本。请核对模型名称和 API Key 是否填写正确。");
+    }
+    if cfg.prompt_version.contains(key) {
+        return Err("API Key 与提示词版本中的文本重合。请核对 API Key，必要时更换密钥。");
+    }
+    if cfg.system_prompt.trim().is_empty() {
+        if prompt::system_prompt().contains(key) {
+            return Err("API Key 与内置系统提示词中的文本重合。请核对 API Key；使用免鉴权的本机服务时可清除密钥。");
+        }
+    } else if cfg.system_prompt.contains(key) {
+        return Err("自定义系统提示词中包含与 API Key 相同的文本。请从提示词中移除密钥后重试。");
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -701,7 +716,7 @@ pub(crate) async fn review_and_merge(
         }
         return finish(Err(format!("读取审查 API Key 失败：{reason}")), "key_error");
     }
-    if safe_command != command || key_text.is_some_and(|key| config_contains_key(&cfg, key)) {
+    if safe_command != command || key_text.is_some_and(|key| check_config_key(&cfg, key).is_err()) {
         // 命中凭据规则的命令由本地人工判断，避免将部分脱敏的参数送出。
         let reason = "识别到可能含凭据的命令或审查配置，需人工确认";
         return finish(Ok(verdict::AiReview::manual_confirmation(reason)), "credential_input");

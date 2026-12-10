@@ -246,13 +246,17 @@ function fillReviewForm(info: ReviewInfo) {
 async function loadReview() {
   try {
     fillReviewForm(await api.aiReviewInfo());
-    await refreshReviewRecords();
   } catch (e) {
     message.error(String(e));
   }
 }
 
+function onReviewRecordsToggle(event: Event) {
+  if ((event.currentTarget as HTMLDetailsElement).open) void refreshReviewRecords();
+}
+
 async function refreshReviewRecords() {
+  if (rvRecentLoading.value) return;
   rvRecentLoading.value = true;
   try {
     rvRecent.value = await api.aiReviewRecent(20);
@@ -1007,26 +1011,26 @@ async function copy(text: string, label: string) {
         <n-button type="primary" :loading="rvSaving" :disabled="!rv || rvSaveNeedsTest" @click="saveReview">保存 AI 审查配置</n-button>
         <span v-if="rvSaveNeedsTest" class="hint rv-save-hint">请在调试面板验证配置后保存</span>
       </template>
-      <div class="rv-recent-title">
-        <span>最近审查记录</span>
+      <details class="rv-recent" @toggle="onReviewRecordsToggle">
+        <summary>最近审查记录</summary>
         <n-button size="tiny" :loading="rvRecentLoading" @click="refreshReviewRecords">刷新</n-button>
-      </div>
-      <n-empty v-if="!rvRecentLoading && !rvRecent.length" size="small" description="暂无审查记录" />
-      <div v-for="e in rvRecent" :key="e.id" class="rv-recent-item">
-        <div class="rv-record-row">
-          <time :datetime="e.ts">{{ new Date(e.ts).toLocaleString() }}</time>
-          <span class="rv-tool">{{ e.tool }}</span>
-          <span v-if="e.model">{{ e.model }}</span>
-          <span>{{ e.latencyMs }} ms{{ e.cached ? "（缓存）" : "" }}</span>
+        <n-empty v-if="!rvRecentLoading && !rvRecent.length" size="small" description="暂无审查记录" />
+        <div v-for="e in rvRecent" :key="e.id" class="rv-recent-item">
+          <div class="rv-record-row">
+            <time :datetime="e.ts">{{ new Date(e.ts).toLocaleString() }}</time>
+            <span class="rv-tool">{{ e.tool }}</span>
+            <span v-if="e.model">{{ e.model }}</span>
+            <span>{{ e.latencyMs }} ms{{ e.cached ? "（缓存）" : "" }}</span>
+          </div>
+          <div class="rv-record-row">
+            <n-tag size="small" :type="verdictTagType(e.staticVerdict)" :bordered="false">静态 {{ verdictLabels[e.staticVerdict] }}</n-tag>
+            <n-tag size="small" :type="verdictTagType(e.aiVerdict)" :bordered="false">AI {{ verdictLabels[e.aiVerdict] }}</n-tag>
+            <n-tag size="small" :type="verdictTagType(e.finalVerdict)" :bordered="false">最终 {{ verdictLabels[e.finalVerdict] }}</n-tag>
+          </div>
+          <div v-if="e.commandDigest" class="rv-tool">{{ e.commandDigest }}</div>
+          <div v-if="e.reason" class="rv-reason">{{ e.reason }}</div>
         </div>
-        <div class="rv-record-row">
-          <n-tag size="small" :type="verdictTagType(e.staticVerdict)" :bordered="false">静态 {{ verdictLabels[e.staticVerdict] }}</n-tag>
-          <n-tag size="small" :type="verdictTagType(e.aiVerdict)" :bordered="false">AI {{ verdictLabels[e.aiVerdict] }}</n-tag>
-          <n-tag size="small" :type="verdictTagType(e.finalVerdict)" :bordered="false">最终 {{ verdictLabels[e.finalVerdict] }}</n-tag>
-        </div>
-        <div v-if="e.commandDigest" class="rv-tool">{{ e.commandDigest }}</div>
-        <div v-if="e.reason" class="rv-reason">{{ e.reason }}</div>
-      </div>
+      </details>
     </n-card>
 
     <n-card id="sec-rules" title="命令安全规则（可自定义）" size="small">
@@ -1219,12 +1223,10 @@ async function copy(text: string, label: string) {
   color: #e88080;
   background: rgba(232, 128, 128, 0.08);
 }
-.rv-recent-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 16px;
+.rv-recent { margin-top: 16px; }
+.rv-recent summary {
+  cursor: pointer;
+  margin-bottom: 8px;
   font-weight: 600;
   font-size: 13px;
 }

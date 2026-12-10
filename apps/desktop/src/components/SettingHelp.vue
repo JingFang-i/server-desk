@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, useId } from "vue";
+import { HelpCircleOutline } from "@vicons/ionicons5";
 import { NPopover } from "naive-ui";
 
 defineProps<{ label: string }>();
@@ -17,7 +18,9 @@ const id = useId();
         :aria-expanded="open"
         :aria-controls="open ? id : undefined"
         @keydown.esc.stop="open = false"
-      >?</button>
+      >
+        <HelpCircleOutline aria-hidden="true" width="17" height="17" />
+      </button>
     </template>
     <div :id="id" class="help-copy"><slot /></div>
   </n-popover>
@@ -27,6 +30,7 @@ const id = useId();
 .setting-help {
   display: inline-grid;
   place-items: center;
+  flex: none;
   width: 24px;
   height: 24px;
   padding: 0;
@@ -35,15 +39,6 @@ const id = useId();
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  font: 600 11px/1 system-ui, sans-serif;
-}
-.setting-help::before {
-  content: "";
-  position: absolute;
-  width: 15px;
-  height: 15px;
-  border: 1px solid currentColor;
-  border-radius: 50%;
 }
 .setting-help:hover, .setting-help[aria-expanded="true"] { color: var(--accent); }
 .setting-help:focus-visible { outline: 2px solid var(--accent); }

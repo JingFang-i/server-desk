@@ -66,6 +66,30 @@ async fn cancelled_leader_wakes_followers_and_other_keys_run_concurrently() {
     assert_eq!(reviewer.sem.available_permits(), REVIEW_CONCURRENCY);
 }
 
+#[test]
+fn key_conflict_identifies_the_field_without_echoing_its_value() {
+    let mut cfg = ReviewConfig {
+        base_url: "https://fixture.example.invalid/v1".into(),
+        model: "fixture-model".into(),
+        prompt_version: "fixture-version".into(),
+        ..ReviewConfig::default()
+    };
+    for (key, field) in [
+        ("fixture.example", "BaseUrl"),
+        ("fixture-model", "模型名称"),
+        ("fixture-version", "提示词版本"),
+        ("uptime", "内置系统提示词"),
+    ] {
+        let error = check_config_key(&cfg, key).unwrap_err();
+        assert!(error.contains(field));
+        assert!(!error.contains(key));
+    }
+    cfg.system_prompt = "自定义内容 fixture-private".into();
+    let error = check_config_key(&cfg, "fixture-private").unwrap_err();
+    assert!(error.contains("自定义系统提示词") && !error.contains("fixture-private"));
+    assert!(check_config_key(&cfg, "uptime").is_ok());
+}
+
 #[tokio::test]
 async fn replacing_draft_key_keeps_saved_key_out_of_samples_and_settings() {
     let store = Store::open(Path::new(":memory:")).unwrap();
