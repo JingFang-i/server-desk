@@ -14,7 +14,7 @@ import { notifyPermission } from "../notifyStatus";
  * 顶部横幅（R8 后置增强）：提示音未启用 / 系统通知未授权时显式提示，一键修复——
  * 「提示音一定会响」的两个前提（音频上下文已解锁、系统通知已授权）不再靠运气。
  */
-const props = defineProps<{ /** 当前页面：已在审批中心时不再弹卡，只保留声音提醒 */ currentPage?: string }>();
+const props = defineProps<{ /** 当前页面：已在审批中心时不再弹卡，只保留声音提醒 */ currentPage?: string; unlocked: boolean }>();
 const emit = defineEmits<{ (e: "count", n: number): void; (e: "open"): void }>();
 
 const notification = useNotification();
@@ -27,8 +27,8 @@ const REMIND_MS = 30000;
 
 let pollTimer: number | undefined;
 let remindTimer: number | undefined;
-let unlisten: UnlistenFn | undefined;
-let unlistenUpdates: UnlistenFn | undefined;
+const listeners: UnlistenFn[] = [];
+let disposed = false;
 let refreshVersion = 0;
 const pending = shallowRef(new Map<string, PendingApproval>());
 let pendingCount = 0;
@@ -41,10 +41,14 @@ async function refresh() {
   const version = ++refreshVersion;
   try {
     const list = await api.approvalsPending();
-    if (version !== refreshVersion) return;
+    if (disposed || version !== refreshVersion) return;
+    const previous = pending.value;
     pending.value = new Map(list.map((item) => [item.id, item]));
     pendingCount = list.length;
     emit("count", pendingCount);
+    for (const item of list) {
+      if (!previous.has(item.id)) alertOnce(item);
+    }
   } catch {
     /* 锁定状态 / 后端未就绪：静默，等待下次轮询 */
   }
@@ -69,7 +73,7 @@ function alertOnce(item: PendingApproval) {
     title: "AI 操作待审批",
     duration: 10000,
     keepAliveOnHover: true,
-    content: () =>
+    content: () => props.unlocked ?
       h("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
         h(
           "div",
@@ -91,26 +95,29 @@ function alertOnce(item: PendingApproval) {
           },
           { default: () => "去审批中心" }
         ),
-      ]),
+      ]) : "解锁保险库后可查看待审批操作。",
   });
 }
 
-onMounted(async () => {
+onMounted(() => {
   // 音频上下文持续尝试解锁，直到真的能出声（一次失败不再永久静音）
   armAlertSound();
   window.addEventListener("focus", checkPerm);
   void checkPerm();
 
-  await refresh();
-  try {
-    unlisten = await listen<PendingApproval>("approval-requested", (event) => {
-      alertOnce(event.payload);
-      void refresh();
-    });
-    unlistenUpdates = await listen("approvals-updated", refresh);
-  } catch {
-    /* 事件通道不可用（如纯浏览器预览）时仍靠轮询更新角标 */
-  }
+  void refresh();
+  // 到达事件与轮询共用队列快照，按审批 ID 只提醒一次。
+  void Promise.allSettled([
+    listen("approval-requested", refresh),
+    listen("approvals-updated", refresh),
+  ]).then((results) => {
+    for (const result of results) {
+      if (result.status !== "fulfilled") continue;
+      if (disposed) result.value();
+      else listeners.push(result.value);
+    }
+    if (!disposed) void refresh();
+  });
   pollTimer = window.setInterval(refresh, POLL_MS);
   remindTimer = window.setInterval(() => {
     if (pendingCount > 0) playApprovalChime(true);
@@ -121,8 +128,8 @@ onUnmounted(() => {
   window.removeEventListener("focus", checkPerm);
   if (pollTimer) window.clearInterval(pollTimer);
   if (remindTimer) window.clearInterval(remindTimer);
-  unlisten?.();
-  unlistenUpdates?.();
+  disposed = true;
+  listeners.forEach(stop => stop());
 });
 </script>
 

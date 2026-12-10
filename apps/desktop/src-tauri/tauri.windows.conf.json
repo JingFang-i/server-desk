@@ -1,0 +1,26 @@
+{
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "serverdesk-notify"
+        ]
+      }
+    }
+  },
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/notification-identity.nsh"
+      },
+      "wix": {
+        "fragmentPaths": [
+          "windows/notification-identity.wxs"
+        ],
+        "componentRefs": [
+          "ServerDeskNotificationIdentity"
+        ]
+      }
+    }
+  }
+}

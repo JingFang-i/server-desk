@@ -730,14 +730,18 @@ pub fn ai_review_save(
     state: State<'_, Arc<AppState>>,
     config: crate::review::ReviewConfig,
     api_key: Option<String>,
+    clear_key: Option<bool>,
 ) -> Result<crate::review::ReviewInfo, String> {
     let cfg = config.normalized();
     cfg.validate()?;
-    let key_changed = api_key
-        .as_deref()
-        .map(|k| !k.trim().is_empty())
-        .unwrap_or(false);
-    state.reviewer.set_config(&state.store, &state.vault, cfg, api_key.as_deref())?;
+    use crate::review::KeyUpdate;
+    let update = KeyUpdate::from_input(api_key.as_deref(), clear_key.unwrap_or(false))?;
+    let key_status = match update {
+        KeyUpdate::Replace(_) => "已更新",
+        KeyUpdate::Clear => "已清除",
+        KeyUpdate::Keep => "按服务配置处理",
+    };
+    state.reviewer.set_config(&state.store, &state.vault, cfg, update)?;
     let saved = state.reviewer.config();
     ops::audit(
         &state,
@@ -751,7 +755,7 @@ pub fn ai_review_save(
                 saved.timeout_ms,
                 saved.failure_policy.as_str(),
                 saved.deny_mode.as_str(),
-                if key_changed { "已更新" } else { "未变更" },
+                key_status,
             ),
             AUDIT_DETAIL_MAX,
         ),
@@ -766,9 +770,12 @@ pub async fn ai_review_test(
     state: State<'_, Arc<AppState>>,
     config: crate::review::ReviewConfig,
     api_key: Option<String>,
+    clear_key: Option<bool>,
+    sample: Option<String>,
 ) -> Result<crate::review::ReviewTestResult, String> {
+    let update = crate::review::KeyUpdate::from_input(api_key.as_deref(), clear_key.unwrap_or(false))?;
     let result = state.reviewer
-        .test_draft(&state.store, &state.vault, &state.guard, config, api_key.as_deref())
+        .test_draft(&state.store, &state.vault, &state.guard, config, update, sample.as_deref())
         .await;
     let (detail, outcome) = match &result {
         Ok(test) => (
@@ -776,7 +783,7 @@ pub async fn ai_review_test(
                 "AI 草稿试审：模型判定={} 最终判定={} {}ms",
                 test.ai_verdict, test.final_verdict, test.latency_ms,
             ),
-            if test.ok { "ok" } else { "error" },
+            if test.error.is_empty() { "ok" } else { "error" },
         ),
         Err(_) => ("AI 草稿试审：配置校验未通过".into(), "error"),
     };

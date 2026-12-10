@@ -255,6 +255,13 @@ async fn review_command(
     server_id: Option<&str>,
     approval_label: &str,
 ) -> (crate::review::ReviewOutcome, Option<tokio::sync::oneshot::Receiver<bool>>) {
+    // 配置损坏时连静态审批也不能先入队，避免在修复前执行命令。
+    if let Some(error) = state.reviewer.load_error() {
+        return (crate::review::ReviewOutcome {
+            decision: Decision::Blocked(format!("{error}，请在设置中重新保存")),
+            ai_note: None,
+        }, None);
+    }
     if matches!(decision, Decision::NeedsApproval(_)) {
         let rx = start_static_approval(state, tool, command, decision.clone(), ctx, server_id, approval_label);
         return (crate::review::ReviewOutcome { decision, ai_note: None }, Some(rx));

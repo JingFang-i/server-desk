@@ -13,6 +13,7 @@ import {
   useMessage,
   type DataTableColumns,
 } from "naive-ui";
+import SettingHelp from "../components/SettingHelp.vue";
 import { api, type AuditEntry } from "../api";
 
 const message = useMessage();
@@ -244,6 +245,13 @@ function onFilterChange() {
   void refresh();
 }
 
+const hasFilters = computed(() => [sourceFilter.value, sessionFilter.value, actionFilter.value].some(value => value !== "all"));
+
+function clearFilters() {
+  sourceFilter.value = sessionFilter.value = actionFilter.value = "all";
+  onFilterChange();
+}
+
 async function refresh() {
   const version = ++refreshVersion;
   loading.value = true;
@@ -309,7 +317,8 @@ onDeactivated(() => {
         placeholder="按会话筛选"
         @update:value="onFilterChange"
       />
-      <n-button size="small" :loading="loading" @click="refresh">刷新</n-button>
+      <n-button v-if="hasFilters" size="small" quaternary @click="clearFilters">清除筛选</n-button>
+      <n-button size="small" class="audit-refresh" :loading="loading" @click="refresh">刷新</n-button>
     </div>
     <n-card size="small">
       <n-alert v-if="loadError" type="error" title="暂时无法加载审计记录" class="audit-error">请点击刷新重试。</n-alert>
@@ -339,9 +348,10 @@ onDeactivated(() => {
           <n-empty :description="loadError ? '审计记录读取失败' : loading ? '正在读取审计记录…' : '没有匹配的审计记录'" />
         </template>
       </n-data-table>
-      <p class="hint" style="margin-top: 10px">
-        所有 AI 操作、人工命令与安全事件（拦截 / 审批 / 授权变更）均记录在案；列表仅显示内容摘要，点「详情」查看全文。服务器列显示操作发生时的名称快照（服务器改名或删除后仍可追溯）。内容已自动脱敏。
-      </p>
+      <div class="audit-summary">
+        <span>{{ loadError ? "读取失败" : loading ? "正在读取…" : `共 ${pagination.itemCount} 条记录` }}</span>
+        <SettingHelp label="审计记录">记录包含 AI 操作、人工命令和安全事件。点击详情查看脱敏内容。服务器名取操作发生时的名称。</SettingHelp>
+      </div>
     </n-card>
 
     <n-drawer v-model:show="detailModal" width="min(560px, calc(100vw - 48px))" @after-leave="closeDetail">
@@ -387,6 +397,8 @@ onDeactivated(() => {
 
 <style scoped>
 .audit-toolbar { gap: 8px; }
+.audit-refresh { margin-inline-start: auto; }
+.audit-summary { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; margin-top: 10px; }
 .audit-filter { width: 154px; }
 .audit-error { margin-bottom: 10px; }
 .audit-detail {

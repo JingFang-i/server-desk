@@ -70,12 +70,31 @@ fn main() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = {
+        if let Some(page) = notify::windows::destination(&std::env::args().collect::<Vec<_>>()) {
+            notify::remember(page);
+        }
+        builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if let Some(page) = notify::windows::destination(&args) {
+                notify::open(app, page);
+            } else {
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || float::show_main_window(handle, None));
+            }
+        }))
+    };
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            // 尽早安装通知委托，以接收通知唤起应用时的点击。
+            #[cfg(any(target_os = "macos", windows))]
+            notify::init_clicks(app.handle());
             let dir = app
                 .path()
                 .app_data_dir()
@@ -93,9 +112,6 @@ fn main() {
             let reviewer = review::Reviewer::load(&store);
             // AI 下载目录里的明文文件 7 天后自动清理（配置文件常带口令/令牌）
             ops::cleanup_downloads_on_startup(&dir);
-
-            // 审批到达提醒：注册通知点击回调（点击系统通知 → 唤起主窗口）
-            notify::init(app.handle());
 
             // 关闭主窗口 = 收起来，不退出：悬浮窗和托盘还在，随时能再打开。
             // 真正退出只有托盘「退出 ServerDesk」（或 Cmd+Q）。
@@ -259,6 +275,7 @@ fn main() {
                 audit_failures: std::sync::atomic::AtomicU64::new(0),
             });
             app.manage(state.clone());
+            notify::check_startup_permission(app.handle());
 
             // AI 实时活动悬浮窗：与主窗口同生共死的对等窗口，启动即常驻显示。
             // 必须放在 manage 之后：创建结果要写审计（`try_state` 才能拿到 AppState），
@@ -381,9 +398,11 @@ fn main() {
             float::show_float_window,
             float::hide_float_window,
             float::float_context_menu,
+            float::float_parking,
             float::get_float_enabled,
             float::set_float_enabled,
             // 审批
+            notify::take_notification_page,
             notify::approval_notification_permission,
             notify::approval_notification_test,
             notify::alert_audio_ready,

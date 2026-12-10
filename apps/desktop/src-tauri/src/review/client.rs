@@ -178,23 +178,15 @@ fn append_response_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), String
     Ok(())
 }
 
-/// 解析成功响应：取模型输出 + model + usage。
-///
-/// 输出字段回退链（推理模型兼容，实测 openbmb/minicpm5-2b 经 Ollama 时
-/// `content` 在思维链结束前恒为空、正文在 `reasoning` 字段）：
-/// `content` → `reasoning_content`（DeepSeek-R1 风格）→ `reasoning`（Ollama 风格）。
-/// 审查解析器（verdict::parse_redacted）扫描全部 JSON 对象，思维链里的最终结论同样可解析。
+/// 只采纳正常结束的助手正文，推理过程可能包含尚未决定的候选判定。
 fn parse_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String> {
     let v: Value =
         serde_json::from_str(text).map_err(|_| "响应不是合法 JSON".to_string())?;
-    let choice = v
-        .pointer("/choices/0/message")
-        .ok_or_else(|| "响应缺少 choices[0].message".to_string())?;
-    let content = ["content", "reasoning_content", "reasoning"]
-        .iter()
-        .find_map(|k| choice.get(*k).and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty()))
-        .unwrap_or_default()
-        .to_string();
+    if v.pointer("/choices/0/finish_reason").and_then(Value::as_str) != Some("stop") {
+        return Err("审查响应未正常结束，请检查输出预算与模型兼容性".into());
+    }
+    let content = v.pointer("/choices/0/message/content")
+        .and_then(Value::as_str).unwrap_or_default().to_owned();
     if content.trim().is_empty() {
         return Err("模型输出为空（可能被 max_tokens 截断，可调大输出预算）".to_string());
     }
@@ -226,6 +218,9 @@ fn parse_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String> {
 fn parse_anthropic_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String> {
     let v: Value =
         serde_json::from_str(text).map_err(|_| "响应不是合法 JSON".to_string())?;
+    if !matches!(v.get("stop_reason").and_then(Value::as_str), Some("end_turn" | "stop_sequence")) {
+        return Err("审查响应未正常结束，请检查输出预算与模型兼容性".into());
+    }
     let content = match v.get("content") {
         Some(Value::Array(blocks)) => blocks
             .iter()
@@ -280,7 +275,7 @@ mod tests {
     fn parse_ok_reads_content_model_usage() {
         let raw = r#"{
             "model": "deepseek-chat",
-            "choices": [ { "message": { "role": "assistant", "content": "{\"verdict\":\"allow\"}" } } ],
+            "choices": [ { "finish_reason": "stop", "message": { "role": "assistant", "content": "{\"verdict\":\"allow\"}" } } ],
             "usage": { "prompt_tokens": 300, "completion_tokens": 24 }
         }"#;
         let out = parse_ok(raw, 321).unwrap();
@@ -298,18 +293,26 @@ mod tests {
     }
 
     #[test]
-    fn parse_ok_skips_blank_content() {
-        let out = parse_ok(
-            r#"{"choices":[{"message":{"content":" ","reasoning_content":"","reasoning":"结论"}}]}"#,
-            1,
-        ).unwrap();
-        assert_eq!(out.content, "结论");
+    fn only_completed_final_answers_are_accepted() {
+        let answer = r#"{"verdict":"allow","risk":"low","reason":"只读","categories":[]}"#;
+        for reason in [Value::Null, json!("length"), json!("tool_calls")] {
+            let body = json!({"choices":[{"finish_reason":reason,"message":{"content":answer}}]});
+            assert!(parse_ok(&body.to_string(), 1).is_err());
+        }
+        let body = json!({"choices":[{"finish_reason":"stop","message":{
+            "content":" ", "reasoning_content":answer, "reasoning":answer
+        }}]});
+        assert!(parse_ok(&body.to_string(), 1).is_err());
+        for reason in [Value::Null, json!("max_tokens"), json!("tool_use")] {
+            let body = json!({"stop_reason":reason, "content":[{"type":"text","text":answer}]});
+            assert!(parse_anthropic_ok(&body.to_string(), 1).is_err());
+        }
     }
 
     #[test]
     fn parse_anthropic_ok_joins_text_blocks_and_usage() {
         let raw = r#"{
-            "model": "claude-sonnet-4-5",
+            "model": "claude-sonnet-4-5", "stop_reason": "end_turn",
             "content": [
                 { "type": "thinking", "thinking": "先看风险等级", "text": "" },
                 { "type": "text", "text": "{\"verdict\":" },
@@ -328,13 +331,13 @@ mod tests {
     #[test]
     fn parse_anthropic_ok_accepts_string_content_and_rejects_empty() {
         let out = parse_anthropic_ok(
-            r#"{"content":"{\"verdict\":\"deny\"}","model":"claude-x","usage":{"input_tokens":1,"output_tokens":2}}"#,
+            r#"{"stop_reason":"end_turn","content":"{\"verdict\":\"deny\"}","model":"claude-x","usage":{"input_tokens":1,"output_tokens":2}}"#,
             9,
         ).unwrap();
         assert_eq!(out.content, "{\"verdict\":\"deny\"}");
         assert_eq!(out.tokens_in, 1);
         assert_eq!(out.tokens_out, 2);
-        assert!(parse_anthropic_ok(r#"{"content":[{"type":"thinking","text":"x"}]}"#, 1).is_err());
+        assert!(parse_anthropic_ok(r#"{"stop_reason":"end_turn","content":[{"type":"thinking","text":"x"}]}"#, 1).is_err());
         assert!(parse_anthropic_ok("not json", 1).is_err());
     }
 }

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="ServerDeskNotificationIdentity" Guid="C8B83B5E-6CD8-4299-9588-9FCADF09B582">
+        <RegistryKey Root="HKMU" Key="Software\Classes\AppUserModelId\com.qsmx.serverdesk">
+          <RegistryValue Name="DisplayName" Type="string" Value="ServerDesk" KeyPath="yes" />
+          <RegistryValue Name="CustomActivator" Type="string" Value="{67BE57D4-6E73-4626-B1C7-A81006DE126E}" />
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

@@ -6,7 +6,7 @@ import {
   zhCN, type GlobalThemeOverrides, type InputInst,
 } from "naive-ui";
 import {
-  ArchiveOutline, CheckmarkCircleOutline, DocumentTextOutline, GitCompareOutline,
+  ChevronBackOutline, ChevronForwardOutline, ArchiveOutline, CheckmarkCircleOutline, DocumentTextOutline, GitCompareOutline,
   LockClosedOutline, PulseOutline, SearchOutline, ServerOutline, SettingsOutline,
 } from "@vicons/ionicons5";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -34,6 +34,12 @@ const pages = {
 };
 type PageKey = keyof typeof pages;
 const page = ref<PageKey>("servers");
+const navCollapsed = ref(localStorage.getItem("serverdesk.navCollapsed") === "true");
+function toggleNavigation() {
+  navCollapsed.value = !navCollapsed.value;
+  localStorage.setItem("serverdesk.navCollapsed", String(navCollapsed.value));
+}
+
 const vault = ref<VaultStatus | null>(null);
 const booted = ref(false);
 const vaultError = ref(false);
@@ -86,9 +92,9 @@ const results = computed(() => {
     ? servers.servers.filter((server) => matchesServer(server, keyword)).slice(0, 8)
     : [];
   return [
-    ...matchingServers.map(({ id, name, host }) => ({ key: id, label: name, hint: host, target: "servers" as const, serverId: id })),
+    ...matchingServers.map(({ id, name, host }) => ({ key: id, label: name, hint: host, icon: ServerOutline, target: "servers" as const, serverId: id })),
     ...pageResults.filter(({ key, label }) => label.includes(keyword) || key.includes(keyword.toLowerCase()))
-      .map(({ key, label }) => ({ key, label, hint: "页面", target: key, serverId: null })),
+      .map(({ key, label, icon }) => ({ key, label, icon, hint: "页面", target: key, serverId: null })),
   ];
 });
 
@@ -113,7 +119,7 @@ watch(unlocked, (ready) => {
 
 const pageBindings = computed(() => {
   if (page.value === "servers") return { focusRequest: focusRequest.value, onFocusHandled: clearFocusRequest };
-  if (page.value === "approvals") return { onUpdated: () => approvalAlert.value?.refresh() };
+  if (page.value === "approvals") return { onUpdated: () => approvalAlert.value?.refresh(), onOpenAudit: () => navigate("audit") };
   return {};
 });
 
@@ -193,6 +199,11 @@ async function lockVault() {
   }
 }
 
+async function openNotificationPage() {
+  const target = await api.takeNotificationPage().catch(() => null);
+  if (target && !disposed) navigate(target);
+}
+
 const listeners: UnlistenFn[] = [];
 let disposed = false;
 let pollTimer: number | undefined;
@@ -201,6 +212,7 @@ onMounted(() => {
   void refreshVault();
   window.addEventListener("keydown", onShortcut);
   void Promise.allSettled([
+    listen("notification-open", openNotificationPage),
     listen("vault-locked", () => {
       if (vault.value) vault.value = { ...vault.value, unlocked: false };
       void refreshVault();
@@ -215,6 +227,7 @@ onMounted(() => {
       if (disposed) result.value();
       else listeners.push(result.value);
     }
+    if (!disposed) void openNotificationPage();
   });
   pollTimer = window.setInterval(() => { if (unlocked.value) void refreshVault(); }, 20000);
 });
@@ -231,17 +244,21 @@ onUnmounted(() => {
   <n-config-provider :theme="darkTheme" :theme-overrides="theme" :locale="zhCN" :date-locale="dateZhCN" style="height: 100%">
     <n-message-provider>
       <n-notification-provider placement="top-right" :max="3">
-        <ApprovalAlert ref="approvalAlert" :current-page="page" @count="approvalCount = $event" @open="navigate('approvals')" />
+        <ApprovalAlert ref="approvalAlert" :current-page="page" :unlocked="unlocked" @count="approvalCount = $event" @open="navigate('approvals')" />
         <n-dialog-provider>
           <UpdatePrompt />
           <LockGate v-if="vault && !unlocked" :status="vault" @unlocked="refreshVault" />
-          <div v-else-if="unlocked" class="workbench">
+          <div v-else-if="unlocked" class="workbench" :class="{ 'nav-compact': navCollapsed }">
             <aside class="workbench-nav">
               <div class="brand">
                 <img class="brand-logo" :src="logoUrl" alt="" />
                 <span class="brand-title">ServerDesk</span>
               </div>
-              <nav aria-label="主导航" class="nav-list">
+              <button class="nav-collapse" type="button" :aria-label="navCollapsed ? '展开侧栏' : '收起侧栏'"
+                :title="navCollapsed ? '展开侧栏' : '收起侧栏'" :aria-expanded="!navCollapsed" aria-controls="main-nav" @click="toggleNavigation">
+                <n-icon :component="navCollapsed ? ChevronForwardOutline : ChevronBackOutline" size="14" />
+              </button>
+              <nav id="main-nav" aria-label="主导航" class="nav-list">
                 <n-tooltip v-for="(item, key) in pages" :key="key" placement="right">
                   <template #trigger>
                     <button class="nav-item" :aria-current="page === key ? 'page' : undefined"
@@ -267,7 +284,7 @@ onUnmounted(() => {
             </aside>
             <header class="workbench-header">
               <h1>{{ pages[page].label }}</h1>
-              <button class="search-trigger" @click="openSearch">
+              <button class="search-trigger" aria-label="搜索服务器或页面" @click="openSearch">
                 <n-icon :component="SearchOutline" size="18" />
                 <span>搜索服务器或页面</span>
                 <kbd>{{ searchShortcut }}</kbd>
@@ -314,10 +331,11 @@ onUnmounted(() => {
             <ul v-else class="palette-list">
               <li v-for="(result, index) in results" :id="`search-result-${index}`" :key="result.key">
                 <button :class="{ 'result-active': index === activeResult }" @click="chooseResult(result)" @focus="activeResult = index">
-                  <span>{{ result.label }}</span><small>{{ result.hint }}</small>
+                  <n-icon :component="result.icon" size="17" /><span>{{ result.label }}</span><small>{{ result.hint }}</small>
                 </button>
               </li>
             </ul>
+            <div v-if="results.length" class="palette-keys"><kbd>↑ ↓</kbd> 选择 <kbd>Enter</kbd> 打开 <kbd>Esc</kbd> 关闭</div>
           </n-modal>
         </n-dialog-provider>
       </n-notification-provider>

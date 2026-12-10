@@ -246,14 +246,20 @@ pub(super) fn is_loopback(url: &reqwest::Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
-/// 读配置（无配置 / 解析失败 → 默认值：审查关闭，行为等同 R7）。
-pub fn load_config(store: &Store) -> ReviewConfig {
-    store
-        .get_meta(META_CONFIG)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// 仅首次启动使用关闭状态。已有记录读取或校验失败时，由运行时阻止命令并提示修复。
+pub fn load_config(store: &Store) -> Result<ReviewConfig, String> {
+    let Some(raw) = store.get_meta(META_CONFIG).map_err(|_| "无法读取 AI 审查配置".to_owned())? else {
+        return Ok(ReviewConfig::default());
+    };
+    let invalid = || "已保存的 AI 审查配置无效".to_owned();
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    if value.get("enabled").and_then(|enabled| enabled.as_bool()).is_none() {
+        return Err(invalid());
+    }
+    let cfg: ReviewConfig = serde_json::from_value(value).map_err(|_| invalid())?;
+    let cfg = cfg.normalized();
+    cfg.validate().map_err(|_| invalid())?;
+    Ok(cfg)
 }
 
 /// 配置与密文同一次提交，避免重启后拿到另一端点的凭据。
@@ -340,12 +346,13 @@ pub struct ReviewInfo {
     pub system_prompt: String,
     /// 内置默认提示词：设置页展示与「恢复默认」用
     pub default_system_prompt: String,
+    pub load_error: Option<String>,
     pub has_key: bool,
     pub key_mask: String,
 }
 
 impl ReviewInfo {
-    pub fn of(store: &Store, vault: &Vault, cfg: &ReviewConfig) -> Self {
+    pub fn of(store: &Store, vault: &Vault, cfg: &ReviewConfig, load_error: Option<String>) -> Self {
         let key_mask = if has_key(store) {
             // 掩码需要明文：保险库解锁时可得；锁定时不透露任何内容细节
             match load_api_key(store, vault) {
@@ -356,6 +363,7 @@ impl ReviewInfo {
             String::new()
         };
         Self {
+            load_error,
             enabled: cfg.enabled,
             base_url: cfg.base_url.clone(),
             model: cfg.model.clone(),
@@ -428,9 +436,9 @@ mod tests {
         let vault = Vault::open(std::path::Path::new("."), path).unwrap();
         let legacy = r#"{"enabled":true,"base_url":"https://review.example.invalid/v1","model":"test","timeout_ms":8500,"max_tokens":940,"failure_policy":"block","deny_mode":"reject","send_server_context":true}"#;
         store.set_meta(META_CONFIG, legacy).unwrap();
-        let saved = load_config(&store);
+        let saved = load_config(&store).unwrap();
         saved.validate().unwrap();
-        let info = serde_json::to_value(ReviewInfo::of(&store, &vault, &saved)).unwrap();
+        let info = serde_json::to_value(ReviewInfo::of(&store, &vault, &saved, None)).unwrap();
         assert_eq!(info["maxTokens"], 940);
         assert_eq!(info["timeoutMs"], 8500);
         assert_eq!(info["failurePolicy"], "block");

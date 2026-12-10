@@ -5,7 +5,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, type PendingApproval } from "../api";
 import ApprovalReviewNote from "../components/ApprovalReviewNote.vue";
 
-const emit = defineEmits<{ updated: [] }>();
+const emit = defineEmits<{ updated: []; openAudit: [] }>();
 const message = useMessage();
 const items = ref<PendingApproval[]>([]);
 const loading = ref(true);
@@ -102,7 +102,9 @@ onUnmounted(() => {
     </n-alert>
     <n-card v-if="loading || (!items.length && !loadError)" class="approval-empty">
       <n-spin v-if="loading" description="正在读取审批…" />
-      <n-empty v-else description="暂无待审批请求" />
+      <n-empty v-else description="暂无待审批请求">
+        <template #extra><n-button size="small" secondary @click="emit('openAudit')">查看审计日志</n-button></template>
+      </n-empty>
     </n-card>
     <n-card v-for="it in sorted" :key="it.id" class="approval-item" size="small">
       <template #header>
@@ -116,6 +118,8 @@ onUnmounted(() => {
           {{ secondsLeft(it.expiresAt) ? `剩余 ${secondsLeft(it.expiresAt)} 秒` : "已过期" }}
         </span>
       </template>
+      <div class="expiry-track" aria-hidden="true"><i :style="{ width: Math.min(100, secondsLeft(it.expiresAt) / 120 * 100) + '%' }"
+        :class="{ urgent: secondsLeft(it.expiresAt) <= 20 }" /></div>
       <pre class="approval-command">{{ it.command }}</pre>
       <ApprovalReviewNote v-if="it.aiNote" :note="it.aiNote" />
       <n-alert v-if="errors.has(it.id)" type="error" class="approval-error">{{ errors.get(it.id) }}</n-alert>
@@ -140,7 +144,12 @@ onUnmounted(() => {
 .approval-target, .approval-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .approval-target { justify-content: flex-start; overflow-wrap: anywhere; }
 .approval-clock { font: 12px var(--mono); color: var(--muted); white-space: nowrap; }
-.approval-clock.urgent { color: var(--warning); }
+.approval-clock.urgent { color: var(--danger); }
+.expiry-track { height: 3px; overflow: hidden; border-radius: 3px; background: var(--canvas); margin: 0 0 14px; }
+.expiry-track i { display: block; height: 100%; background: var(--warning); transition: width .3s ease; }
+.expiry-track .urgent { background: var(--danger); }
+.approval-item { border-inline-start: 3px solid var(--warning); }
+.approval-total { display: inline-block; padding: 2px 7px; border-radius: 6px; background: var(--surface); }
 .approval-command {
   margin: 0 0 12px; padding: 12px; border-radius: var(--radius-control); background: var(--canvas);
   font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 28vh; overflow: auto;

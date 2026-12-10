@@ -3,11 +3,7 @@
 //! 与主窗口**同生共死**的对等窗口：启动时一起出现，主窗口最小化 / 关闭都不影响它；
 //! 真正退出只有一条路径——菜单栏托盘图标的「退出」。
 //!
-//! 三种形态（前端 `FloatApp.vue` 决定，后端只负责改窗口尺寸）：
-//! - **球**（默认最小形态）：流光圆球，里面跑马灯显示最新一条；左键点开 → 活动条，
-//!   右键出原生菜单（打开主面板 / 展开 / 关闭）
-//! - **条**：340×78，标题栏 + 最新一条活动
-//! - **列表**：340×300，标题栏 + 审批提示条 + 活动列表（点记录展开命令内容）
+//! 骑行与历史共用完整窗口。停到工作区边缘后缩成可点击的车位。
 //!
 //! macOS 细节：窗口操作必须回主线程（否则 WebKit 判定
 //! `crashDueToApplicationCallingMainThreadOnlyWebKitAPIFromBackgroundThread` 直接 SIGKILL）；
@@ -60,6 +56,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         let action = match event.id().as_ref() {
             "float-open-main" => "open-main",
             "float-history" => "history",
+            "float-park" => "park",
             "float-hide" => "hide",
             _ => return,
         };
@@ -105,20 +102,18 @@ fn saved_pos(app: &AppHandle) -> Option<tauri::PhysicalPosition<i32>> {
     let (x, y) = (x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?);
     let point = tauri::PhysicalPosition::new(x, y);
     // 至少要落在某块屏幕里，否则会把窗口放到看不见的地方
-    let visible = app
-        .available_monitors()
-        .ok()
-        .unwrap_or_default()
-        .iter()
-        .any(|m| {
-            let origin = m.position();
-            let size = m.size();
-            point.x >= origin.x
-                && point.y >= origin.y
-                && point.x < origin.x + size.width as i32
-                && point.y < origin.y + size.height as i32
-        });
-    visible.then_some(point)
+    let monitor = app.available_monitors().ok()?.into_iter().find(|m| {
+        let origin = m.position();
+        let size = m.size();
+        point.x >= origin.x && point.y >= origin.y
+            && point.x < origin.x + size.width as i32 && point.y < origin.y + size.height as i32
+    })?;
+    let area = monitor.work_area();
+    let size = app.get_webview_window(LABEL)?.outer_size().ok()?;
+    Some(tauri::PhysicalPosition::new(
+        fit_axis(x, area.position.x, area.size.width, size.width),
+        fit_axis(y, area.position.y, area.size.height, size.height),
+    ))
 }
 
 /// 显示前定位：优先用用户拖动后的位置，没有就贴右下角。
@@ -242,12 +237,55 @@ pub fn show_on_start(app: AppHandle) {
     });
 }
 
+fn fit_axis(value: i32, origin: i32, span: u32, length: u32) -> i32 {
+    value.clamp(origin, origin.saturating_add(span.saturating_sub(length) as i32))
+}
+
+/// 在当前显示器的工作区贴边，按实际缩放换算；恢复时留出边距，避免再次触发吸附。
+#[tauri::command]
+pub async fn float_parking(app: AppHandle, mode: String) -> Result<bool, String> {
+    let win = app.get_webview_window(LABEL).ok_or("悬浮窗不存在")?;
+    on_main(&app, move || -> Result<bool, String> {
+        let monitor = win.current_monitor().map_err(|e| e.to_string())?.ok_or("无法确定显示器")?;
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let pos = win.outer_position().map_err(|e| e.to_string())?;
+        let old = win.outer_size().map_err(|e| e.to_string())?;
+        let left = pos.x - area.position.x;
+        let right = area.position.x + area.size.width as i32 - pos.x - old.width as i32;
+        let park = match mode.as_str() {
+            "auto" if left.min(right) > (8.0 * scale) as i32 => return Ok(false),
+            "auto" | "park" => true,
+            "restore" => false,
+            _ => return Err("未知的停车操作".into()),
+        };
+        let (w, h) = if park { (48.0, 52.0) } else { SIZE_ORB };
+        let target = tauri::LogicalSize::new(w, h).to_physical::<u32>(scale);
+        let inset = if park { 0 } else { (MARGIN * scale).round() as i32 };
+        let x = if left < right { area.position.x + inset } else {
+            area.position.x + area.size.width as i32 - target.width as i32 - inset
+        };
+        let point = tauri::PhysicalPosition::new(
+            fit_axis(x, area.position.x, area.size.width, target.width),
+            fit_axis(pos.y, area.position.y, area.size.height, target.height),
+        );
+        win.set_size(target).map_err(|e| e.to_string())?;
+        if let Err(e) = win.set_position(point) {
+            let _ = win.set_size(old);
+            let _ = win.set_position(pos);
+            return Err(e.to_string());
+        }
+        Ok(park)
+    })?
+}
+
 /// 右键菜单：在悬浮窗上弹出原生菜单（选项通过 `float-menu` 事件回到前端）。
 #[tauri::command]
 pub fn float_context_menu(app: AppHandle) -> Result<(), String> {
     let menu = MenuBuilder::new(&app)
         .text("float-open-main", "打开主界面")
         .text("float-history", "调用记录")
+        .text("float-park", "靠边停车")
         .separator()
         .text("float-hide", "隐藏")
         .build()

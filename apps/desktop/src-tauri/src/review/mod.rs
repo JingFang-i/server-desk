@@ -72,10 +72,35 @@ impl Breaker {
     }
 }
 
+struct Settings {
+    config: ReviewConfig,
+    generation: u64,
+    load_error: Option<String>,
+}
+
+/// 空白输入沿用原凭据，只有显式清除才删除。
+#[derive(Clone, Copy)]
+pub(crate) enum KeyUpdate<'a> {
+    Keep,
+    Clear,
+    Replace(&'a str),
+}
+
+impl<'a> KeyUpdate<'a> {
+    pub fn from_input(input: Option<&'a str>, clear: bool) -> Result<Self, String> {
+        match (input.map(str::trim).filter(|key| !key.is_empty()), clear) {
+            (Some(_), true) => Err("不能同时替换和清除 API Key".into()),
+            (Some(key), false) => Ok(Self::Replace(key)),
+            (None, true) => Ok(Self::Clear),
+            (None, false) => Ok(Self::Keep),
+        }
+    }
+}
+
 /// 审查器运行时：配置热更新 + 复用 HTTP 连接池 + 缓存 + 熔断 + 并发闸门。
 /// API Key 不在此常驻——每次使用时经 `vault.dek()` 现解（见 config.rs 模块注释）。
 pub struct Reviewer {
-    cfg: RwLock<(ReviewConfig, u64)>,
+    cfg: RwLock<Settings>,
     http: Option<reqwest::Client>,
     local_http: Option<reqwest::Client>,
     cache: Mutex<VerdictCache>,
@@ -86,12 +111,15 @@ pub struct Reviewer {
 impl Reviewer {
     /// 启动时从 meta 加载；未配置 = 审查关闭（行为与 R7 完全一致）。
     pub fn load(store: &Store) -> Self {
-        let cfg = load_config(store);
+        let (config, load_error) = match load_config(store) {
+            Ok(config) => (config, None),
+            Err(error) => (ReviewConfig::default(), Some(error)),
+        };
         let builder = || reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(1500))
             .redirect(reqwest::redirect::Policy::none());
         Self {
-            cfg: RwLock::new((cfg, 0)),
+            cfg: RwLock::new(Settings { config, generation: 0, load_error }),
             http: builder().build().ok(),
             local_http: builder().no_proxy().build().ok(),
             cache: Mutex::new(VerdictCache::new(CACHE_CAP)),
@@ -101,7 +129,11 @@ impl Reviewer {
     }
 
     pub fn config(&self) -> ReviewConfig {
-        self.cfg.read().unwrap_or_else(|p| p.into_inner()).0.clone()
+        self.cfg.read().unwrap_or_else(|p| p.into_inner()).config.clone()
+    }
+
+    pub fn load_error(&self) -> Option<String> {
+        self.cfg.read().unwrap_or_else(|p| p.into_inner()).load_error.clone()
     }
 
     /// 配置和凭据来自同一次读取，防止热更新时混用不同供应商的设置。
@@ -111,8 +143,8 @@ impl Reviewer {
         vault: &crate::vault::Vault,
     ) -> (ReviewConfig, u64, Result<Option<Zeroizing<String>>, String>) {
         let settings = self.cfg.read().unwrap_or_else(|p| p.into_inner());
-        let key = if settings.0.enabled { config::load_api_key(store, vault) } else { Ok(None) };
-        (settings.0.clone(), settings.1, key)
+        let key = if settings.config.enabled { config::load_api_key(store, vault) } else { Ok(None) };
+        (settings.config.clone(), settings.generation, key)
     }
 
     /// 草稿试审和正式保存共用凭据选择规则，避免切换服务时复用旧 Key。
@@ -121,12 +153,12 @@ impl Reviewer {
         vault: &crate::vault::Vault,
         previous: &ReviewConfig,
         draft: &ReviewConfig,
-        new_key: Option<&str>,
+        update: KeyUpdate<'_>,
     ) -> Result<Option<Zeroizing<String>>, String> {
-        let key = match new_key.map(str::trim).filter(|key| !key.is_empty()) {
-            Some(key) => Some(Zeroizing::new(key.to_owned())),
-            None if previous.same_service(draft) => config::load_api_key(store, vault)?,
-            None => None,
+        let key = match update {
+            KeyUpdate::Replace(key) => Some(Zeroizing::new(key.to_owned())),
+            KeyUpdate::Keep if previous.same_service(draft) => config::load_api_key(store, vault)?,
+            _ => None,
         };
         if draft.requires_key()? && key.is_none() {
             return Err("远端审查服务需要配置 API Key".into());
@@ -142,15 +174,14 @@ impl Reviewer {
         store: &Store,
         vault: &crate::vault::Vault,
         cfg: ReviewConfig,
-        key: Option<&str>,
+        update: KeyUpdate<'_>,
     ) -> Result<(), String> {
         let mut settings = self.cfg.write().unwrap_or_else(|p| p.into_inner());
-        let key = key.map(str::trim).filter(|key| !key.is_empty());
-        if cfg.enabled && key.is_none() {
-            Self::resolve_key(store, vault, &settings.0, &cfg, key)?;
+        if cfg.enabled {
+            Self::resolve_key(store, vault, &settings.config, &cfg, update)?;
         }
-        let key_blob = match key {
-            Some(key) => {
+        let key_blob = match update {
+            KeyUpdate::Replace(key) => {
                 cfg.endpoint()?;
                 if config_contains_key(&cfg, key) {
                     return Err("模型名称或审查提示词含有 API Key，请移除后重试".into());
@@ -158,8 +189,8 @@ impl Reviewer {
                 let dek = vault.dek().map_err(|e| e.to_string())?;
                 Some(config::encode_key_blob(&dek, key)?)
             }
-            None if !settings.0.same_service(&cfg) => Some(String::new()),
-            None => None,
+            KeyUpdate::Keep if settings.load_error.is_none() && settings.config.same_service(&cfg) => None,
+            KeyUpdate::Keep | KeyUpdate::Clear => Some(String::new()),
         };
         save_config(store, &cfg, key_blob.as_deref())?;
         self.replace_settings(&mut settings, cfg);
@@ -173,16 +204,17 @@ impl Reviewer {
         vault.reset().map_err(|e| e.to_string())
     }
 
-    fn replace_settings(&self, settings: &mut (ReviewConfig, u64), cfg: ReviewConfig) {
-        settings.0 = cfg;
-        settings.1 += 1;
+    fn replace_settings(&self, settings: &mut Settings, cfg: ReviewConfig) {
+        settings.load_error = None;
+        settings.config = cfg;
+        settings.generation += 1;
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
         *self.breaker.lock().unwrap_or_else(|p| p.into_inner()) = Breaker::default();
     }
 
     pub fn info(&self, store: &Store, vault: &crate::vault::Vault) -> ReviewInfo {
         let settings = self.cfg.read().unwrap_or_else(|p| p.into_inner());
-        ReviewInfo::of(store, vault, &settings.0)
+        ReviewInfo::of(store, vault, &settings.config, settings.load_error.clone())
     }
 
     /// 复用的 HTTP 连接池（连接超时 1.5s；总超时按每次请求的配置）。
@@ -192,15 +224,20 @@ impl Reviewer {
         client.as_ref().ok_or_else(|| "无法初始化审查 HTTP 客户端".to_string())
     }
 
-    /// 草稿试审只发固定样本，运行期缓存、熔断、日志和审批队列均不参与。
+    /// 未指定命令时验证固定只读样本。自定义样本先经过本机安全规则，调试仅模拟判定。
     pub(crate) async fn test_draft(
         &self,
         store: &Store,
         vault: &crate::vault::Vault,
         guard: &crate::guard::Guard,
         cfg: ReviewConfig,
-        key: Option<&str>,
+        update: KeyUpdate<'_>,
+        sample: Option<&str>,
     ) -> Result<ReviewTestResult, String> {
+        let command = sample.unwrap_or("uptime").trim();
+        if command.is_empty() || command.len() > 65536 {
+            return Err("请输入 1 至 65536 字节的调试命令".into());
+        }
         let cfg = cfg.normalized();
         cfg.validate()?;
         cfg.endpoint()?;
@@ -209,7 +246,7 @@ impl Reviewer {
         }
         let key = {
             let settings = self.cfg.read().unwrap_or_else(|p| p.into_inner());
-            Self::resolve_key(store, vault, &settings.0, &cfg, key)?
+            Self::resolve_key(store, vault, &settings.config, &cfg, update)?
         };
         let key = key.as_deref().map(String::as_str);
         let ctx = ReviewContext {
@@ -217,14 +254,33 @@ impl Reviewer {
             server_name: None,
             batch_size: None,
         };
-        let static_decision = Decision::Allow;
+        let static_decision = match sample {
+            Some(_) => guard.evaluate(command),
+            None => Decision::Allow,
+        };
+        let static_verdict = decision_str(&static_decision);
+        let local = |final_verdict, reason: &str| Ok(ReviewTestResult {
+            ok: false, static_verdict, final_verdict, ai_verdict: "skipped",
+            response_received: false, latency_ms: 0, model: String::new(),
+            reason: reason.to_owned(), error: String::new(),
+        });
+        if matches!(static_decision, Decision::Blocked(_)) {
+            return local("blocked", "本机静态规则已拦截此样本");
+        }
+        if client::redact(guard, key, command) != command {
+            return local("approval", "样本可能包含凭据，按本地策略转人工确认");
+        }
         let payload = prompt::build_payload(
             &cfg,
             shared::action::MCP_EXEC_COMMAND,
-            "uptime",
+            command,
             &ctx,
-            decision_str(&static_decision),
-        )?;
+            static_verdict,
+        );
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(reason) => return local("approval", &reason),
+        };
         let started = Instant::now();
         let deadline = started + Duration::from_millis(u64::from(cfg.timeout_ms));
         let result = self.call_model(guard, &cfg, key, &payload, deadline).await;
@@ -234,7 +290,7 @@ impl Reviewer {
         let note = ai_note_of(&ai);
         let error = match &ai {
             Ok(review) if review.format_issue => "模型返回的判定字段不完整或无效".into(),
-            Ok(review) if review.verdict != verdict::AiVerdict::Allow => {
+            Ok(review) if sample.is_none() && review.verdict != verdict::AiVerdict::Allow => {
                 "只读样本 uptime 的预期判定为放行".into()
             }
             Ok(_) => String::new(),
@@ -242,6 +298,7 @@ impl Reviewer {
         };
         Ok(ReviewTestResult {
             ok: error.is_empty(),
+            static_verdict,
             response_received,
             latency_ms: ai.as_ref().map_or_else(
                 |_| started.elapsed().as_millis() as u64,
@@ -310,11 +367,12 @@ impl Reviewer {
             .on_fail();
     }
 
-    fn breaker_success(&self) {
-        self.breaker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .on_success();
+    fn record_model_result(&self, result: &Result<verdict::AiReview, String>) {
+        if result.as_ref().is_ok_and(|review| !review.format_issue) {
+            self.breaker.lock().unwrap_or_else(|p| p.into_inner()).on_success();
+        } else {
+            self.breaker_fail();
+        }
     }
 }
 
@@ -329,6 +387,7 @@ pub struct ReviewTestResult {
     pub response_received: bool,
     pub latency_ms: u64,
     pub model: String,
+    pub static_verdict: &'static str,
     pub ai_verdict: &'static str,
     pub final_verdict: &'static str,
     pub reason: String,
@@ -347,12 +406,12 @@ fn endpoint_change_clears_legacy_key_without_replacement() {
     };
     config::save_config(&store, &cfg, Some("fixture-blob")).unwrap();
     let reviewer = Reviewer::load(&store);
-    reviewer.set_config(&store, &vault, cfg.clone(), None).unwrap();
+    reviewer.set_config(&store, &vault, cfg.clone(), KeyUpdate::Keep).unwrap();
     assert!(config::has_key(&store));
     cfg.base_url = "https://second.example.invalid/v1".into();
-    reviewer.set_config(&store, &vault, cfg.clone(), None).unwrap();
+    reviewer.set_config(&store, &vault, cfg.clone(), KeyUpdate::Keep).unwrap();
     assert!(!config::has_key(&store));
-    assert_eq!(config::load_config(&store), cfg);
+    assert_eq!(config::load_config(&store).unwrap(), cfg);
 }
 
 #[cfg(test)]
@@ -369,18 +428,82 @@ fn protocol_change_does_not_reuse_saved_key() {
     config::save_config(&store, &cfg, Some("fixture-blob")).unwrap();
     let reviewer = Reviewer::load(&store);
     cfg.protocol = config::Protocol::Anthropic;
-    let error = Reviewer::resolve_key(&store, &vault, &reviewer.config(), &cfg, None).unwrap_err();
+    let error = Reviewer::resolve_key(&store, &vault, &reviewer.config(), &cfg, KeyUpdate::Keep).unwrap_err();
     assert_eq!(error, "远端审查服务需要配置 API Key");
     cfg.enabled = true;
-    assert!(reviewer.set_config(&store, &vault, cfg.clone(), None).is_err());
+    assert!(reviewer.set_config(&store, &vault, cfg.clone(), KeyUpdate::Keep).is_err());
     assert!(config::has_key(&store));
     cfg.enabled = false;
-    reviewer.set_config(&store, &vault, cfg.clone(), None).unwrap();
+    reviewer.set_config(&store, &vault, cfg.clone(), KeyUpdate::Keep).unwrap();
     assert!(!config::has_key(&store));
     cfg.base_url = "http://127.0.0.1:11434/v1".into();
     cfg.enabled = true;
-    reviewer.set_config(&store, &vault, cfg.clone(), None).unwrap();
+    reviewer.set_config(&store, &vault, cfg.clone(), KeyUpdate::Keep).unwrap();
     assert_eq!(reviewer.config(), cfg);
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_stored_settings_require_explicit_recovery() {
+    let path = std::path::Path::new(":memory:");
+    let store = Store::open(path).unwrap();
+    let vault = crate::vault::Vault::open(std::path::Path::new("."), path).unwrap();
+    assert_eq!(config::load_config(&store).unwrap(), ReviewConfig::default());
+    for invalid in ["{", "{}", r#"{"enabled":true}"#] {
+        store.set_meta(config::META_CONFIG, invalid).unwrap();
+        let reviewer = Reviewer::load(&store);
+        assert!(reviewer.load_error().is_some());
+        assert!(reviewer.info(&store, &vault).load_error.is_some());
+        reviewer.set_config(&store, &vault, ReviewConfig::default(), KeyUpdate::Keep).unwrap();
+        assert!(reviewer.load_error().is_none());
+        assert!(Reviewer::load(&store).load_error().is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_key_removal_obeys_service_requirements() {
+    let path = std::path::Path::new(":memory:");
+    let store = Store::open(path).unwrap();
+    let vault = crate::vault::Vault::open(std::path::Path::new("."), path).unwrap();
+    let mut cfg = ReviewConfig {
+        enabled: true,
+        base_url: "https://remote.example.invalid/v1".into(),
+        model: "fixture".into(),
+        ..ReviewConfig::default()
+    };
+    config::save_config(&store, &cfg, Some("fixture-blob")).unwrap();
+    let reviewer = Reviewer::load(&store);
+    let clear = KeyUpdate::from_input(None, true).unwrap();
+    assert!(KeyUpdate::from_input(Some("fixture"), true).is_err());
+    assert!(reviewer.set_config(&store, &vault, cfg.clone(), clear).is_err());
+    assert!(config::has_key(&store));
+    cfg.base_url = "http://127.0.0.1:11434/v1".into();
+    config::save_config(&store, &cfg, None).unwrap();
+    let reviewer = Reviewer::load(&store);
+    reviewer.set_config(&store, &vault, cfg.clone(), clear).unwrap();
+    assert!(!config::has_key(&store));
+    let reloaded = Reviewer::load(&store);
+    let (saved, _, key) = reloaded.request_settings(&store, &vault);
+    assert_eq!(saved, cfg);
+    assert!(key.unwrap().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_incomplete_verdicts_open_the_breaker() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let reviewer = Reviewer::load(&store);
+    let incomplete = verdict::parse("{}");
+    let valid = verdict::parse(r#"{"verdict":"allow","reason":"只读","risk":"low","categories":[]}"#);
+    reviewer.record_model_result(&incomplete);
+    reviewer.record_model_result(&valid);
+    for _ in 1..BREAKER_THRESHOLD {
+        reviewer.record_model_result(&incomplete);
+        assert!(!reviewer.breaker_open());
+    }
+    reviewer.record_model_result(&incomplete);
+    assert!(reviewer.breaker_open());
 }
 
 #[cfg(test)]
@@ -431,7 +554,7 @@ pub(crate) async fn review_and_merge(
     let finish = |ai: Result<verdict::AiReview, String>, tag: &str| {
         // 配置更新或重置后，旧任务不能回填审查日志、缓存或熔断状态。
         let settings = state.reviewer.cfg.read().unwrap_or_else(|p| p.into_inner());
-        if settings.1 != generation {
+        if settings.generation != generation {
             return ReviewOutcome::plain(Decision::Blocked("审查配置已变化，请重新提交".into()));
         }
         let decision = verdict::merge(&static_decision, &ai, &cfg);
@@ -496,7 +619,7 @@ pub(crate) async fn review_and_merge(
     };
     {
         let settings = state.reviewer.cfg.read().unwrap_or_else(|p| p.into_inner());
-        if settings.1 != generation || !state.vault.is_unlocked() || !state.guard.ai_enabled() {
+        if settings.generation != generation || !state.vault.is_unlocked() || !state.guard.ai_enabled() {
             return ReviewOutcome::plain(Decision::Blocked("审查期间配置或访问权限已变化，请重新提交".into()));
         }
     }
@@ -515,15 +638,12 @@ pub(crate) async fn review_and_merge(
     };
     {
         let settings = state.reviewer.cfg.read().unwrap_or_else(|p| p.into_inner());
-        if settings.1 == generation {
-            match &ai {
-                Ok(review) => {
-                    state.reviewer.breaker_success();
-                    if ttl > Duration::ZERO && !review.format_issue {
-                        state.reviewer.cache_put(key, review.clone());
-                    }
+        if settings.generation == generation {
+            state.reviewer.record_model_result(&ai);
+            if let Ok(review) = &ai {
+                if ttl > Duration::ZERO && !review.format_issue {
+                    state.reviewer.cache_put(key, review.clone());
                 }
-                Err(_) => state.reviewer.breaker_fail(),
             }
         }
     }

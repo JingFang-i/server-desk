@@ -53,7 +53,7 @@ async fn draft_probe_uses_live_settings_and_isolates_runtime_state() {
     }
     let allow = json!({"verdict": "allow", "risk": "low", "reason": "只读检查", "categories": []});
     let (base_url, request) = mock_provider(json!({
-        "model": "fixture-model", "choices": [{"message": {"content": allow.to_string()}}]
+        "model": "fixture-model", "choices": [{"finish_reason":"stop", "message": {"content": allow.to_string()}}]
     }))
     .await;
     let mut draft = ReviewConfig {
@@ -63,7 +63,7 @@ async fn draft_probe_uses_live_settings_and_isolates_runtime_state() {
         ..ReviewConfig::default()
     };
     let result = reviewer
-        .test_draft(&store, &vault, &guard, draft.clone(), None)
+        .test_draft(&store, &vault, &guard, draft.clone(), KeyUpdate::Keep, None)
         .await
         .unwrap();
     assert!(result.ok, "{}", result.error);
@@ -79,14 +79,14 @@ async fn draft_probe_uses_live_settings_and_isolates_runtime_state() {
     let key = "review-fixture-key";
     let incomplete = json!({"verdict": "allow", "reason": key});
     let (base_url, request) = mock_provider(json!({
-        "model": key, "content": [{"type": "text", "text": incomplete.to_string()}]
+        "model": key, "stop_reason":"end_turn", "content": [{"type": "text", "text": incomplete.to_string()}]
     }))
     .await;
     draft.base_url = base_url;
     draft.protocol = config::Protocol::Anthropic;
     draft.failure_policy = config::FailurePolicy::Allow;
     let result = reviewer
-        .test_draft(&store, &vault, &guard, draft, Some(key))
+        .test_draft(&store, &vault, &guard, draft, KeyUpdate::Replace(key), None)
         .await
         .unwrap();
     assert!(!result.ok);
@@ -103,6 +103,51 @@ async fn draft_probe_uses_live_settings_and_isolates_runtime_state() {
     assert_eq!(reviewer.config(), ReviewConfig::default());
     assert!(reviewer.breaker_open());
     assert!(store.recent_reviews(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "需要本机回环网络权限"]
+async fn custom_debug_uses_static_rules_and_keeps_samples_out_of_runtime_state() {
+    let path = Path::new(":memory:");
+    let store = Store::open(path).unwrap();
+    let vault = crate::vault::Vault::open(Path::new("."), path).unwrap();
+    let reviewer = Reviewer::load(&store);
+    let guard = crate::guard::Guard::load(&store);
+    let mut rules = crate::guard::GuardRules::default();
+    rules.deny.push("fixture-blocked".into());
+    guard.set_rules(&store, rules, crate::guard::GuardRuleScope::Rules).unwrap();
+    let reply = json!({"verdict":"review","risk":"medium","reason":"会写入文件","categories":["data"]});
+    let (base_url, request) = mock_provider(json!({
+        "choices":[{"finish_reason":"stop","message":{"content":reply.to_string()}}]
+    })).await;
+    let cfg = ReviewConfig {
+        base_url, model: "fixture".into(), max_input_bytes: 1024,
+        ..ReviewConfig::default()
+    };
+    let long = "x".repeat(1024);
+    for (sample, expected) in [
+        ("echo fixture-blocked", "blocked"),
+        ("echo fixture-secret", "approval"),
+        (long.as_str(), "approval"),
+    ] {
+        let result = reviewer.test_draft(
+            &store, &vault, &guard, cfg.clone(), KeyUpdate::Replace("fixture-secret"), Some(sample),
+        ).await.unwrap();
+        assert_eq!(result.ai_verdict, "skipped");
+        assert_eq!(result.final_verdict, expected);
+    }
+    let sample = "touch /tmp/review-sample";
+    let result = reviewer.test_draft(
+        &store, &vault, &guard, cfg, KeyUpdate::Keep, Some(sample),
+    ).await.unwrap();
+    assert!(result.ok);
+    assert_eq!(result.static_verdict, "allow");
+    assert_eq!(result.ai_verdict, "review");
+    assert_eq!(result.final_verdict, "approval");
+    let (_, body) = request.await.unwrap();
+    assert!(body["messages"][1]["content"].as_str().unwrap().contains(sample));
+    assert!(store.recent_reviews(10).unwrap().is_empty());
+    assert!(!reviewer.config().enabled);
 }
 
 /// 实际提供商冒烟只发送命令文本样本，不执行样本。
@@ -127,7 +172,7 @@ async fn smoke_local_review_provider() {
     .normalized();
     assert!(!cfg.requires_key().unwrap(), "冒烟仅连接本机回环模型");
     let probe = reviewer
-        .test_draft(&store, &vault, &guard, cfg.clone(), None)
+        .test_draft(&store, &vault, &guard, cfg.clone(), KeyUpdate::Keep, None)
         .await
         .unwrap();
     eprintln!(

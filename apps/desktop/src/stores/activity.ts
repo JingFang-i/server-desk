@@ -42,22 +42,24 @@ export const useActivityStore = defineStore("activity", {
           if (!isVisible()) return;
           const { id, phase, tool, server, detail, ok } = payload;
           const ts = new Date().toISOString();
-          const item = this.entries.find((entry) => entry.id === id);
-          if (item) {
-            if (phase === "done") {
-              item.running = false;
-              item.ok = ok === true;
-              item.ts = ts;
-            }
-            return;
-          }
+          const index = this.entries.findIndex(entry => entry.id === id);
+          if (index >= 0 && phase === "start") return;
+          const previous = index >= 0 ? this.entries.splice(index, 1)[0] : undefined;
           this.entries.unshift({
             id, ts, tool, server,
-            detail: detail ?? "",
+            detail: detail ?? previous?.detail ?? "",
             running: phase === "start",
             ok: phase === "start" ? null : ok === true,
           });
-          if (this.entries.length > MAX_ENTRIES) this.entries.length = MAX_ENTRIES;
+          // 保留全部在途调用，历史容量只限制已结束的记录。
+          if (this.entries.length > MAX_ENTRIES) {
+            let finished = 0;
+            this.entries = this.entries.filter(entry => {
+              if (entry.running) return true;
+              finished++;
+              return finished <= MAX_ENTRIES;
+            });
+          }
         });
       } catch (error) {
         subscribed = false;

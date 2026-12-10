@@ -235,6 +235,7 @@ export interface ReviewConfig {
 }
 
 export interface ReviewInfo extends ReviewConfig {
+  loadError: string | null;
   hasKey: boolean;
   /** sk-****abcd 形态掩码；明文 Key 永不出后端 */
   keyMask: string;
@@ -243,6 +244,7 @@ export interface ReviewInfo extends ReviewConfig {
 }
 
 export interface ReviewTestResult {
+  staticVerdict: string;
   ok: boolean;
   responseReceived: boolean;
   latencyMs: number;
@@ -362,6 +364,7 @@ export const api = {
   /** 打开主窗口（悬浮窗调用）；page 可指定落地页，如 "approvals" */
   showMainWindow: (page?: string) => invoke<void>("show_main_window", { page: page ?? null }),
   /** 在悬浮窗上弹出原生右键菜单（选项通过 float-menu 事件回到前端） */
+  floatParking: (mode: "auto" | "park" | "restore") => invoke<boolean>("float_parking", { mode }),
   floatContextMenu: () => invoke<void>("float_context_menu"),
   /** 悬浮窗开关的持久化状态（默认开启） */
   getFloatEnabled: () => invoke<boolean>("get_float_enabled"),
@@ -373,14 +376,15 @@ export const api = {
   alertAudioReady: (ready: boolean) => invoke<void>("alert_audio_ready", { ready }),
   /** 试听原生系统提示音（不依赖 WebView 音频上下文） */
   playAlertSound: () => invoke<void>("play_alert_sound"),
+  takeNotificationPage: () => invoke<"approvals" | "settings" | null>("take_notification_page"),
   /** 发送一条测试系统通知，返回投递说明；失败时抛出可直接展示的中文原因 */
   approvalNotificationTest: () => invoke<string>("approval_notification_test"),
   // AI 智能审查（R8）
   aiReviewInfo: () => invoke<ReviewInfo>("ai_review_info"),
-  aiReviewSave: (config: ReviewConfig, apiKey?: string) =>
-    invoke<ReviewInfo>("ai_review_save", { config, apiKey: apiKey ?? null }),
-  aiReviewTest: (config: ReviewConfig, apiKey?: string) =>
-    invoke<ReviewTestResult>("ai_review_test", { config, apiKey: apiKey ?? null }),
+  aiReviewSave: (config: ReviewConfig, apiKey?: string, clearKey = false) =>
+    invoke<ReviewInfo>("ai_review_save", { config, apiKey: apiKey ?? null, clearKey }),
+  aiReviewTest: (config: ReviewConfig, apiKey?: string, clearKey = false, sample?: string) =>
+    invoke<ReviewTestResult>("ai_review_test", { config, apiKey: apiKey ?? null, clearKey, sample: sample ?? null }),
   aiReviewRecent: (limit?: number) => invoke<ReviewEntry[]>("ai_review_recent", { limit }),
   // 备份与恢复
   backupInfo: () => invoke<BackupInfo>("backup_info"),

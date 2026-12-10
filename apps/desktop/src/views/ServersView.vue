@@ -25,7 +25,7 @@ import {
   type FormInst,
   type FormRules,
 } from "naive-ui";
-import { CheckmarkOutline, CopyOutline, FolderOpenOutline, RefreshOutline, ReorderThreeOutline, SearchOutline, ServerOutline } from "@vicons/ionicons5";
+import { AddOutline, AlertCircleOutline, LayersOutline, PulseOutline, CheckmarkOutline, CopyOutline, FolderOpenOutline, RefreshOutline, ReorderThreeOutline, SearchOutline, ServerOutline } from "@vicons/ionicons5";
 import { api, type AuthMethod, type LayoutItem, type SaveServerInput, type ServerConfig } from "../api";
 import { open, save as save$ } from "@tauri-apps/plugin-dialog";
 import { matchesServer, useServersStore } from "../stores/servers";
@@ -137,15 +137,26 @@ function onVisibleRefresh() {
 }
 
 const keyword = ref("");
-const failedOnly = ref(false);
+const statusFilter = ref<"all" | "connected" | "error">("all");
 const DEFAULT_GROUP = "默认分组";
 const UNGROUPED_KEY = "g:";
-const filtering = computed(() => Boolean(keyword.value.trim() || failedOnly.value));
+const filtering = computed(() => Boolean(keyword.value.trim() || statusFilter.value !== "all"));
 const connectedCount = computed(() => store.servers.filter(({ id }) => connState(id) === "connected").length);
 const failedCount = computed(() => store.servers.filter(({ id }) => connState(id) === "error").length);
 const filteredServers = computed(() => store.servers.filter((server) =>
-  (!failedOnly.value || connState(server.id) === "error") && matchesServer(server, keyword.value)
+  (statusFilter.value === "all" || connState(server.id) === statusFilter.value) && matchesServer(server, keyword.value)
 ));
+
+const statusOptions = computed(() => [
+  { key: "all", label: "全部服务器", count: store.servers.length, icon: LayersOutline },
+  { key: "connected", label: "已连接", count: connectedCount.value, icon: PulseOutline },
+  { key: "error", label: "连接失败", count: failedCount.value, icon: AlertCircleOutline },
+] as const);
+
+function clearFilters() {
+  statusFilter.value = "all";
+  keyword.value = "";
+}
 
 /** 树节点上挂的业务字段（naive-ui 的 TreeOption 允许透传自定义字段） */
 type NodeExt = TreeOption & {
@@ -289,26 +300,20 @@ watch(
   (nodes) => {
     const keys = nodes.map((n) => String(n.key));
     expandedKeys.value = keys.filter((key) => filtering.value || !collapsedGroups.has(key));
-    // 数据加载完成且尚未选中时，默认选中第一台服务器
-    if (!selectedKey.value) {
-      const first = nodes[0]?.children?.[0];
-      if (first) selectedKey.value = String(first.key);
+    // 列表和详情共用同一筛选范围，操作按钮始终对应可见资产。
+    if (!selectedKey.value || !nodeInfo.value.has(selectedKey.value)) {
+      const first = nodes.find(node => node.children?.length)?.children?.[0];
+      selectedKey.value = first ? String(first.key) : null;
     }
   },
   { immediate: true }
 );
 
-watch(() => store.servers.length, () => {
-  if (selectedKey.value && !selectedServer.value && !nodeInfo.value.has(selectedKey.value)) {
-    selectedKey.value = null;
-  }
-});
-
 watch(() => props.focusRequest, async (request) => {
   if (!request) return;
   emit("focusHandled");
   keyword.value = "";
-  failedOnly.value = false;
+  statusFilter.value = "all";
   const server = store.servers.find(({ id }) => id === request.id);
   if (!server) return;
   const group = normGroup(server.group);
@@ -983,17 +988,22 @@ onBeforeUnmount(() => {
 <template>
   <div class="page server-page">
     <div class="toolbar server-toolbar">
-      <span class="summary-status"><span class="srv-dot s-connected" aria-hidden="true" />{{ connectedCount }} 台已连接</span>
-      <button class="failure-filter" :aria-pressed="failedOnly" @click="failedOnly = !failedOnly">
-        <span class="srv-dot" :class="failedCount ? 's-error' : 's-disconnected'" aria-hidden="true" />
-        {{ failedCount }} 台连接失败
-      </button>
+      <div class="status-filters" role="group" aria-label="按连接状态筛选">
+        <button v-for="option in statusOptions" :key="option.key" type="button"
+          class="status-filter" :class="'filter-' + option.key" :aria-pressed="statusFilter === option.key"
+          @click="statusFilter = option.key">
+          <n-icon :component="option.icon" size="17" />
+          <span>{{ option.label }}</span><strong>{{ option.count }}</strong>
+        </button>
+      </div>
       <div class="toolbar-spacer" />
       <n-button secondary :loading="store.loading" :disabled="savingLayout" @click="store.load()">
         <template #icon><n-icon :component="RefreshOutline" /></template>
         刷新
       </n-button>
-      <n-button type="primary" @click="openCreate()">＋ 新增服务器</n-button>
+      <n-button type="primary" @click="openCreate()">
+        <template #icon><n-icon :component="AddOutline" /></template>新增服务器
+      </n-button>
     </div>
 
     <n-alert v-if="store.loadError" type="error" title="服务器列表加载失败">
@@ -1002,14 +1012,14 @@ onBeforeUnmount(() => {
 
     <div class="servers-layout">
       <aside class="tree-pane" aria-label="服务器分组">
-        <div class="tree-heading"><h2>分组与服务器</h2><span>{{ store.servers.length }} 台</span></div>
+        <div class="tree-heading"><h2>分组与服务器</h2><span>{{ filteredServers.length }} 台</span></div>
         <n-input v-model:value="keyword" size="small" placeholder="搜索名称、地址或标签" clearable
           :input-props="{ 'aria-label': '筛选服务器' }">
           <template #prefix><n-icon :component="SearchOutline" /></template>
         </n-input>
-        <div v-if="failedOnly" class="tree-filter">
-          <span>仅显示连接失败</span>
-          <button @click="failedOnly = false">清除筛选</button>
+        <div v-if="filtering" class="tree-filter">
+          <span>匹配 {{ filteredServers.length }} 台</span>
+          <button type="button" @click="clearFilters">清除筛选</button>
         </div>
         <div ref="treeScroll" class="tree-scroll" :class="{ 'tree-scroll-dragging': draggingId }"
           @pointermove="moveDrag" @pointerup="endDrag" @pointercancel="cancelDrag"
@@ -1029,6 +1039,7 @@ onBeforeUnmount(() => {
 
       <section class="detail-pane" aria-label="服务器详情">
         <n-card v-if="selectedServer" size="small" class="detail-card">
+          <div class="asset-header">
           <div class="detail-identity">
             <div class="server-glyph"><n-icon :component="ServerOutline" size="23" /></div>
             <div class="detail-heading">
@@ -1079,11 +1090,12 @@ onBeforeUnmount(() => {
               <n-button>更多</n-button>
             </n-dropdown>
           </div>
+          </div>
           <n-alert v-if="selectedConnState === 'error'" class="connection-error" type="error" title="连接失败">
             {{ connectFailures.get(selectedServer.id) }}
           </n-alert>
           <div class="detail-section-heading">
-            <h3>概览</h3>
+            <h3>资产信息</h3>
             <n-button size="small" quaternary @click="openEdit(selectedServer)">编辑服务器</n-button>
           </div>
           <dl class="detail-facts">
@@ -1137,16 +1149,17 @@ onBeforeUnmount(() => {
             </n-button>
             <n-button v-if="!selectedGroup.isUngrouped" @click="openRename">重命名分组</n-button>
           </div>
-          <p class="hint" style="margin: 12px 0 0">
-            拖到服务器行的上半部或下半部，可插入该行的前面或后面。拖到分组标题会移到组尾。
-            分组按名称排序，名称可在此重命名。
-          </p>
+          <details class="detail-metadata group-help">
+            <summary>如何调整分组与排序</summary>
+            <p>拖到服务器行的上半部或下半部可调整顺序。拖到分组标题会移到组尾。</p>
+          </details>
         </n-card>
 
         <div v-else class="detail-empty">
-          <n-empty :description="store.loading ? '正在读取服务器…' : store.loadError ? '暂时无法读取服务器' : store.servers.length ? '从左侧选择一台服务器' : '添加服务器，开始管理连接'">
-            <template v-if="!store.servers.length && !store.loading && !store.loadError" #extra>
-              <n-button type="primary" @click="openCreate()">新增服务器</n-button>
+          <n-empty :description="store.loading ? '正在读取服务器…' : store.loadError ? '暂时无法读取服务器' : filtering ? '没有符合筛选条件的服务器' : store.servers.length ? '选择一台服务器查看详情' : '添加服务器，开始管理连接'">
+            <template v-if="!store.loading && !store.loadError" #extra>
+              <n-button v-if="filtering" @click="clearFilters">清除筛选</n-button>
+              <n-button v-else-if="!store.servers.length" type="primary" @click="openCreate()">新增服务器</n-button>
             </template>
           </n-empty>
         </div>
@@ -1369,13 +1382,19 @@ onBeforeUnmount(() => {
 .server-page { flex: 1; min-height: 0; }
 .server-toolbar { min-height: 36px; }
 .toolbar-spacer { flex: 1; }
-.summary-status, .failure-filter, .inline-status { display: inline-flex; align-items: center; gap: 7px; }
-.summary-status, .failure-filter { font-size: 12px; color: var(--muted); }
-.failure-filter {
-  background: transparent; border: 1px solid var(--line); border-radius: var(--radius-control);
-  padding: 5px 8px; cursor: pointer;
+.inline-status, .status-filters, .status-filter { display: inline-flex; align-items: center; }
+.inline-status { gap: 7px; }
+.status-filters { gap: 3px; padding: 4px; border: 1px solid var(--line); background: var(--sidebar); border-radius: 10px; }
+.status-filter {
+  gap: 8px; border: 1px solid transparent; padding: 7px 10px; border-radius: 6px;
+  font-size: 12px; background: transparent; color: var(--muted); cursor: pointer;
 }
-.failure-filter:hover, .failure-filter[aria-pressed="true"] { color: var(--text); background: var(--surface); }
+.status-filter strong { font: 600 13px var(--mono); }
+.status-filter:hover { color: var(--text); }
+.status-filter[aria-pressed="true"] { color: var(--text); border-color: var(--line); background: var(--surface); }
+.filter-all .n-icon { color: var(--accent); }
+.filter-connected .n-icon { color: var(--success); }
+.filter-error .n-icon { color: var(--warning); }
 .servers-layout { display: grid; grid-template-columns: clamp(220px, 24vw, 285px) minmax(0, 1fr); gap: 14px; flex: 1; min-height: 0; }
 .tree-pane {
   display: flex; flex-direction: column; gap: 10px; min-height: 0; padding: 12px;
@@ -1427,10 +1446,18 @@ onBeforeUnmount(() => {
 
 .detail-pane { min-width: 0; min-height: 0; overflow: auto; }
 .detail-card { width: 100%; }
+.detail-card:has(.asset-header) { overflow: hidden; }
+.asset-header {
+  margin: -12px -16px 0;
+  padding: 22px 20px 18px;
+  background: linear-gradient(110deg, color-mix(in srgb, var(--accent) 10%, var(--surface)), var(--surface) 85%);
+  border-bottom: 1px solid var(--line);
+}
+.group-help { margin-top: 15px; }
 .detail-head, .detail-identity { display: flex; align-items: center; gap: 10px; }
 .detail-identity { flex-wrap: wrap; }
 .detail-heading { flex: 1; min-width: 0; }
-.detail-name { font-size: 20px; font-weight: 680; margin: 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.detail-name { font-size: 24px; line-height: 1.35; font-weight: 650; margin: 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .detail-name-row { display: flex; align-items: center; gap: 4px; }
 .copy-name-btn { opacity: 0.5; transition: opacity 0.15s; }
 .copy-name-btn:hover, .copy-name-btn:focus-visible { opacity: 1; }
@@ -1439,15 +1466,15 @@ onBeforeUnmount(() => {
 .addr-wrap code { user-select: text; -webkit-user-select: text; }
 .detail-sub { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .server-glyph {
-  display: grid; place-items: center; width: 42px; height: 42px; flex: none;
+  display: grid; place-items: center; width: 46px; height: 46px; flex: none;
   border: 1px solid var(--line); border-radius: 9px; color: var(--accent); background: var(--canvas);
 }
 .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
 .connection-error { margin-top: 12px; overflow-wrap: anywhere; }
 .detail-section-heading { display: flex; align-items: center; justify-content: space-between; margin-top: 16px; }
 .detail-section-heading h3 { margin: 0; font-size: 14px; }
-.detail-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 8px 0 0; }
-.detail-facts > div { padding: 8px 8px 8px 0; border-top: 1px solid var(--line); }
+.detail-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 12px 0; }
+.detail-facts > div { padding: 12px 8px 12px 0; border-top: 1px solid var(--line); }
 .detail-facts dt { color: var(--muted); font-size: 11px; }
 .detail-facts dd { margin: 3px 0 0; overflow-wrap: anywhere; }
 .server-tags { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -1501,5 +1528,16 @@ onBeforeUnmount(() => {
 }
 .preerr {
   color: #ff8a8a;
+}
+@media (max-width: 800px) {
+  .servers-layout { grid-template-columns: minmax(180px, 34%) minmax(0, 1fr); }
+  .server-toolbar { gap: 6px; }
+  .status-filter { padding: 5px 7px; gap: 4px; }
+}
+@media (max-width: 640px) {
+  .server-page { flex: none; }
+  .servers-layout { grid-template-columns: minmax(0, 1fr); }
+  .tree-pane { max-height: 34vh; }
+  .detail-pane { overflow: visible; }
 }
 </style>

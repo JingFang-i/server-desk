@@ -14,8 +14,10 @@ import {
   type SelectOption,
 } from "naive-ui";
 import { getVersion } from "@tauri-apps/api/app";
+import ReviewDebugger from "../components/ReviewDebugger.vue";
+import SettingHelp from "../components/SettingHelp.vue";
 import UpdatePrompt from "../components/UpdatePrompt.vue";
-import { api, type GuardInfo, type GuardRules, type McpInfo, type ReviewConfig, type ReviewEntry, type ReviewInfo, type ReviewProtocol, type ReviewTestResult, type VaultStatus } from "../api";
+import { api, type GuardInfo, type GuardRules, type McpInfo, type ReviewConfig, type ReviewEntry, type ReviewInfo, type ReviewProtocol, type VaultStatus } from "../api";
 import { CHIME_OPTIONS, currentChime, alertAudioState, ensureAudio, setChime } from "../alert";
 import { notifyPermission, notifyPermissionState } from "../notifyStatus";
 import { useServersStore } from "../stores/servers";
@@ -122,7 +124,7 @@ async function toggleFloat(enabled: boolean) {
 async function playSystemSound() {
   try {
     await api.playAlertSound();
-    message.info("已播放系统提示音（Glass）；听不到请检查系统音量与输出设备");
+    message.info("已请求播放系统提示音，音量由系统控制");
   } catch (e) {
     message.error(String(e));
   }
@@ -152,6 +154,7 @@ const rvProtocol = ref<ReviewProtocol>("openaicompat");
 const rvBaseUrl = ref("");
 const rvModel = ref("");
 const rvKeyInput = ref("");
+const rvClearKey = ref(false);
 const rvTimeoutMs = ref(4000);
 const rvMaxTokens = ref(120);
 const rvFailurePolicy = ref("escalate");
@@ -160,8 +163,8 @@ const rvSendCtx = ref(false);
 const rvSystemPrompt = ref("");
 const rvDefaultPrompt = ref("");
 const rvSaving = ref(false);
-const rvTesting = ref(false);
-const rvTestResult = ref<ReviewTestResult | null>(null);
+const debuggerOpen = ref(false);
+const draftValidated = ref(false);
 const rvRecent = ref<ReviewEntry[]>([]);
 const rvRecentLoading = ref(false);
 let rvDraftVersion = 0;
@@ -231,6 +234,7 @@ function fillReviewForm(info: ReviewInfo) {
   rvDefaultPrompt.value = info.defaultSystemPrompt;
   rvSystemPrompt.value = info.systemPrompt.trim() || info.defaultSystemPrompt;
   rvKeyInput.value = "";
+  rvClearKey.value = false;
 }
 
 async function loadReview() {
@@ -285,22 +289,25 @@ const rvDraft = computed<Omit<ReviewConfig, "enabled">>(() => ({
   systemPrompt: rvSystemPrompt.value.trim() === rvDefaultPrompt.value.trim() ? "" : rvSystemPrompt.value.trim(),
 }));
 
-watch([rvBaseUrl, rvProtocol], () => { rvKeyInput.value = ""; }, { flush: "sync" });
-watch([rvDraft, rvKeyInput], () => {
+watch([rvBaseUrl, rvProtocol], () => {
+  rvKeyInput.value = "";
+  rvClearKey.value = false;
+}, { flush: "sync" });
+watch([rvDraft, rvKeyInput, rvClearKey], () => {
   rvDraftVersion += 1;
-  rvTestResult.value = null;
+  draftValidated.value = false;
 }, { flush: "sync" });
 
 const rvNeedsTest = computed(() => {
   if (!rvEnabled.value) return false;
   const saved = rv.value;
   const draft = rvDraft.value;
-  return !saved?.enabled || !!rvKeyInput.value.trim() ||
+  return !saved?.enabled || !!rvKeyInput.value.trim() || rvClearKey.value ||
     draft.baseUrl !== saved.baseUrl || draft.protocol !== saved.protocol || draft.model !== saved.model ||
     draft.systemPrompt !== saved.systemPrompt || draft.timeoutMs !== saved.timeoutMs ||
     draft.maxTokens !== saved.maxTokens || draft.sendServerContext !== saved.sendServerContext;
 });
-const rvSaveNeedsTest = computed(() => rvNeedsTest.value && !rvTestResult.value?.ok);
+const rvSaveNeedsTest = computed(() => rvNeedsTest.value && !draftValidated.value);
 
 async function saveReview() {
   if (rvSaving.value || rvSaveNeedsTest.value) return;
@@ -313,29 +320,17 @@ async function saveReview() {
   const version = rvDraftVersion;
   rvSaving.value = true;
   try {
-    const info = await api.aiReviewSave(cfg, key);
+    const info = await api.aiReviewSave(cfg, key, rvClearKey.value);
     if (!disabling && version === rvDraftVersion && enabled === rvEnabled.value) fillReviewForm(info);
-    else rv.value = info;
+    else {
+      if (version === rvDraftVersion) rvClearKey.value = false;
+      rv.value = info;
+    }
     message.success(info.enabled ? "AI 审查配置已保存并热生效" : "AI 审查已关闭");
   } catch (e) {
     message.error(String(e));
   } finally {
     rvSaving.value = false;
-  }
-}
-
-async function testReview() {
-  if (rvTesting.value || rvSaving.value) return;
-  rvTesting.value = true;
-  rvTestResult.value = null;
-  const version = rvDraftVersion;
-  try {
-    const result = await api.aiReviewTest({ ...rvDraft.value, enabled: rvEnabled.value }, rvKeyInput.value.trim() || undefined);
-    if (version === rvDraftVersion) rvTestResult.value = result;
-  } catch (e) {
-    if (version === rvDraftVersion) message.error(String(e));
-  } finally {
-    rvTesting.value = false;
   }
 }
 
@@ -541,20 +536,26 @@ async function copy(text: string, label: string) {
       </button>
     </nav>
     <div class="settings">
-    <n-card id="sec-vault" title="保险库安全设置" size="small" style="max-width: 720px">
+    <n-card id="sec-vault" title="保险库安全设置" size="small">
       <div class="row">
         <div class="label">
-          <div>空闲自动锁定</div>
-          <div class="desc">无任何凭据访问操作达到该时长后，保险库自动锁定并要求重新输入主密码。默认从不自动锁，由你在侧栏手动锁定</div>
+          <div class="field-title">
+            空闲自动锁定
+            <SettingHelp label="空闲自动锁定">
+              无任何凭据访问操作达到该时长后，保险库自动锁定并要求重新输入主密码。默认从不自动锁，由你在侧栏手动锁定
+            </SettingHelp>
+          </div>
         </div>
         <n-select v-model:value="autoLockMinutes" :options="lockOptions" style="width: 160px" />
       </div>
       <div class="row">
         <div class="label">
-          <div>系统钥匙串自动解锁</div>
-          <div class="desc">
-            将数据密钥镜像存入系统钥匙串（macOS Keychain / Windows 凭据管理器），
-            启动应用时免输主密码。关闭本机自动锁屏的用户不建议开启
+          <div class="field-title">
+            系统钥匙串自动解锁
+            <SettingHelp label="系统钥匙串自动解锁">
+              将数据密钥镜像存入系统钥匙串（macOS Keychain / Windows 凭据管理器），
+              启动应用时免输主密码。关闭本机自动锁屏的用户不建议开启
+            </SettingHelp>
           </div>
         </div>
         <n-switch v-model:value="keychain" />
@@ -575,16 +576,24 @@ async function copy(text: string, label: string) {
       </template>
     </n-card>
 
-    <n-card id="sec-alerts" title="审批提醒与声音" size="small" style="max-width: 720px; margin-top: 16px">
-      <p class="hint" style="margin: 0 0 6px">
-        确保 AI 请求审批时你一定能听到。两条通道互为补充：
-        应用内提示音在窗口内响（未处理每 30 秒重复）；
-        系统通知在后台也可达（带系统音效 + 程序坞/任务栏提醒）。
-      </p>
+    <n-card id="sec-alerts" size="small">
+      <template #header>
+        <div class="field-title">
+          审批提醒与声音
+          <SettingHelp label="审批提醒">
+            应用内提示音在窗口内响（未处理每 30 秒重复）；
+            系统通知在后台也可达（带系统音效 + 程序坞/任务栏提醒）。
+          </SettingHelp>
+        </div>
+      </template>
       <div class="row">
         <div class="label">
-          <div>提示音（应用内）</div>
-          <div class="desc">受浏览器自动播放策略约束：需要点击「启用」完成一次授权并试听；切换风格会立即播一声当前音色</div>
+          <div class="field-title">
+            提示音（应用内）
+            <SettingHelp label="提示音（应用内）">
+              受浏览器自动播放策略约束：需要点击「启用」完成一次授权并试听；切换风格会立即播一声当前音色
+            </SettingHelp>
+          </div>
         </div>
         <div style="display: flex; gap: 8px; align-items: center">
           <n-tag size="small" :type="audio === 'running' ? 'success' : 'warning'" :bordered="false">
@@ -602,20 +611,22 @@ async function copy(text: string, label: string) {
       </div>
       <div class="row">
         <div class="label">
-          <div>系统通知（后台可达）</div>
-          <div class="desc">
-            <template v-if="isMac">
+          <div class="field-title">
+            系统通知（后台可达）
+            <SettingHelp label="系统通知（后台可达）">
+              <template v-if="isMac">
               启动时会在「未授权」状态下自动申请一次系统通知权限；投递走 macOS
               UserNotifications（通知中心里能看到 ServerDesk 这个应用）。
               窗口在前台时系统会抑制横幅（这是 macOS 的行为），此时只响提示音；
               请切到其他应用后再验证横幅。
               <template v-if="notifyPerm === 'dev'">
-                当前为<strong>开发模式</strong>——没有应用包身份，系统通知走回退通道，请以打包版验证。
+              当前为<strong>开发模式</strong>——没有应用包身份，系统通知走回退通道，请以打包版验证。
               </template>
-            </template>
-            <template v-else>
+              </template>
+              <template v-else>
               通过系统通知中心投递后台提醒；如未收到横幅，请检查系统通知权限以及专注助手/勿扰模式。
-            </template>
+              </template>
+            </SettingHelp>
           </div>
         </div>
         <div style="display: flex; gap: 8px; align-items: center">
@@ -637,7 +648,7 @@ async function copy(text: string, label: string) {
             }}
           </n-tag>
           <n-button
-            v-if="notifyPerm === 'prompt' || notifyPerm === 'unknown'"
+            v-if="isMac && (notifyPerm === 'prompt' || notifyPerm === 'unknown')"
             size="small"
             type="primary"
             ghost
@@ -650,27 +661,31 @@ async function copy(text: string, label: string) {
       </div>
       <div class="row">
         <div class="label">
-          <div>AI 实时活动悬浮窗</div>
-          <div class="desc">
-            主窗口最小化或关闭后，悬浮窗继续显示最新活动。点悬浮窗左上角的时钟图标查看近期调用的命令和路径，点红色审批角标进入审批中心。
-            关掉这个开关后悬浮窗隐藏，且下次启动不再自动出现（托盘菜单里也能开关）。
+          <div class="field-title">
+            AI 实时活动悬浮窗
+            <SettingHelp label="AI 实时活动悬浮窗">
+              主窗口最小化或关闭后，悬浮窗继续显示最新活动。点悬浮窗左上角的时钟图标查看近期调用的命令和路径，点红色审批角标进入审批中心。
+              关掉这个开关后悬浮窗隐藏，且下次启动不再自动出现（托盘菜单里也能开关）。
+            </SettingHelp>
           </div>
         </div>
         <n-switch :value="floatEnabled" @update:value="toggleFloat" />
       </div>
       <div class="row">
         <div class="label">
-          <div>验证提醒通道</div>
-          <div class="desc">
-            「试听系统音」直接播放 OS 提示音（不经过 WebView 音频上下文，可用来排除浏览器自动播放策略）；
-            「发送测试通知」走正式投递路径并把系统的报错带回来。
-            <template v-if="isMac">
-              窗口在前台时 macOS 不会给应用显示横幅（没有实现通知 delegate 的应用会被直接丢弃，这是系统规则），
+          <div class="field-title">
+            验证提醒通道
+            <SettingHelp label="验证提醒通道">
+              「试听系统音」直接播放 OS 提示音（不经过 WebView 音频上下文，可用来排除浏览器自动播放策略）；
+              「发送测试通知」走正式投递路径并把系统的报错带回来。
+              <template v-if="isMac">
+              窗口在前台时 ServerDesk 在 macOS 使用应用内提醒，
               所以前台点击会<strong>延迟 5 秒投递</strong>——请在这 5 秒内切到别的应用（或桌面）看右上角
-            </template>
-            <template v-else>
+              </template>
+              <template v-else>
               点击后请留意屏幕通知横幅。
-            </template>
+              </template>
+            </SettingHelp>
           </div>
         </div>
         <div style="display: flex; gap: 8px; align-items: center">
@@ -690,22 +705,26 @@ async function copy(text: string, label: string) {
       </div>
     </n-card>
 
-    <n-card id="sec-mcp" title="AI 安全管线（MCP 接入）" size="small" style="max-width: 720px; margin-top: 16px">
+    <n-card id="sec-mcp" title="AI 安全管线（MCP 接入）" size="small">
       <div class="row">
         <div class="label">
-          <div>允许 AI 通过 MCP 操作服务器</div>
-          <div class="desc">
-            关闭后 sidecar 的所有工具调用直接拒绝。每台服务器还可单独设置「允许 AI」开关；
-            AI 命令经泄露防护 → 模式判定 → 黑名单/白名单 → 人工审批多层管线，全程审计
+          <div class="field-title">
+            允许 AI 通过 MCP 操作服务器
+            <SettingHelp label="允许 AI 通过 MCP 操作服务器">
+              关闭后 sidecar 的所有工具调用直接拒绝。每台服务器还可单独设置「允许 AI」开关；
+              AI 命令经泄露防护 → 模式判定 → 黑名单/白名单 → 人工审批多层管线，全程审计
+            </SettingHelp>
           </div>
         </div>
         <n-switch :value="guard?.aiEnabled ?? false" @update:value="toggleAi" />
       </div>
       <div class="row">
         <div class="label">
-          <div>MCP 客户端配置</div>
-          <div class="desc">
-            将以下配置加入 Claude Desktop / Cursor 的 MCP 设置；token 每次启动应用后自动更新，无需改配置
+          <div class="field-title">
+            MCP 客户端配置
+            <SettingHelp label="MCP 客户端配置">
+              将以下配置加入 Claude Desktop / Cursor 的 MCP 设置；token 每次启动应用后自动更新，无需改配置
+            </SettingHelp>
           </div>
         </div>
         <n-button size="small" @click="copy(mcpInfo?.configJson ?? '', '配置 JSON')">复制配置</n-button>
@@ -713,7 +732,7 @@ async function copy(text: string, label: string) {
       <pre class="pre">{{ mcpInfo?.configJson ?? "（应用启动后生成）" }}</pre>
     </n-card>
 
-    <n-card id="sec-policy" size="small" style="max-width: 720px; margin-top: 16px">
+    <n-card id="sec-policy" size="small">
       <template #header>
         <div style="display: flex; align-items: center; gap: 8px">
           AI 高级策略
@@ -723,20 +742,26 @@ async function copy(text: string, label: string) {
       </template>
       <div class="row">
         <div class="label">
-          <div>只读模式</div>
-          <div class="desc">
-            开启后 AI 的一切写入操作被硬拒绝：文件写入/追加/上传/回滚全拒，
-            命令按**子命令**逐段检查，含 rm/cp/ln/chmod/systemctl restart 等写入特征即拒（无审批逃生口）；
-            写到 /dev/null 的重定向不算写入，命令替换（$( )、反引号）在受限模式下直接拒。适合临时排查场景。
-            <strong>改动要点本卡片底部的「保存高级策略」才会落库生效</strong>（重启应用后依然保留）
+          <div class="field-title">
+            只读模式
+            <SettingHelp label="只读模式">
+              开启后 AI 的一切写入操作被硬拒绝：文件写入/追加/上传/回滚全拒，
+              命令按子命令逐段检查，含 rm/cp/ln/chmod/systemctl restart 等写入特征即拒（无审批逃生口）；
+              写到 /dev/null 的重定向不算写入，命令替换（$( )、反引号）在受限模式下直接拒。适合临时排查场景。
+              <strong>改动要点本卡片底部的「保存高级策略」才会落库生效</strong>（重启应用后依然保留）
+            </SettingHelp>
           </div>
         </div>
         <n-switch v-model:value="readonly" />
       </div>
       <div class="row">
         <div class="label">
-          <div>AI 调用速率限制</div>
-          <div class="desc">每分钟最多允许的 AI 工具调用次数，防止 Agent 失控循环。设为 0 表示不限</div>
+          <div class="field-title">
+            AI 调用速率限制
+            <SettingHelp label="AI 调用速率限制">
+              每分钟最多允许的 AI 工具调用次数，防止 Agent 失控循环。设为 0 表示不限
+            </SettingHelp>
+          </div>
         </div>
         <n-input-number v-model:value="ratePerMin" :min="0" :max="600" style="width: 130px">
           <template #suffix>次/分</template>
@@ -744,8 +769,12 @@ async function copy(text: string, label: string) {
       </div>
       <div class="row">
         <div class="label">
-          <div>严格分组（全部审批）</div>
-          <div class="desc">这些分组的服务器上，AI 的所有命令（包括只读命令与观测五件套）都需要人工批准</div>
+          <div class="field-title">
+            严格分组（全部审批）
+            <SettingHelp label="严格分组（全部审批）">
+              这些分组的服务器上，AI 的所有命令（包括只读命令与观测五件套）都需要人工批准
+            </SettingHelp>
+          </div>
         </div>
         <n-select
           v-model:value="strictGroups"
@@ -761,43 +790,58 @@ async function copy(text: string, label: string) {
           <n-button type="primary" :loading="savingRules" :disabled="!guard" @click="saveRules('policy')">
             保存高级策略
           </n-button>
-          <span class="hint" style="margin: 0">只读模式 / 速率限制 / 严格分组三项都随这里保存</span>
         </div>
       </template>
     </n-card>
 
-    <n-card id="sec-review" title="AI 智能审查（实验性）" size="small" style="max-width: 720px; margin-top: 16px">
-      <p class="hint" style="margin: 0 0 6px">
-        启用后，AI 的每条命令在静态规则判定之后，会再交给一个你配置的模型做语义安全审查；
-        结论只会让判定更严格。所选服务会收到系统提示词、工具、静态判定和待审命令。
-        服务器上下文默认关闭。使用本机模型可将这些信息留在本机。
-      </p>
+    <n-card id="sec-review" size="small">
+      <template #header>
+        <div class="field-title">
+          AI 智能审查（实验性）
+          <SettingHelp label="AI 智能审查">
+            启用后，AI 的每条命令在静态规则判定之后，会再交给一个你配置的模型做语义安全审查；
+            结论只会让判定更严格。所选服务会收到系统提示词、工具、静态判定和待审命令。
+            服务器上下文默认关闭。使用本机模型可将这些信息留在本机。
+          </SettingHelp>
+        </div>
+      </template>
       <div class="row">
         <div class="label">
           <div>启用 AI 审查</div>
-          <div class="desc">当前{{ rv?.enabled ? "已启用" : "已关闭" }}，保存后应用开关变更。</div>
+          <div v-if="rv?.loadError" class="desc" role="alert">{{ rv.loadError }}。单台和批量命令已暂停。请重新配置并保存，或明确保存为关闭。</div>
+          <div v-else class="desc">当前{{ rv?.enabled ? "已启用" : "已关闭" }}{{ rv && rvEnabled !== rv.enabled ? " · 开关变更待保存" : "" }}</div>
         </div>
         <n-switch v-model:value="rvEnabled" />
       </div>
       <div class="row">
         <div class="label">
-          <div>供应商预设</div>
-          <div class="desc">只做默认值填充，以下字段仍可手改</div>
+          <div class="field-title">
+            供应商预设
+            <SettingHelp label="供应商预设">
+              只做默认值填充，以下字段仍可手改
+            </SettingHelp>
+          </div>
         </div>
         <n-select :options="presetOptions" style="width: 220px" @update:value="applyPreset" />
       </div>
       <div class="row">
         <div class="label">
-          <div>协议</div>
-          <div class="desc">决定请求格式与端点拼接；预设「Anthropic Claude」会自动选中</div>
+          <div class="field-title">
+            协议
+            <SettingHelp label="协议">
+              决定请求格式与端点拼接；预设「Anthropic Claude」会自动选中
+            </SettingHelp>
+          </div>
         </div>
         <n-select v-model:value="rvProtocol" :options="protocolOptions" style="width: 340px" />
       </div>
       <div class="row">
         <div class="label">
-          <div>BaseUrl</div>
-          <div class="desc">
-            服务根地址，按协议拼接端点：OpenAI → {base}/chat/completions；Anthropic → {base}/v1/messages。本机服务可用 http://127.0.0.1
+          <div class="field-title">
+            BaseUrl
+            <SettingHelp label="BaseUrl">
+              服务根地址，按协议拼接端点：OpenAI → {base}/chat/completions；Anthropic → {base}/v1/messages。本机服务可用 http://127.0.0.1
+            </SettingHelp>
           </div>
         </div>
         <n-input
@@ -808,31 +852,54 @@ async function copy(text: string, label: string) {
       </div>
       <div class="row">
         <div class="label">
-          <div>API Key</div>
-          <div class="desc">
-            已保存：{{ rv?.keyMask || "未配置" }}。远端服务必填，本机回环可留空。
-            切换地址或协议后，请按新服务要求填写 Key。
+          <div class="field-title">
+            API Key
+            <SettingHelp label="API Key">
+              远端服务必填，本机回环可留空。
+              切换地址或协议后，请按新服务要求填写 Key。
+            </SettingHelp>
           </div>
+          <div class="desc">已保存：{{ rv?.keyMask || "未配置" }}</div>
         </div>
         <n-input
           v-model:value="rvKeyInput"
+          :disabled="rvClearKey"
           type="password"
           show-password-on="click"
-          placeholder="sk-…"
+          :placeholder="rvClearKey ? '保存后清除' : 'sk-…'"
           style="width: 340px"
         />
       </div>
+      <div v-if="rv?.hasKey" class="row">
+        <div class="label">
+          <div class="field-title">
+            清除已保存的 API Key
+            <SettingHelp label="清除已保存的 API Key">
+              开启后试审使用免鉴权请求，保存后删除旧 Key。远端服务清除 Key 前需关闭审查。
+            </SettingHelp>
+          </div>
+        </div>
+        <n-switch v-model:value="rvClearKey" aria-label="清除已保存的 API Key" @update:value="rvKeyInput = ''" />
+      </div>
       <div class="row">
         <div class="label">
-          <div>模型名称</div>
-          <div class="desc">需兼容所选协议（OpenAI chat/completions 或 Anthropic messages）</div>
+          <div class="field-title">
+            模型名称
+            <SettingHelp label="模型名称">
+              需兼容所选协议（OpenAI chat/completions 或 Anthropic messages）
+            </SettingHelp>
+          </div>
         </div>
         <n-input v-model:value="rvModel" placeholder="openbmb/minicpm5-2b:latest" style="width: 340px" />
       </div>
       <div class="row">
         <div class="label">
-          <div>审查超时</div>
-          <div class="desc">单次审查最长等待；超时按「失败策略」处理。推理型模型建议 8000ms 以上</div>
+          <div class="field-title">
+            审查超时
+            <SettingHelp label="审查超时">
+              单次审查最长等待；超时按「失败策略」处理。推理型模型建议 8000ms 以上
+            </SettingHelp>
+          </div>
         </div>
         <n-input-number v-model:value="rvTimeoutMs" :min="1000" :max="15000" :step="500" style="width: 170px">
           <template #suffix>ms</template>
@@ -840,70 +907,92 @@ async function copy(text: string, label: string) {
       </div>
       <div class="row">
         <div class="label">
-          <div>输出 token 预算</div>
-          <div class="desc">推理模型（DeepSeek-R1、MiniCPM 等）建议 ≥512；过小会截断思维链导致审查失败</div>
+          <div class="field-title">
+            输出 token 预算
+            <SettingHelp label="输出 token 预算">
+              推理模型（DeepSeek-R1、MiniCPM 等）建议 ≥512；过小会截断思维链导致审查失败
+            </SettingHelp>
+          </div>
         </div>
         <n-input-number v-model:value="rvMaxTokens" :min="64" :max="4096" :step="64" style="width: 170px" />
       </div>
       <div class="row">
         <div class="label">
-          <div>审查失败时（超时 / 网络 / 解析）</div>
-          <div class="desc">此设置处理静态规则放行后的失败。连续失败 3 次后暂停调用模型 60 秒。</div>
+          <div class="field-title">
+            审查失败时（超时 / 网络 / 解析）
+            <SettingHelp label="审查失败时（超时 / 网络 / 解析）">
+              此设置处理静态规则放行后的失败。连续失败 3 次后暂停调用模型 60 秒。
+            </SettingHelp>
+          </div>
         </div>
         <n-select v-model:value="rvFailurePolicy" :options="failurePolicyOptions" style="width: 220px" />
       </div>
       <div class="row">
         <div class="label">
-          <div>AI 判「拒绝」时</div>
-          <div class="desc">「直接拒绝」只适用于静态规则原本放行的命令。静态规则要求审批时，模型异步补充意见。</div>
+          <div class="field-title">
+            AI 判「拒绝」时
+            <SettingHelp label="AI 判「拒绝」时">
+              「直接拒绝」只适用于静态规则原本放行的命令。静态规则要求审批时，模型异步补充意见。
+            </SettingHelp>
+          </div>
         </div>
         <n-select v-model:value="rvDenyMode" :options="denyModeOptions" style="width: 220px" />
       </div>
       <div class="row">
         <div class="label">
-          <div>发送服务器分组 / 名称</div>
-          <div class="desc">默认关闭（不向模型发送主机名等资产信息）；开启可提升分组场景下的判定质量</div>
+          <div class="field-title">
+            发送服务器分组 / 名称
+            <SettingHelp label="发送服务器分组 / 名称">
+              默认关闭（不向模型发送主机名等资产信息）；开启可提升分组场景下的判定质量
+            </SettingHelp>
+          </div>
         </div>
         <n-switch v-model:value="rvSendCtx" />
       </div>
-      <div class="row rv-prompt-row">
+      <div class="row">
         <div class="label">
-          <div>系统提示词（可自定义）</div>
-          <div class="desc">
-            告诉模型如何判定命令风险的角色设定与标准。当前内容即生效内容：
-            与内置默认一致时按默认处理（后续版本升级默认会自动跟随），改动后按你写的判定。
-            提示词随请求发送给所选服务，请勿填写凭据或其他敏感信息。
+          <div class="field-title">
+            系统提示词（可自定义）
+            <SettingHelp label="系统提示词（可自定义）">
+              告诉模型如何判定命令风险的角色设定与标准。当前内容即生效内容：
+              与内置默认一致时按默认处理（后续版本升级默认会自动跟随），改动后按你写的判定。
+              提示词随请求发送给所选服务，请勿填写凭据或其他敏感信息。
+            </SettingHelp>
           </div>
         </div>
-        <n-button size="small" :disabled="!rvPromptDirty" @click="restoreDefaultPrompt">恢复默认</n-button>
+        <n-button size="small" :disabled="!rv || rvSystemPrompt.trim() === rvDefaultPrompt.trim()" @click="restoreDefaultPrompt">恢复默认</n-button>
       </div>
       <textarea
         v-model="rvSystemPrompt"
         class="rules-input rv-prompt-input"
-        rows="14"
+        rows="5"
         spellcheck="false"
         aria-label="AI 审查系统提示词"
       />
       <p v-if="rvPromptDirty" class="hint" style="margin: 6px 0 0">
-        提示词有未保存的改动，点下方「保存 AI 审查配置」后生效；保存会清空旧的审查结论缓存
+        提示词有未保存的改动。
       </p>
       <div class="row">
         <div class="label">
-          <div>试审当前配置</div>
-          <div class="desc">用固定只读样本 uptime 验证判定。审查关闭时也可以试审。</div>
+          <div>审查调试</div>
+          <div v-if="draftValidated" class="desc">当前配置验证通过</div>
         </div>
-        <n-button size="small" :loading="rvTesting" :disabled="rvSaving || !rv || !rvDraft.baseUrl || !rvDraft.model" @click="testReview">试审</n-button>
+        <n-button size="small" :disabled="rvSaving || !rv" @click="debuggerOpen = true">打开调试面板</n-button>
       </div>
-      <div v-if="rvTestResult" class="test-result" :class="rvTestResult.ok ? 'ok' : 'bad'">
-        <div>{{ rvTestResult.responseReceived ? "已收到模型输出" : "未取得模型输出" }} · {{ rvTestResult.latencyMs }} ms</div>
-        <div>模型判定 {{ verdictLabels[rvTestResult.aiVerdict] }} · 最终判定 {{ verdictLabels[rvTestResult.finalVerdict] }}</div>
-        <div v-if="rvTestResult.model">{{ rvTestResult.model }}</div>
-        <div v-if="rvTestResult.error">{{ rvTestResult.error }}</div>
-        <div v-if="rvTestResult.reason && rvTestResult.reason !== rvTestResult.error">{{ rvTestResult.reason }}</div>
-      </div>
+      <ReviewDebugger
+        v-model:show="debuggerOpen"
+        v-model:timeout-ms="rvTimeoutMs"
+        v-model:max-tokens="rvMaxTokens"
+        v-model:prompt="rvSystemPrompt"
+        :config="rvDraft"
+        :api-key="rvKeyInput.trim()"
+        :clear-key="rvClearKey"
+        :needs-validation="rvSaveNeedsTest"
+        @validated="draftValidated = $event"
+      />
       <template #footer>
         <n-button type="primary" :loading="rvSaving" :disabled="!rv || rvSaveNeedsTest" @click="saveReview">保存 AI 审查配置</n-button>
-        <span v-if="rvSaveNeedsTest" class="hint rv-save-hint">当前配置试审通过后可保存启用</span>
+        <span v-if="rvSaveNeedsTest" class="hint rv-save-hint">请在调试面板验证配置后保存</span>
       </template>
       <div class="rv-recent-title">
         <span>最近审查记录</span>
@@ -927,23 +1016,29 @@ async function copy(text: string, label: string) {
       </div>
     </n-card>
 
-    <n-card id="sec-rules" title="命令安全规则（可自定义）" size="small" style="max-width: 720px; margin-top: 16px">
+    <n-card id="sec-rules" title="命令安全规则（可自定义）" size="small">
       <div class="row" style="margin-bottom: 10px">
         <div class="label">
-          <div>判定模式</div>
-          <div class="desc">
-            黑名单：默认——除黑名单/审批名单外都放行。
-            白名单：只放行命中白名单的子命令，其余直接拒（生产环境推荐）。
-            复合命令（;、&&、||、|）逐段匹配，任何一段未命中即整体拒绝；
-            观测五件套这类应用内置的只读模板不套用白名单
+          <div class="field-title">
+            判定模式
+            <SettingHelp label="判定模式">
+              黑名单：默认——除黑名单/审批名单外都放行。
+              白名单：只放行命中白名单的子命令，其余直接拒（生产环境推荐）。
+              复合命令（;、&&、||、|）逐段匹配，任何一段未命中即整体拒绝；
+              应用内置的只读观测模板不套用白名单。凭据泄露防护为优先级最高的固定规则
+            </SettingHelp>
           </div>
         </div>
         <n-select v-model:value="modeValue" :options="modeOptions" style="width: 160px" />
       </div>
       <div v-if="whitelistMode" class="row" style="margin-bottom: 10px">
         <div class="label">
-          <div>白名单条目</div>
-          <div class="desc">子命令命中任意一条即放行（子串匹配，每行一条）</div>
+          <div class="field-title">
+            白名单条目
+            <SettingHelp label="白名单条目">
+              子命令命中任意一条即放行（子串匹配，每行一条）
+            </SettingHelp>
+          </div>
         </div>
       </div>
       <textarea
@@ -960,46 +1055,41 @@ async function copy(text: string, label: string) {
         <div>
           <div class="rule-title">
             <n-tag size="small" type="error" :bordered="false">硬拦截</n-tag>
-            命中即拒绝，不执行、不审批（每行一条，子串匹配）
+            <SettingHelp label="硬拦截">命中即拒绝。每行填写一个匹配子串。</SettingHelp>
           </div>
           <textarea v-model="denyText" aria-label="硬拦截条目" class="rules-input resize-none" rows="10" spellcheck="false" />
         </div>
         <div>
           <div class="rule-title">
             <n-tag size="small" type="warning" :bordered="false">需审批</n-tag>
-            AI 提交后需在「审批中心」人工批准（120 秒超时自动拒绝）
+            <SettingHelp label="需审批">每行填写一个匹配子串。命中后需要人工批准，120 秒超时自动拒绝。</SettingHelp>
           </div>
           <textarea v-model="approvalText" aria-label="需审批条目" class="rules-input resize-none" rows="10" spellcheck="false" />
         </div>
       </div>
-      <p class="hint">
-        凭据泄露防护（env / printenv / 私钥文件 / .pem / /etc/shadow 等）为内置固定规则，不开放编辑且优先级最高。
-      </p>
+
       <template #footer>
         <n-button type="primary" :loading="savingRules" :disabled="!guard" @click="saveRules('rules')">
           保存安全规则
         </n-button>
       </template>
     </n-card>
-    <n-card id="sec-update" title="应用更新" size="small" style="max-width: 720px; margin-top: 16px">
-      <div style="display: flex; gap: 10px; align-items: center">
-        <span style="font-size: 13px">当前版本</span>
-        <span style="font-family: ui-monospace, Menlo, monospace; font-size: 12.5px">
-          v{{ appVersion || "…" }}
-        </span>
-        <n-button
-          size="small"
-          :loading="updatePromptRef?.checking"
-          @click="updatePromptRef?.check(true)"
-        >
+    <n-card id="sec-update" title="应用更新" size="small">
+      <div class="row">
+        <div class="label">
+          <div class="field-title">
+            当前版本
+            <SettingHelp label="应用更新">
+              启动 3 秒后自动检查，之后每 6 小时检查一次。选择「下次再说」后，同一版本的自动提醒暂停 24 小时。
+              确认更新后，应用会校验签名并下载安装，然后重启。Linux 的 AppImage 支持应用内更新，deb 和 rpm 通过包管理器更新。
+            </SettingHelp>
+          </div>
+          <div class="desc">v{{ appVersion || "…" }}</div>
+        </div>
+        <n-button size="small" :loading="updatePromptRef?.checking" @click="updatePromptRef?.check(true)">
           检查更新
         </n-button>
       </div>
-      <p class="hint" style="margin: 8px 0 0">
-        启动时和之后每 6 小时会自动检查一次（「下次再说」后同一版本 24 小时内不再弹）；
-        发现新版本会弹窗提示，确认后自动下载安装并重启。更新包经数字签名校验，
-        Linux 的 deb/rpm 安装不支持应用内更新（AppImage 支持）。
-      </p>
       <!-- 启动检查由 App.vue 的全局实例负责；这里再自动检查会变成「每次进设置都查一遍」 -->
       <UpdatePrompt ref="updatePromptRef" :auto-check="false" />
     </n-card>
@@ -1014,7 +1104,9 @@ async function copy(text: string, label: string) {
   gap: 18px;
   align-items: flex-start;
 }
-.settings { min-width: 0; flex: 1; }
+.settings { min-width: 0; max-width: 760px; flex: 1; container-type: inline-size; }
+.settings > .n-card + .n-card { margin-top: 16px; }
+.field-title { display: flex; align-items: center; gap: 4px; }
 .settings-toc {
   position: sticky;
   top: 12px;
@@ -1052,14 +1144,14 @@ async function copy(text: string, label: string) {
   padding: 10px 0;
 }
 .row + .row {
-  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--line);
 }
 .label > div:first-child {
   font-weight: 600;
 }
 .desc {
   font-size: 12px;
-  opacity: 0.6;
+  color: var(--muted);
   margin-top: 4px;
   max-width: 480px;
   line-height: 1.6;
@@ -1123,9 +1215,7 @@ async function copy(text: string, label: string) {
   font-weight: 600;
   font-size: 13px;
 }
-/* 提示词行：说明文字很长，按钮顶部对齐而不是垂直居中 */
-.rv-prompt-row { align-items: flex-start; }
-.rv-prompt-row .n-button { margin-top: 2px; flex-shrink: 0; }
+
 .rv-prompt-input { margin-top: 2px; }
 .rv-recent-item {
   display: grid;
@@ -1150,5 +1240,16 @@ async function copy(text: string, label: string) {
 }
 .rv-save-hint {
   margin-inline-start: 8px;
+}
+@container (max-width: 500px) {
+  .row { flex-wrap: wrap; gap: 8px 14px; }
+  .row > :last-child { max-width: 100%; }
+  .rules-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 900px) {
+  .settings-layout { flex-direction: column; gap: 12px; }
+  .settings { width: 100%; }
+  .settings-toc { position: static; flex-direction: row; width: 100%; overflow-x: auto; }
+  .toc-item { flex-shrink: 0; }
 }
 </style>

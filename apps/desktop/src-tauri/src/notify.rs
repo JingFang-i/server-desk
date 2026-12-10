@@ -10,19 +10,61 @@
 //! **不会**把应用注册进「系统设置 → 通知」，进程若从未申请过授权，投递会被系统直接丢弃，
 //! 于是表现为「通知从来没弹过」，而应用里也查不到任何失败。macOS 上因此改为：
 //! 启动时用 `UNUserNotificationCenter` 申请授权（仅未决时），投递走 `UNNotificationRequest`。
-//! 非 macOS / 开发模式（没有 .app 包身份）仍回退到插件。
+//! Windows 安装版使用 WinRT，Linux 使用桌面通知服务，开发版可使用插件预览。
 
 use crate::approvals::PendingApproval;
 use crate::text::{summary, SUMMARY_MAX};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::{AppHandle, Manager, UserAttentionType};
+use tauri::{AppHandle, Emitter, Manager, UserAttentionType};
+#[cfg(not(target_os = "linux"))]
 use tauri_plugin_notification::NotificationExt;
 
-/// 系统通知声音名：macOS 用系统音 Glass，Windows 用 WinRT 默认音 Default。
-#[cfg(target_os = "windows")]
-const NOTIFICATION_SOUND: &str = "Default";
-#[cfg(not(target_os = "windows"))]
-const NOTIFICATION_SOUND: &str = "Glass";
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+pub mod windows;
+
+#[derive(Clone, Copy)]
+pub enum Destination {
+    Approvals,
+    Settings,
+}
+
+impl Destination {
+    fn page(self) -> &'static str {
+        match self {
+            Self::Approvals => "approvals",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+// 冷启动时 WebView 可能还没有订阅事件。订阅后主动取一次，热启动由事件触发领取。
+static LANDING: std::sync::Mutex<Option<Destination>> = std::sync::Mutex::new(None);
+
+pub fn remember(dest: Destination) {
+    *LANDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(dest);
+}
+
+#[tauri::command]
+pub fn take_notification_page() -> Option<&'static str> {
+    LANDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .map(Destination::page)
+}
+
+pub fn open(app: &AppHandle, dest: Destination) {
+    remember(dest);
+    let _ = app.emit_to("main", "notification-open", ());
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = crate::float::show_main_window(handle, None) {
+            eprintln!("通知唤起主窗口失败: {e}");
+        }
+    });
+}
 
 /// 上报窗口标题（避免两处硬编码不一致）。
 const NOTIFICATION_TITLE: &str = "ServerDesk · AI 操作待审批";
@@ -31,19 +73,39 @@ const NOTIFICATION_TITLE: &str = "ServerDesk · AI 操作待审批";
 /// 出不了声（自动播放策略 / 页面被挂起）时由 Rust 侧原生发声兜底。
 static WEB_AUDIO_READY: AtomicBool = AtomicBool::new(false);
 
-/// 初始化通知插件：点击通知时把主窗口唤到前台（不抢占焦点创建新窗口）+ 申请授权。
-pub fn init(app: &AppHandle) {
-    let handle = app.clone();
-    if let Err(e) = app.notification().on_action(move |_| {
-        if let Some(win) = handle.get_webview_window("main") {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
-    }) {
-        eprintln!("通知点击回调注册失败: {e}");
+fn plugin_preview() -> bool {
+    #[cfg(target_os = "macos")]
+    if !macos::has_bundle_identity() {
+        return true;
     }
+    tauri::is_dev()
+}
 
+/// 在应用启动阶段接管通知点击，冷启动的落页等待 WebView 就绪。
+#[cfg(any(target_os = "macos", windows))]
+pub fn init_clicks(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if !plugin_preview() {
+        macos::install_delegate(app);
+    }
+    if plugin_preview() {
+        let handle = app.clone();
+        if let Err(e) = app.notification().on_action(move |action| {
+            if action.action_id() == "tap" {
+                match action.notification().and_then(|n| n.title()) {
+                    Some(NOTIFICATION_TITLE) => open(&handle, Destination::Approvals),
+                    Some(TEST_TITLE) => open(&handle, Destination::Settings),
+                    _ => {}
+                }
+            }
+        }) {
+            eprintln!("通知点击回调注册失败: {e}");
+        }
+    }
+}
+
+/// 在审计库就绪后记录启动时的通知权限。
+pub fn check_startup_permission(app: &AppHandle) {
     // 首次启动直接申请一次系统通知授权。
     //
     // 两个坑（第一版踩过）：
@@ -66,7 +128,7 @@ pub fn init(app: &AppHandle) {
                 "user",
                 None,
                 "notify_permission",
-                &format!("启动时申请系统通知授权：{status}"),
+                &format!("启动时系统通知权限：{status}"),
                 "ok",
             );
         }
@@ -93,110 +155,110 @@ pub fn approval_requested(app: &AppHandle, pending: &PendingApproval) {
         pending.server_name,
         summary(&pending.command, SUMMARY_MAX)
     );
-    #[cfg(target_os = "macos")]
-    if !tauri::is_dev() {
-        // 前台通知由系统抑制，声音兜底无需等待投递回调。
-        let played_fallback = focused && !WEB_AUDIO_READY.load(Ordering::Relaxed);
-        if played_fallback {
-            play_system_alert(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = deliver(
+            &app,
+            NOTIFICATION_TITLE,
+            &body,
+            Destination::Approvals,
+            None,
+        )
+        .await;
+        let confirmed = matches!(result, Ok(Delivery::Accepted));
+        if let Err(error) = result {
+            eprintln!("审批通知投递失败: {error}");
         }
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(error) = macos::deliver(NOTIFICATION_TITLE, &body, None).await {
-                eprintln!("原生审批通知投递失败: {error}");
-                if !played_fallback && !WEB_AUDIO_READY.load(Ordering::Relaxed) {
-                    play_system_alert(&app);
-                }
+        if (focused || !confirmed) && !WEB_AUDIO_READY.load(Ordering::Relaxed) {
+            if let Err(e) = play_alert_sound(app).await {
+                eprintln!("系统提示音播放失败: {e}");
             }
-        });
-        return;
-    }
-
-    let delivered = match deliver_plugin(app, NOTIFICATION_TITLE, &body) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("审批通知发送失败: {error}");
-            false
         }
-    };
-    if (focused || !delivered) && !WEB_AUDIO_READY.load(Ordering::Relaxed) {
-        play_system_alert(app);
-    }
+    });
 }
 
-fn deliver_plugin(app: &AppHandle, title: &str, body: &str) -> Result<(), String> {
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .sound(NOTIFICATION_SOUND)
-        .show()
-        .map_err(|e| e.to_string())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Accepted,
+    Submitted,
+}
+
+const TEST_TITLE: &str = "ServerDesk · 通知测试";
+
+async fn deliver(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    dest: Destination,
+    delay: Option<f64>,
+) -> Result<Delivery, String> {
+    #[cfg(target_os = "macos")]
+    if !plugin_preview() {
+        macos::deliver(title, body, delay).await?;
+        return Ok(Delivery::Accepted);
+    }
+    let _ = (dest, delay);
+    #[cfg(windows)]
+    if !plugin_preview() {
+        windows::deliver(&app.config().identifier, title, body, dest)?;
+        return Ok(Delivery::Accepted);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let handle = app.clone();
+        linux::deliver(title, body, move || open(&handle, dest)).await?;
+        Ok(Delivery::Accepted)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        app.notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+            .map_err(|e| e.to_string())?;
+        Ok(Delivery::Submitted)
+    }
 }
 
 /// 原生系统提示音（不依赖 WebView 的音频上下文）。
 ///
 /// 审批到达时如果提示音通道可能失效（窗口前台 / 系统通知没弹 / Web Audio 被挂起），
 /// 由 Rust 直接播放系统音：声音走系统音频通道，不受自动播放策略与页面生命周期影响。
-pub fn play_system_alert(app: &AppHandle) {
+#[tauri::command]
+pub async fn play_alert_sound(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        // NSSound 必须在主线程播放
-        if let Err(e) = app.run_on_main_thread(|| {
-            if let Err(e) = macos::play_sound() {
-                eprintln!("系统提示音播放失败: {e}");
-            }
-        }) {
-            eprintln!("系统提示音调度失败: {e}");
-        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(macos::play_sound());
+        })
+        .map_err(|e| e.to_string())?;
+        rx.await.map_err(|_| "系统提示音调度中断".to_string())?
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
         let _ = app;
-        non_macos_sound();
-    }
-}
-
-/// Windows / Linux：尽力而为的系统提示音（无对应命令时静默跳过）。
-#[cfg(not(target_os = "macos"))]
-fn non_macos_sound() {
-    #[cfg(target_os = "windows")]
-    {
-        // 直接调 Win32 MessageBeep（MB_ICONASTERISK），避免 rundll32 签名不匹配与子进程开销
-        const MB_ICONASTERISK: u32 = 0x0000_0040;
         #[link(name = "user32")]
-        extern "system" {
-            fn MessageBeep(u_type: u32) -> i32;
+        unsafe extern "system" {
+            fn MessageBeep(kind: u32) -> i32;
         }
-        unsafe {
-            MessageBeep(MB_ICONASTERISK);
+        if unsafe { MessageBeep(0x40) } == 0 {
+            return Err("Windows 未能播放系统提示音".into());
         }
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        for (cmd, args) in [
-            ("canberra-gtk-play", vec!["-i", "dialog-warning"]),
-            ("paplay", vec!["/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"]),
-        ] {
-            if std::process::Command::new(cmd).args(args).spawn().is_ok() {
-                return;
-            }
-        }
+        let _ = app;
+        linux::play_sound().await
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    {}
 }
 
 /// 前端上报「Web Audio 是否已能出声」，供 [`approval_requested`] 决定是否原生兜底。
 #[tauri::command]
 pub fn alert_audio_ready(ready: bool) {
     WEB_AUDIO_READY.store(ready, Ordering::Relaxed);
-}
-
-/// 设置页「试听系统音」：直接播放原生提示音，验证不依赖 WebView 的声音通道。
-#[tauri::command]
-pub fn play_alert_sound(app: AppHandle) {
-    play_system_alert(&app);
 }
 
 /// 设置页「发送测试通知」：走正式投递路径，当场验证系统通知通不通。
@@ -210,76 +272,44 @@ pub fn play_alert_sound(app: AppHandle) {
 #[tauri::command]
 pub async fn approval_notification_test(app: AppHandle) -> Result<String, String> {
     let status = approval_notification_permission(app.clone(), false).await;
-    if status == "denied" {
-        return Err(
-            "系统通知已被拒绝：请到「系统设置 → 通知 → ServerDesk」允许通知后再试".into(),
-        );
-    }
-    if status == "prompt" {
-        // 先弹系统授权框；此时立刻投递会被丢掉，让用户允许后再点一次
-        approval_notification_permission(app, true).await;
-        return Err("已弹出系统授权框：允许通知后再点一次「发送测试通知」".into());
-    }
+    let status = if status == "prompt" {
+        approval_notification_permission(app.clone(), true).await
+    } else {
+        status
+    };
 
     let focused = app
         .get_webview_window("main")
         .and_then(|win| win.is_focused().ok())
         .unwrap_or(false);
-    let delay = (focused && cfg!(target_os = "macos") && !tauri::is_dev()).then_some(5.0);
+    let delay = (focused && cfg!(target_os = "macos") && !plugin_preview()).then_some(5.0);
     let body = "如果你看到这条通知，说明系统通知通道正常——AI 请求审批时也会这样提醒";
-    let (accepted, error, channel) =
-        deliver_test(&app, "ServerDesk · 通知测试", body, delay).await;
-
+    let result = if status == "denied" {
+        Err("系统通知已关闭，请在系统通知设置中允许 ServerDesk".into())
+    } else {
+        deliver(&app, TEST_TITLE, body, Destination::Settings, delay).await
+    };
+    let outcome = match &result {
+        Ok(Delivery::Accepted) => "accepted",
+        Ok(Delivery::Submitted) => "submitted",
+        Err(_) => "failed",
+    };
     let detail = format!(
-        "auth={status} focused={focused} channel={channel} delay={:?} accepted={accepted} error={}",
-        delay,
-        error.as_deref().unwrap_or("none")
+        "auth={status} focused={focused} delay={delay:?} delivery={outcome} error={}",
+        result.as_ref().err().map(String::as_str).unwrap_or("none")
     );
     if let Some(state) = app.try_state::<std::sync::Arc<crate::state::AppState>>() {
-        crate::ops::audit(
-            &state,
-            "user",
-            None,
-            "notify_test",
-            &detail,
-            if accepted && error.is_none() { "ok" } else { "failed" },
-        );
+        crate::ops::audit(&state, "user", None, "notify_test", &detail, outcome);
     }
-
-    if let Some(err) = error {
-        return Err(format!("系统拒绝了这条通知：{err}"));
-    }
-    if !accepted {
-        return Err("通知投递失败：请检查系统通知权限与勿扰/专注模式".into());
-    }
-    if delay.is_some() {
-        // 这条提示要能看完再切走，前端用更长的停留时间展示
-        Ok("已安排在 5 秒后投递——现在请立刻切到别的应用（或桌面），横幅会出现在那里。前台时 macOS 不给应用显示横幅，这不是故障。"
-            .into())
-    } else if cfg!(target_os = "windows") {
-        Ok("已投递，请看屏幕右下角的通知".into())
-    } else {
-        Ok("已投递，请看屏幕右上角的通知".into())
-    }
-}
-
-/// 复用正式投递通道，返回系统受理结果与通道名。
-async fn deliver_test(
-    app: &AppHandle,
-    title: &str,
-    body: &str,
-    delay: Option<f64>,
-) -> (bool, Option<String>, &'static str) {
-    #[cfg(target_os = "macos")]
-    {
-        if !tauri::is_dev() {
-            let result = macos::deliver(title, body, delay).await;
-            return (result.is_ok(), result.err(), "native");
+    match result? {
+        Delivery::Submitted => {
+            Ok("已向开发模式通知通道提交测试请求，请以安装版验证系统是否受理。".into())
         }
+        Delivery::Accepted if delay.is_some() => {
+            Ok("系统已受理，将在 5 秒后投递。请切到其他应用查看横幅。".into())
+        }
+        Delivery::Accepted => Ok("系统通知服务已受理，请查看横幅或通知中心。".into()),
     }
-    let _ = delay;
-    let result = deliver_plugin(app, title, body);
-    (result.is_ok(), result.err(), "plugin")
 }
 
 /// 查询或申请系统权限。没有可用平台查询时保留「未知」状态。
@@ -291,7 +321,7 @@ pub async fn approval_notification_permission(app: AppHandle, request: bool) -> 
     {
         // 开发模式（pnpm tauri dev）没有 .app 包身份，UNUserNotificationCenter
         // 查询必然失败——返回专门状态让界面如实提示，而不是笼统的「无法确认」
-        if tauri::is_dev() {
+        if plugin_preview() {
             return "dev";
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -307,30 +337,41 @@ pub async fn approval_notification_permission(app: AppHandle, request: bool) -> 
         {
             Ok(Ok(status)) => return status,
             Ok(Err(_)) => eprintln!("通知权限查询通道中断"),
-            Err(_) => eprintln!("通知权限查询超时（{}）", if request { "申请" } else { "查询" }),
+            Err(_) => eprintln!(
+                "通知权限查询超时（{}）",
+                if request { "申请" } else { "查询" }
+            ),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let _ = request;
+        if plugin_preview() {
+            return "dev";
+        }
+        return match windows::permission(&app.config().identifier) {
+            Ok(true) => "granted",
+            Ok(false) => "denied",
+            Err(_) => "unknown",
+        };
+    }
+    #[cfg(target_os = "linux")]
     let _ = (app, request);
-    "unknown"
+    #[cfg(not(windows))]
+    {
+        "unknown"
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn macos_permission(request: bool, tx: tokio::sync::oneshot::Sender<&'static str>) {
     use block2::RcBlock;
     use objc2::{
-        class, msg_send,
+        msg_send,
         runtime::{AnyObject, Bool},
     };
     use std::sync::Mutex;
 
-    // 系统通知中心需要 .app 包身份。命令行调试进程没有身份时直接返回未知。
-    let bundle: *mut AnyObject = unsafe { msg_send![class!(NSBundle), mainBundle] };
-    let identifier: *mut AnyObject = unsafe { msg_send![bundle, bundleIdentifier] };
-    if identifier.is_null() {
-        let _ = tx.send("unknown");
-        return;
-    }
     let center: *mut AnyObject = macos::notification_center();
     if center.is_null() {
         let _ = tx.send("unknown");
@@ -394,6 +435,94 @@ mod macos {
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
 
+    // 通知中心弱引用委托，主线程在整个应用生命周期内持有它。
+    static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+    thread_local! {
+        static DELEGATE: std::cell::OnceCell<Retained<NotificationDelegate>> = const { std::cell::OnceCell::new() };
+    }
+
+    use objc2::runtime::NSObjectProtocol;
+    objc2::extern_protocol!(
+        unsafe trait UNUserNotificationCenterDelegate: NSObjectProtocol {}
+    );
+
+    objc2::define_class!(
+        #[unsafe(super = objc2::runtime::NSObject)]
+        #[name = "ServerDeskNotificationDelegate"]
+        struct NotificationDelegate;
+
+        unsafe impl NSObjectProtocol for NotificationDelegate {}
+        unsafe impl UNUserNotificationCenterDelegate for NotificationDelegate {}
+
+        impl NotificationDelegate {
+            // 前台提醒由应用内卡片和铃声负责。
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn foreground(&self, _center: &AnyObject, _notification: &AnyObject, done: &block2::DynBlock<dyn Fn(usize)>) {
+                done.call((0,));
+            }
+
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn respond(&self, _center: &AnyObject, response: &AnyObject, done: &block2::DynBlock<dyn Fn()>) {
+                unsafe {
+                    unsafe extern "C" { static UNNotificationDefaultActionIdentifier: *mut AnyObject; }
+                    let action: *mut AnyObject = msg_send![response, actionIdentifier];
+                    let clicked: Bool = msg_send![action, isEqualToString: UNNotificationDefaultActionIdentifier];
+                    if clicked.as_bool() {
+                        let notification: *mut AnyObject = msg_send![response, notification];
+                        let request: *mut AnyObject = msg_send![notification, request];
+                        let content: *mut AnyObject = msg_send![request, content];
+                        let title = ns_to_string(msg_send![content, title]);
+                        if let Some(app) = APP.get() {
+                            match title.as_str() {
+                                super::NOTIFICATION_TITLE => super::open(app, super::Destination::Approvals),
+                                super::TEST_TITLE => super::open(app, super::Destination::Settings),
+                                _ => {}
+                            }
+                        }
+                    }
+                    done.call(());
+                }
+            }
+        }
+    );
+
+    #[cfg(test)]
+    #[test]
+    fn foreground_notification_completes_without_a_second_banner() {
+        use objc2::ClassType;
+        use std::cell::Cell;
+        let options = Cell::new(None);
+        let callback = block2::RcBlock::new(|value: usize| options.set(Some(value)));
+        unsafe {
+            let delegate: Retained<NotificationDelegate> =
+                msg_send![NotificationDelegate::class(), new];
+            let payload: Retained<AnyObject> = msg_send![class!(NSObject), new];
+            let _: () = msg_send![&*delegate, userNotificationCenter: &*payload,
+                willPresentNotification: &*payload, withCompletionHandler: &*callback];
+        }
+        assert_eq!(options.get(), Some(0));
+    }
+
+    pub fn install_delegate(app: &tauri::AppHandle) {
+        use objc2::ClassType;
+        let _ = APP.set(app.clone());
+        DELEGATE.with(|cell| {
+            let delegate =
+                cell.get_or_init(|| unsafe { msg_send![NotificationDelegate::class(), new] });
+            unsafe {
+                let _: () = msg_send![notification_center(), setDelegate: &**delegate];
+            }
+        });
+    }
+
+    pub fn has_bundle_identity() -> bool {
+        unsafe {
+            let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+            let identifier: *mut AnyObject = msg_send![bundle, bundleIdentifier];
+            !identifier.is_null()
+        }
+    }
+
     pub fn notification_center() -> *mut AnyObject {
         unsafe { msg_send![class!(UNUserNotificationCenter), currentNotificationCenter] }
     }
@@ -446,7 +575,8 @@ mod macos {
                 return Err("通知文本转换失败".into());
             }
 
-            let content: Option<Retained<AnyObject>> = msg_send![class!(UNMutableNotificationContent), new];
+            let content: Option<Retained<AnyObject>> =
+                msg_send![class!(UNMutableNotificationContent), new];
             let content = content.ok_or("UNMutableNotificationContent 创建失败")?;
             let content = &*content;
             let _: () = msg_send![content, setTitle: ns_title];

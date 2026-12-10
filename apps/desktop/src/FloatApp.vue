@@ -1,20 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import PelicanHead from "./components/PelicanHead.vue";
+import bellUrl from "./assets/bicycle-bell.wav";
 import { api } from "./api";
 import pelicanCallUrl from "./assets/pelican-call.wav";
 import { useActivityStore, type ActivityItem } from "./stores/activity";
 
-/**
- * AI 实时活动悬浮窗（主窗口最小化/关闭都不影响它，托盘可开关）。
- *
- * 平时骑行，有待审批时停下来接电话。
- * - 车轮、牙盘、曲柄、脚踏板、鹈鹕的两只脚一起**顺时针**转（同一周期），
- *   脚在踏板上靠反向旋转保持水平 —— 这样才像在踩车，而不是脚跟着乱甩
- * - 车轮下方是「路面」：滚动显示活动，有待审批时固定显示待处理数量
- * - 点鹈鹕播放叫声；右键打开原生菜单，空白区域可拖动窗口
- * - 有待审批时停车接电话：路面提示与右上角角标都点得动，直接进审批中心
- */
 const activity = useActivityStore();
 const historyOpen = ref(false);
 const historyButton = ref<HTMLButtonElement | null>(null);
@@ -22,34 +15,108 @@ const backButton = ref<HTMLButtonElement | null>(null);
 const pelicanAudio = ref<HTMLAudioElement | null>(null);
 const vocalizing = ref(false);
 
-async function toggleHistory() {
-  historyOpen.value = !historyOpen.value;
-  await nextTick();
-  (historyOpen.value ? backButton.value : historyButton.value)?.focus();
-}
-
-const approvals = ref(0);
+const bellAudio = ref<HTMLAudioElement | null>(null);
+const parked = ref(false);
+const changingSize = ref(false);
+const selectedId = ref<string | null>(null);
+const seenFailures = ref(new Set<string>());
+const now = ref(Date.now());
+const deadlines = ref<number[]>([]);
+const pending = computed(() => deadlines.value.filter(time => time > now.value));
+const approvals = computed(() => pending.value.length);
+const seconds = computed(() => Math.max(0, Math.ceil((Math.min(...pending.value) - now.value) / 1000)));
 const answering = computed(() => approvals.value > 0);
+const riding = computed(() => !answering.value && activity.runningCount > 0);
+const recent = computed(() => activity.entries);
+const failures = computed(() => recent.value.filter(item => item.ok === false && !seenFailures.value.has(item.id)));
+const active = computed(() => activity.entries.find(item => item.running));
+const nodding = ref(false);
+const ringing = ref(false);
+let nodTimer: number | undefined;
+let moveTimer: number | undefined;
 const unlisteners: UnlistenFn[] = [];
 let disposed = false;
 let approvalVersion = 0;
 let timer: number | undefined;
-const APPROVAL_POLL_MS = 2000;
 
-const latest = computed<ActivityItem | null>(() => activity.entries[0] ?? null);
+watch(() => recent.value.find(item => item.ok === true)?.id, (id) => {
+  if (!id) return;
+  nodding.value = true;
+  window.clearTimeout(nodTimer);
+  nodTimer = window.setTimeout(() => { nodding.value = false; }, 650);
+});
+watch(() => activity.entries.map(item => item.id), ids => {
+  for (const id of seenFailures.value) if (!ids.includes(id)) seenFailures.value.delete(id);
+});
 
-/** 停车期间固定显示待处理数量，骑行期间滚动显示最新调用。 */
+async function setParking(mode: "auto" | "park" | "restore") {
+  if (changingSize.value || (parked.value && mode !== "restore")) return;
+  window.clearTimeout(moveTimer);
+  changingSize.value = true;
+  try {
+    parked.value = await api.floatParking(mode);
+    if (parked.value) historyOpen.value = false;
+  } catch {
+    // 窗口系统不支持定位时，保留完整骑行与历史界面。
+  } finally {
+    changingSize.value = false;
+  }
+}
+
+function moved() {
+  if (parked.value || changingSize.value || historyOpen.value) return;
+  window.clearTimeout(moveTimer);
+  moveTimer = window.setTimeout(() => { void setParking("auto"); }, 350);
+}
+
+async function toggleHistory() {
+  historyOpen.value = !historyOpen.value;
+  selectedId.value = null;
+  await nextTick();
+  (historyOpen.value ? backButton.value : historyButton.value)?.focus();
+}
+
+async function showEntry(item: ActivityItem) {
+  selectedId.value = item.id;
+  historyOpen.value = true;
+  if (item.ok === false) seenFailures.value.add(item.id);
+  await nextTick();
+  const row = document.getElementById("activity-" + item.id);
+  row?.scrollIntoView({ block: "nearest" });
+  row?.querySelector("summary")?.focus({ preventScroll: true });
+}
+
+function playBell() {
+  if (!bellAudio.value) return;
+  bellAudio.value.currentTime = 0;
+  void bellAudio.value.play().catch(() => { ringing.value = false; });
+}
+
+const toolLabels: Record<string, string> = {
+  exec_command: "单机命令", exec_batch: "批量命令", list_servers: "服务器列表",
+  server_status: "服务器状态", list_files: "目录查询", read_file: "文件读取",
+  write_file: "文件写入", append_file: "文件追加", upload_file: "文件上传",
+  download_file: "文件下载", restore_file: "文件恢复", tail_log: "日志读取",
+  log_search: "日志搜索", list_services: "服务查询", port_check: "端口检查",
+};
+function toolLabel(item: ActivityItem) {
+  return toolLabels[item.tool.replace(/^mcp_/, "")] ?? item.tool;
+}
+
 const marqueeText = computed(() => {
-  if (answering.value) return `🔔 ${approvals.value} 条审批待处理`;
-  if (latest.value) return `${latest.value.server || "全局"} · ${latest.value.tool}`;
-  return "暂无 AI 调用";
+  if (answering.value) return `${approvals.value} 条待审批 · ${seconds.value} 秒`;
+  if (active.value) return `${activity.runningCount > 1 ? activity.runningCount + " 项执行中 · " : ""}${active.value.server || "全局"} · ${toolLabel(active.value)}`;
+  return "休息中";
 });
 
 async function refreshApprovals() {
   const version = ++approvalVersion;
   try {
     const pending = await api.approvalsPending();
-    if (version === approvalVersion) approvals.value = pending.length;
+    if (version === approvalVersion) {
+      now.value = Date.now();
+      deadlines.value = pending.map(item => Date.parse(item.expiresAt)).filter(Number.isFinite);
+    }
   } catch {
     /* 主应用还没就绪 / 已退出：保持上一次的值 */
   }
@@ -83,8 +150,9 @@ function openMenu() {
 onMounted(() => {
   void activity.init().catch(() => {});
   void Promise.allSettled([
+    getCurrentWindow().onMoved(moved),
     listen("approvals-updated", refreshApprovals),
-    listen<string>("float-menu", ({ payload }) => {
+    listen<string>("float-menu", async ({ payload }) => {
       switch (payload) {
         case "open-main":
           openApp();
@@ -92,7 +160,12 @@ onMounted(() => {
         case "hide":
           hideFloat();
           break;
+        case "park":
+          await setParking("park");
+          break;
         case "history":
+          if (parked.value) await setParking("restore");
+          if (parked.value) break;
           if (!historyOpen.value) void toggleHistory();
           break;
       }
@@ -106,27 +179,45 @@ onMounted(() => {
     if (!disposed) void refreshApprovals();
   });
   void refreshApprovals();
-  timer = window.setInterval(refreshApprovals, APPROVAL_POLL_MS);
+  let ticks = 0;
+  timer = window.setInterval(() => {
+    now.value = Date.now();
+    if (++ticks % 2 === 0) void refreshApprovals();
+  }, 1000);
 });
 
 onUnmounted(() => {
   disposed = true;
   approvalVersion++;
-  if (timer) window.clearInterval(timer);
+  window.clearInterval(timer);
+  window.clearTimeout(moveTimer);
+  window.clearTimeout(nodTimer);
   unlisteners.forEach((stop) => stop());
 });
 </script>
 
 <template>
   <div class="float-root"
-    :class="{ 'is-running': activity.runningCount > 0, 'is-answering': answering, 'is-vocalizing': vocalizing }"
+    :class="{ 'is-running': riding, 'is-busy': riding && activity.runningCount > 1, 'is-idle': !riding && !answering, 'is-nodding': nodding && !answering, 'is-parked': parked, 'is-urgent': answering && seconds <= 20, 'is-answering': answering, 'is-vocalizing': vocalizing }"
     @contextmenu.prevent
   >
     <audio ref="pelicanAudio" :src="pelicanCallUrl" preload="auto" hidden
       @playing="vocalizing = true" @ended="vocalizing = false" @pause="vocalizing = false"
     />
+    <audio ref="bellAudio" :src="bellUrl" preload="auto" hidden
+      @playing="ringing = true" @ended="ringing = false" @pause="ringing = false" />
+    <button v-if="parked" class="parking-tab" type="button" aria-label="展开鹈鹕悬浮窗"
+      title="展开鹈鹕悬浮窗" @click="setParking('restore')" @contextmenu.prevent.stop="openMenu">
+      <svg viewBox="-16 -22 70 52" width="45" aria-hidden="true">
+        <path d="M-13 30 Q-10 22 -9 10 L7 12 Q7 24 0 31" fill="#ffefd1" stroke="#283b40" stroke-width="2" />
+        <path d="M-9 16 Q-2 20 5 16 L3 22 Q-2 23 -10 21Z" fill="#d6664f" />
+        <PelicanHead :resting="!answering && !activity.runningCount" />
+      </svg>
+      <span v-if="approvals || failures.length || activity.runningCount" class="parking-count"
+        :class="{ alert: approvals || failures.length }">{{ approvals ? '☎' : failures.length ? '!' : '•' }} {{ approvals || failures.length || activity.runningCount }}</span>
+    </button>
     <section
-      v-if="historyOpen"
+      v-else-if="historyOpen"
       class="history"
       aria-label="近期 AI 活动"
       @keydown.esc.stop="toggleHistory"
@@ -140,7 +231,8 @@ onUnmounted(() => {
       </header>
       <div class="history-list">
         <p v-if="!activity.entries.length" class="history-empty">暂无 AI 调用</p>
-        <details v-for="item in activity.entries" :key="item.id">
+        <details v-for="item in recent" :key="item.id" :id="'activity-' + item.id" :open="selectedId === item.id"
+          @toggle="event => { if ((event.target as HTMLDetailsElement).open && item.ok === false) seenFailures.add(item.id); }">
           <summary>
             <span class="history-name" :title="`${item.server || '全局'} · ${item.tool}`">
               {{ item.server || "全局" }} · {{ item.tool }}
@@ -159,46 +251,43 @@ onUnmounted(() => {
       data-tauri-drag-region
       @contextmenu.prevent.stop="openMenu"
     >
-      <!-- 悬停时出现在车尾的速度线（纯 CSS，鼠标移出即淡出） -->
+      <button ref="historyButton" type="button" class="history-button history-open" title="近期 AI 活动" aria-label="近期 AI 活动" @click.stop="toggleHistory">◷</button>
+      <!-- 多项并行时显示车尾速度线。 -->
       <span class="streaks" aria-hidden="true">
         <i /><i /><i />
       </span>
       <div class="bike-stage">
         <svg class="bike" width="180" height="98" viewBox="0 0 180 98" fill="none" aria-hidden="true">
-          <!-- 后轮 -->
-          <g class="wheel" style="transform-box: view-box; transform-origin: 46px 76px">
-            <circle cx="46" cy="76" r="20" stroke="#e8e8f0" stroke-width="2.6" />
-            <circle cx="46" cy="76" r="2.6" fill="#e8e8f0" />
-            <g stroke="#e8e8f0" stroke-width="1.3" opacity=".45">
-              <line x1="46" y1="57" x2="46" y2="95" />
-              <line x1="27" y1="76" x2="65" y2="76" />
-              <line x1="33" y1="63" x2="59" y2="89" />
-              <line x1="33" y1="89" x2="59" y2="63" />
+          <ellipse cx="87" cy="95" rx="67" ry="2.2" fill="#172e32" opacity=".22" />
+          <!-- 深胎、奶油色轮圈与反光片，在明暗桌面上都有轮廓。 -->
+          <g v-for="cx in [46, 134]" :key="cx" :transform="`translate(${cx} 76)`">
+            <g class="wheel" style="transform-box: fill-box; transform-origin: center">
+              <circle r="18.8" stroke="#273e43" stroke-width="5.6" />
+              <circle r="17.6" stroke="#f2dfb6" stroke-width="2.8" />
+              <path d="M-16 0H16 M0 -16V16 M-11.5 -11.5L11.5 11.5 M-11.5 11.5L11.5 -11.5"
+                stroke="#97a7a4" stroke-width="1.1" />
+              <path d="M11 -12 L14 -9" stroke="#f8b755" stroke-width="2.6" stroke-linecap="round" />
+              <circle r="2.7" fill="#567573" stroke="#273e43" stroke-width="1.4" />
             </g>
           </g>
-          <!-- 前轮 -->
-          <g class="wheel" style="transform-box: view-box; transform-origin: 134px 76px">
-            <circle cx="134" cy="76" r="20" stroke="#e8e8f0" stroke-width="2.6" />
-            <circle cx="134" cy="76" r="2.6" fill="#e8e8f0" />
-            <g stroke="#e8e8f0" stroke-width="1.3" opacity=".45">
-              <line x1="134" y1="57" x2="134" y2="95" />
-              <line x1="115" y1="76" x2="153" y2="76" />
-              <line x1="121" y1="63" x2="147" y2="89" />
-              <line x1="121" y1="89" x2="147" y2="63" />
-            </g>
+          <g stroke-linejoin="round" stroke-linecap="round">
+            <!-- 青瓷绿低跨车架和挡泥板 -->
+            <path d="M24 69 Q32 48 55 55 M114 65 Q128 45 149 59" stroke="#243b3f" stroke-width="5.4" />
+            <path d="M24 69 Q32 48 55 55 M114 65 Q128 45 149 59" stroke="#78ccba" stroke-width="2.8" />
+            <path d="M46 76 L78 53 L90 76Z M90 76 Q107 73 117 51 L134 76 M78 53 L75 47"
+              stroke="#263e42" stroke-width="6.4" />
+            <path d="M46 76 L78 53 L90 76Z M90 76 Q107 73 117 51 L134 76 M78 53 L75 47"
+              stroke="#53bbaa" stroke-width="3.5" />
+            <path d="M114 57 L118 48 L127 45 H133" stroke="#263e42" stroke-width="4" />
+            <path d="M115 55 L119 48 L127 45" stroke="#bfd1c6" stroke-width="1.8" />
+            <path d="M68 49 Q68 46 74 46 L83 48 Q85 51 76 52Z" fill="#a96b43" stroke="#293c3f" stroke-width="1.8" />
+            <!-- 后货架上的信件包与扣带 -->
+            <path d="M28 52 H54 L46 74 M31 53 L46 74" stroke="#7f928c" stroke-width="2" />
+            <path d="M28 38 L51 37 L54 51 L29 52Z" fill="#bd8354" stroke="#283b40" stroke-width="1.7" />
+            <path d="M27 38 L51 36 L52 41 L41 45 L28 42Z" fill="#dfb37b" stroke="#283b40" stroke-width="1.4" />
+            <path d="M38 38 L40 49" stroke="#835536" stroke-width="2.7" />
+            <rect x="38.3" y="43" width="4" height="3" rx=".6" fill="#f6d188" stroke="#654e3e" stroke-width=".8" />
           </g>
-          <!-- 车架 -->
-          <g stroke="#aab6c9" stroke-width="3" stroke-linecap="round">
-            <line x1="46" y1="76" x2="90" y2="76" />
-            <line x1="46" y1="76" x2="80" y2="54" />
-            <line x1="80" y1="54" x2="90" y2="76" />
-            <line x1="80" y1="54" x2="118" y2="52" />
-            <line x1="90" y1="76" x2="118" y2="52" />
-            <line x1="118" y1="52" x2="134" y2="76" />
-            <line x1="118" y1="52" x2="127" y2="45" />
-          </g>
-          <line x1="73" y1="51" x2="87" y2="51" stroke="#8d97a8" stroke-width="4" stroke-linecap="round" />
-          <circle cx="127" cy="45" r="3.2" fill="#8d97a8" />
 
           <!-- 牙盘 + 曲柄 + 脚踏板 + 鹈鹕的脚（整体顺时针，每圈 1.3s） -->
           <g class="crank" style="transform-box: view-box; transform-origin: 90px 76px">
@@ -219,37 +308,54 @@ onUnmounted(() => {
             </g>
           </g>
 
-          <g v-if="answering" class="parked-leg">
+          <path v-if="!riding" d="M91 79 L99 95 H104" stroke="#9aa9aa" stroke-width="2.3" stroke-linecap="round"/>
+          <g v-if="!riding" class="parked-leg">
             <path d="M84 50 Q82 64 75 77 L72 93" stroke="#f5a623" stroke-width="2.8" stroke-linecap="round" />
             <path d="M70 93 Q76 91 80 94 L80 96 H70 Z" fill="#f5a623" />
           </g>
 
-          <!-- 鹈鹕（车身后画，盖住腿根；整体轻微上下浮动） -->
+          <!-- 一体的后背、长颈和翘尾把骑手从车架上托起来。 -->
           <g class="rider-bob">
-            <path d="M60 47 C60 33 78 26 92 31 C103 35 107 43 101 50 C95 56 73 56 64 52 Z" fill="#f4f5f9" />
-            <path d="M89 34 C97 26 105 21 113 21 L115 30 C107 32 98 37 94 41 Z" fill="#f4f5f9" />
-            <circle cx="115" cy="25" r="8" fill="#f4f5f9" />
-            <path d="M121 22 L152 30 L121 32 Z" fill="#f5a623" />
-            <g class="lower-bill">
-              <path d="M121 31 Q137 44 149 31 Z" fill="#f8c15c" />
-              <path d="M121 31 Q137 40 149 31" stroke="#e59a1b" stroke-width="1" fill="none" opacity=".7" />
+            <path d="M49 39 Q58 41 65 35 C75 26 84 29 92 27 Q102 24 103 14
+              L115 20 C114 30 109 35 105 40 C103 50 94 56 82 56
+              Q67 57 58 50 L61 48 Q52 47 47 42 L56 43Z"
+              fill="#fff2d5" stroke="#283b40" stroke-width="1.9" stroke-linejoin="round" />
+            <path d="M62 48 Q76 56 90 51 Q100 48 105 40 Q102 54 84 55 Q70 56 62 48Z" fill="#d5c9ae" />
+            <g transform="translate(110 22)">
+              <PelicanHead :resting="!riding && !answering" :calling="vocalizing" />
             </g>
-            <circle cx="117" cy="23.5" r="1.8" fill="#2a2f3a" />
+            <g stroke="#703e36" stroke-width="1.1" stroke-linejoin="round">
+              <path d="M96 30 Q89 26 80 22 L84 28 L78 29 Q87 34 96 33Z" fill="#de6e53" />
+              <path d="M94 28 Q99 31 105 31 L103 36 Q97 37 91 32Z" fill="#ee8866" />
+            </g>
             <g v-if="answering" class="phone-pose">
               <path d="M70 39 C83 34 94 42 101 33 L106 28 Q112 28 111 33 C108 45 94 52 80 49 Q73 48 69 44 Z"
-                fill="#dde2ec" />
+                fill="#dfd3b9" stroke="#40514b" stroke-width="1.4" />
+              <circle v-if="seconds <= 20" cx="99" cy="36" r="3" fill="#f5c279" stroke="#263342"/>
               <path d="M102 12 L107 14 Q109 15 108 17 L106 21 Q105 22 103 21 L101 20
                 Q100 24 103 28 L105 26 Q107 25 108 27 L111 30 Q113 32 111 34 L107 36
                 Q104 37 102 35 Q94 28 96 19 Q97 15 99 13 Q100 11 102 12 Z"
-                fill="#73c7ff" stroke="#203449" stroke-width="1.25" stroke-linejoin="round" />
+                fill="#46aaa1" stroke="#203d40" stroke-width="1.25" stroke-linejoin="round" />
               <path d="M109 8 Q114 11 114 16 M113 5 Q120 9 120 15" stroke="#f5c279"
                 stroke-width="1.5" stroke-linecap="round" />
             </g>
-            <path v-else d="M70 39 C79 33 92 35 95 43 C87 49 75 48 69 44 Z" fill="#dde2ec" />
+            <g v-else class="wing" stroke-linejoin="round">
+              <path d="M95 38 C90 31 80 34 74 38 Q66 43 57 42 Q59 47 66 48
+                L62 49 Q70 53 78 50 Q89 50 95 42Z" fill="#e6d9bf" stroke="#384a46" stroke-width="1.5" />
+              <path d="M66 46 Q75 47 81 42 M76 48 Q83 47 88 42" stroke="#b4a98f" stroke-width="1.3" stroke-linecap="round" />
+            </g>
             <path v-if="vocalizing" d="M155 27 L161 24 M157 32 H164 M155 37 L161 40"
               stroke="#f5c279" stroke-width="1.5" stroke-linecap="round" />
           </g>
+          <g :class="{ ringing }" class="bell-drawing">
+            <path d="M123 44 Q123 36 129 38 Q133 39 132 44Z" fill="#f2bc5c" stroke="#35424c"/>
+            <path d="M122 45 H133" stroke="#f7dea1" stroke-width="2"/>
+          </g>
         </svg>
+        <button type="button" class="bell-hit" aria-label="拨动车铃" title="拨动车铃" @click.stop="playBell" />
+        <button v-if="failures.length && !answering" type="button" class="receipt"
+          :title="failures[0].tool + ' · 未完成，点击查看回执'" :aria-label="'查看失败回执，共 ' + failures.length + ' 条'"
+          @click.stop="showEntry(failures[0])">! {{ failures.length }}</button>
         <button type="button" class="pelican-call" aria-label="让鹈鹕叫一声"
           title="点击听鹈鹕叫声" @click.stop="playPelicanCall"
         />
@@ -268,9 +374,18 @@ onUnmounted(() => {
           <span>{{ marqueeText }}</span>
           <span class="road-approval-go" aria-hidden="true">›</span>
         </button>
+        <button v-else-if="failures.length && !riding" type="button" class="road-approval receipt-link"
+          @click.stop="showEntry(failures[0])">{{ toolLabel(failures[0]) }} · 未完成 ›</button>
         <span v-else>{{ marqueeText }}</span>
       </div>
 
+      <div v-if="recent.length" class="tracks" aria-label="最近调用的车辙">
+        <button v-for="item in recent.slice(0, 5)" :key="item.id" type="button" :class="{ failed: item.ok === false, running: item.running }"
+          :title="item.tool + ' · ' + (item.running ? '执行中' : item.ok ? '完成' : '未完成')"
+          :aria-label="'查看 ' + (item.server || '全局') + ' 的 ' + item.tool + ' 记录'" @click.stop="showEntry(item)">
+          {{ item.running ? '•' : item.ok ? '✓' : '!' }}
+        </button>
+      </div>
       <button
         v-if="answering"
         type="button"
@@ -360,6 +475,7 @@ onUnmounted(() => {
 .history-empty { margin: 4px 6px; }
 
 .rider {
+  min-height: 0;
   position: relative;
   width: 100%;
   flex: 1;
@@ -373,24 +489,8 @@ onUnmounted(() => {
   --road: 9s;
   --bob: 0.9s;
 }
-/* 鼠标悬停 = 猛蹬 */
-.float-root:not(.is-answering) .rider:hover {
-  --cycle: 0.5s;
-  --road: 3.6s;
-  --bob: 0.36s;
-}
-/* AI 正在执行：本来就在加速 */
-.is-running:not(.is-answering) .rider {
-  --cycle: 0.65s;
-  --road: 5s;
-  --bob: 0.55s;
-}
-/* 执行中 + 悬停：最快 */
-.is-running:not(.is-answering) .rider:hover {
-  --cycle: 0.34s;
-  --road: 2.8s;
-  --bob: 0.28s;
-}
+.is-busy .rider { --cycle: .64s; --road: 5s; --bob: .48s; }
+.is-busy .rider-bob { transform-origin: 84px 48px; rotate: 4deg; }
 /* 插画与路面可穿透鼠标事件，鹈鹕按钮与审批角标单独响应。 */
 .bike-stage,
 .rider .road,
@@ -424,7 +524,7 @@ onUnmounted(() => {
   transition: filter 0.18s ease;
 }
 .float-root:not(.is-answering) .rider:hover .bike {
-  filter: drop-shadow(0 0 7px rgba(120, 195, 255, 0.45));
+  filter: drop-shadow(0 1px 2px rgba(31, 65, 62, 0.45));
 }
 
 /* 车尾速度线：只有悬停时出现，往左飞出 */
@@ -438,7 +538,7 @@ onUnmounted(() => {
   opacity: 0;
   transition: opacity 0.16s ease;
 }
-.rider:hover .streaks {
+.is-busy .streaks {
   opacity: 1;
 }
 .streaks i {
@@ -448,7 +548,7 @@ onUnmounted(() => {
   background: linear-gradient(90deg, rgba(140, 200, 255, 0), rgba(170, 220, 255, 0.95));
   animation: streak 0.5s linear infinite;
 }
-.rider:hover .streaks i {
+.is-busy .streaks i {
   animation-duration: calc(var(--cycle) * 0.42);
 }
 .streaks i:nth-child(1) {
@@ -520,15 +620,6 @@ onUnmounted(() => {
 }
 @keyframes lift-phone {
   from { opacity: 0; transform: translateY(5px); }
-}
-
-.lower-bill {
-  transform-box: view-box;
-  transform-origin: 121px 31px;
-  transition: transform 110ms ease-out;
-}
-.is-vocalizing .lower-bill {
-  transform: rotate(12deg);
 }
 
 /* 路面：活动文字从右往左滚，正好从车轮下方经过 */
@@ -613,14 +704,14 @@ onUnmounted(() => {
   padding: 0 5px;
   border: none;
   border-radius: 9px;
-  background: #ff3b64;
+  background: #b84838;
   color: #fff;
   font-size: 11px;
   font-weight: 700;
   line-height: 18px;
   text-align: center;
   cursor: pointer;
-  box-shadow: 0 0 10px rgba(255, 59, 100, 0.7);
+  box-shadow: 0 0 0 1px #ffe5c3;
 }
 
 .is-answering .wheel,
@@ -636,12 +727,43 @@ onUnmounted(() => {
   visibility: hidden;
 }
 
+
+.road { height: 16px; }
+.bike-stage { min-height: 0; flex: 1; }
+.bike { width: 100%; height: 100%; }
+.history-open { width: 22px; height: 20px; top: 1px; font-size: 15px; line-height: 1; }
+.is-idle :is(.wheel,.crank,.pedal,.rider-bob,.streaks i),
+.is-answering :is(.wheel,.crank,.pedal) { animation: none; }
+.is-idle .riding-leg { visibility: hidden; }
+.is-idle .road > span { animation: none; left: 50%; transform: translate(-50%,-50%); }
+.is-nodding .rider-bob { animation: nod .6s ease-in-out; transform-origin: 90px 48px; }
+@keyframes nod { 50% { transform: rotate(4deg); } }
+.is-idle .wing { transform-origin: 82px 40px; animation: preen 12s ease-in-out infinite; }
+@keyframes preen { 0%, 88%, 100% { transform: rotate(0); } 93% { transform: rotate(-12deg); } }
+.is-urgent .road-approval { color: #ffabad; }
+.bell-hit, .receipt { position: absolute; pointer-events: auto; z-index: 2; cursor: pointer; }
+.bell-hit { left: 65%; top: 39%; width: 13%; height: 19%; background: transparent; border: 0; border-radius: 50%; }
+.bell-drawing.ringing { transform-origin: 128px 45px; animation: ring .15s ease-in-out alternate 4; }
+@keyframes ring { to { transform: rotate(14deg); } }
+.receipt { top: 31%; left: 81%; background: #ffdb95; color: #402b16; font: bold 10px/14px var(--mono); border: 0; border-radius: 1px 4px 1px 1px; transform: rotate(9deg); }
+.tracks { display: flex; align-items: center; justify-content: center; height: 13px; gap: 4px; }
+.tracks button { width: 20px; height: 13px; border: 0; border-radius: 4px; background: #23372f; color: #aeecd0; font: bold 10px/12px var(--mono); padding: 0; cursor: pointer; }
+.tracks .failed { background: #482d2f; color: #ffbcb8; }
+.tracks .running { background: #233949; color: #9fd9ff; }
+.float-root.is-parked { padding: 0; }
+.parking-tab { height: 100%; position: relative; display: grid; place-items: center; padding: 0; background: #223b3d; border: 1px solid #779e92; border-radius: 11px; cursor: pointer; }
+.parking-count { position: absolute; top: 1px; right: 2px; font: bold 10px var(--mono); color: #91e6d6; }
+.parking-count.alert { color: #ffd18a; }
+.parking-tab:has(.alert) svg { transform: translate(2px, -1px); }
 @media (prefers-reduced-motion: reduce) {
   .wheel,
   .crank,
   .pedal,
   .rider-bob,
   .phone-pose,
+  .is-idle .wing,
+  .bell-drawing.ringing,
+  .is-nodding .rider-bob,
   .road > span,
   .streaks i {
     animation: none;
@@ -653,8 +775,6 @@ onUnmounted(() => {
   .road-approval-go {
     transition: none;
   }
-  .lower-bill {
-    transition: none;
-  }
+
 }
 </style>
