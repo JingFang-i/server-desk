@@ -34,6 +34,16 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail    TEXT NOT NULL,
     outcome   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mcp_calls (
+    request_id TEXT PRIMARY KEY,
+    tool TEXT NOT NULL,
+    session TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    deadline_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_calls_pending ON mcp_calls(deadline_ms) WHERE status='running';
+CREATE INDEX IF NOT EXISTS idx_mcp_calls_created ON mcp_calls(created_ms);
 CREATE TABLE IF NOT EXISTS known_hosts (
     server_id   TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL,
@@ -113,6 +123,7 @@ pub struct AuditEntry {
     pub detail: String,
     pub outcome: String,
     pub session: String,
+    pub request_id: String,
     /// 由 SQL 统一判定「是否成功」：前端不再靠 `outcome.startsWith("ok")` 猜。
     /// 成功 = ok / ok:... / exit=Some(0)（且未读超时）。
     pub ok: bool,
@@ -136,6 +147,8 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerRow> {
         sort_order: row.get(13)?,
     })
 }
+
+const CALL_RETENTION_MS: u64 = 7 * 24 * 3600 * 1000;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -187,6 +200,24 @@ fn retire_legacy_secret_refs(conn: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// 超过截止时间仍没有终态的回执视为未知。短暂宽限供正在落库的请求写终态。
+/// 依据期限恢复，另一个桌面实例打开同一数据库时不会改写尚有效的调用。
+fn reconcile_expired_calls(conn: &Connection) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let before = shared::unix_ms().saturating_sub(5_000);
+    tx.execute(
+        "INSERT INTO audit_log(ts,source,action,detail,outcome,session,request_id)
+         SELECT ?1,'ai',?2,tool,'unknown',session,request_id FROM mcp_calls
+         WHERE status='running' AND deadline_ms < ?3",
+        params![chrono::Utc::now().to_rfc3339(), shared::action::MCP_CALL_FINISHED, before],
+    ).map_err(|e| format!("恢复 MCP 调用审计失败: {e}"))?;
+    tx.execute("UPDATE mcp_calls SET status='unknown' WHERE status='running' AND deadline_ms < ?1", [before])
+        .map_err(|e| format!("恢复 MCP 调用状态失败: {e}"))?;
+    tx.execute("DELETE FROM mcp_calls WHERE created_ms < ?1", [shared::unix_ms().saturating_sub(CALL_RETENTION_MS)])
+        .map_err(|e| format!("清理 MCP 回执失败: {e}"))?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 impl Store {
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("打开数据库失败: {e}"))?;
@@ -211,6 +242,10 @@ impl Store {
                 .map_err(|e| format!("检查审计表失败: {e}"))?
                 .collect::<Result<Vec<String>, _>>()
                 .map_err(|e| format!("检查审计表失败: {e}"))?;
+            if !cols.iter().any(|c| c == "request_id") {
+                conn.execute_batch("ALTER TABLE audit_log ADD COLUMN request_id TEXT NOT NULL DEFAULT '';")
+                    .map_err(|e| format!("迁移审计调用编号失败: {e}"))?;
+            }
             if !cols.iter().any(|c| c == "session") {
                 conn.execute_batch("ALTER TABLE audit_log ADD COLUMN session TEXT NOT NULL DEFAULT '';")
                     .map_err(|e| format!("迁移审计表失败: {e}"))?;
@@ -222,6 +257,7 @@ impl Store {
                 .map_err(|e| format!("迁移审计表失败: {e}"))?;
             }
         }
+        reconcile_expired_calls(&conn)?;
         retire_legacy_secret_refs(&conn).map_err(|e| format!("迁移旧版凭据引用失败: {e}"))?;
 
         // 列表排序列（拖拽排序）：旧库补列，已有行统一 0 → 保持原来的时间倒序观感
@@ -447,7 +483,7 @@ impl Store {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|e| format!("开启重置事务失败: {e}"))?;
         tx.execute_batch("DELETE FROM servers; DELETE FROM known_hosts;
-                          DELETE FROM audit_log; DELETE FROM ai_review_log;")
+                          DELETE FROM audit_log; DELETE FROM ai_review_log; DELETE FROM mcp_calls;")
             .map_err(|e| format!("清空数据失败: {e}"))?;
         tx.execute(
             "DELETE FROM meta WHERE key IN (?1, ?2)",
@@ -486,33 +522,37 @@ impl Store {
 
     // ---------- known_hosts（TOFU） ----------
 
-    pub fn get_host_fingerprint(&self, server_id: &str) -> Result<Option<String>, String> {
-        let conn = self.lock()?;
-        conn.query_row(
-            "SELECT fingerprint FROM known_hosts WHERE server_id=?1",
-            params![server_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("查询指纹失败: {e}"))
-    }
-
-    pub fn set_host_fingerprint(&self, server_id: &str, fp: &str, ts: &str) -> Result<(), String> {
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO known_hosts(server_id, fingerprint, first_seen) VALUES (?1,?2,?3)
-             ON CONFLICT(server_id) DO UPDATE SET fingerprint = excluded.fingerprint",
-            params![server_id, fp, ts],
-        )
-        .map_err(|e| format!("记录指纹失败: {e}"))?;
-        Ok(())
+    /// 首次信任和后续核对共用同一事务。并发的首次连接不能覆盖先写入的指纹。
+    pub fn verify_host_fingerprint(&self, server_id: &str, fp: &str, ts: &str) -> crate::tool_error::ToolResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| format!("记录指纹失败: {e}"))?;
+        tx.execute(
+            "INSERT INTO known_hosts(server_id,fingerprint,first_seen) VALUES (?1,?2,?3)
+             ON CONFLICT(server_id) DO NOTHING", params![server_id, fp, ts],
+        ).map_err(|e| format!("记录指纹失败: {e}"))?;
+        let existing: String = tx.query_row(
+            "SELECT fingerprint FROM known_hosts WHERE server_id=?1", [server_id], |r| r.get(0),
+        ).map_err(|e| format!("读取指纹失败: {e}"))?;
+        if existing != fp {
+            return Err(crate::tool_error::ToolError::rejected(format!(
+                "主机密钥指纹与首次记录不一致。现有指纹 {existing}，服务器当前指纹 {fp}。确认服务器换钥后，可在应用中重置该服务器的主机密钥记录。"
+            )));
+        }
+        tx.commit().map_err(|e| format!("提交指纹失败: {e}").into())
     }
 
     pub fn clear_host_fingerprint(&self, server_id: &str) -> Result<bool, String> {
-        let conn = self.lock()?;
-        let n = conn
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| format!("开始重置指纹失败: {e}"))?;
+        let n = tx
             .execute("DELETE FROM known_hosts WHERE server_id=?1", params![server_id])
             .map_err(|e| format!("清除指纹失败: {e}"))?;
+        // 让仍在等待人工审批的旧请求在下发前重新确认目标。
+        tx.execute(
+            "UPDATE servers SET updated_at=?1 WHERE id=?2",
+            params![chrono::Utc::now().to_rfc3339(), server_id],
+        ).map_err(|e| format!("更新资产版本失败: {e}"))?;
+        tx.commit().map_err(|e| format!("提交指纹重置失败: {e}"))?;
         Ok(n > 0)
     }
 
@@ -548,6 +588,53 @@ impl Store {
         Ok(())
     }
 
+    /// 同一调用编号在保留期内只能登记一次，包括正在执行的调用。
+    pub fn reserve_call(&self, id: &str, tool: &str, session: &str, deadline_ms: u64) -> Result<bool, String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = shared::unix_ms();
+        tx.execute("DELETE FROM mcp_calls WHERE created_ms < ?1", [now.saturating_sub(CALL_RETENTION_MS)])
+            .map_err(|e| format!("清理 MCP 回执失败: {e}"))?;
+        let inserted = tx.execute(
+            "INSERT INTO mcp_calls(request_id,tool,session,status,created_ms,deadline_ms)
+             VALUES (?1,?2,?3,'running',?4,?5) ON CONFLICT(request_id) DO NOTHING",
+            params![id, tool, session, now, deadline_ms],
+        ).map_err(|e| format!("登记 MCP 调用失败: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted == 1)
+    }
+
+    /// 只存工具名和结果状态，查询没有命令、路径、输出或服务器信息。
+    pub fn call_receipt(&self, id: &str) -> Result<serde_json::Value, String> {
+        let conn = self.lock()?;
+        reconcile_expired_calls(&conn)?;
+        let receipt = conn.query_row(
+            "SELECT tool,status FROM mcp_calls WHERE request_id=?1 AND created_ms>=?2",
+            params![id, shared::unix_ms().saturating_sub(CALL_RETENTION_MS)],
+            |r| Ok(serde_json::json!({
+                "requestId": id, "tool": r.get::<_, String>(0)?, "status": r.get::<_, String>(1)?
+            })),
+        ).optional().map_err(|e| format!("读 MCP 回执失败: {e}"))?;
+        Ok(receipt.unwrap_or_else(|| serde_json::json!({"requestId": id, "status": "not_found"})))
+    }
+
+    pub fn finish_call(&self, id: &str, status: &str) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let inserted = tx.execute(
+            "INSERT INTO audit_log(ts,source,action,detail,outcome,session,request_id)
+             SELECT ?1,'ai',?2,tool,?3,session,request_id FROM mcp_calls WHERE request_id=?4 AND status='running'",
+            params![chrono::Utc::now().to_rfc3339(), shared::action::MCP_CALL_FINISHED,
+                if status == "success" { "ok:success" } else { status }, id],
+        ).map_err(|e| format!("写 MCP 终态审计失败: {e}"))?;
+        if inserted != 1 {
+            return Err("MCP 回执记录已失效".into());
+        }
+        tx.execute("UPDATE mcp_calls SET status=?1 WHERE request_id=?2", params![status,id])
+            .map_err(|e| format!("写 MCP 回执失败: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     // ---------- 审计 ----------
 
     pub fn insert_audit(
@@ -563,9 +650,9 @@ impl Store {
     ) -> Result<(), String> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO audit_log(ts, source, server_id, server_name, action, detail, outcome, session) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![ts, source, server_id, server_name, action, detail, outcome, session],
+            "INSERT INTO audit_log(ts, source, server_id, server_name, action, detail, outcome, session, request_id) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![ts, source, server_id, server_name, action, detail, outcome, session, crate::ipc::request_id().unwrap_or_default()],
         )
         .map_err(|e| format!("写审计失败: {e}"))?;
         Ok(())
@@ -614,18 +701,19 @@ impl Store {
                 outcome: r.get(7)?,
                 session: r.get(8)?,
                 ok: r.get::<_, i64>(9)? != 0,
+                request_id: r.get(10)?,
             })
         };
         // server_name 为空的历史记录：按 server_id 关联当前服务器名补全（改名/删除后可读性最好）
         const SELECT: &str = "SELECT a.id,a.ts,a.source,a.server_id,\
              COALESCE(NULLIF(a.server_name,''), s.name, ''),\
              a.action,a.detail,a.outcome,a.session,\
-             CASE WHEN lower(a.outcome) = 'ok' \
+             CASE WHEN lower(a.outcome) IN ('ok','success') \
                     OR lower(a.outcome) LIKE 'ok:%' \
                     OR lower(a.outcome) LIKE 'ok %' \
                     OR (lower(a.outcome) LIKE 'exit=some(0)%' \
                         AND lower(a.outcome) NOT LIKE '%timed_out%') \
-                  THEN 1 ELSE 0 END \
+                  THEN 1 ELSE 0 END, a.request_id \
              FROM audit_log a LEFT JOIN servers s ON s.id = a.server_id";
         const WHERE: &str = "WHERE (?1 = '' OR a.source = ?1) AND (?2 = '' OR a.session = ?2) \
               AND (?3 = '' OR a.action = ?3)";
@@ -797,6 +885,58 @@ pub struct ReviewLogRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_connection_cannot_replace_pinned_fingerprint() {
+        let store = std::sync::Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["aa", "bb"].into_iter().map(|fp| {
+            let (store, barrier) = (store.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                (fp, store.verify_host_fingerprint("srv", fp, "ts").is_ok())
+            })
+        }).collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|(_, ok)| *ok).count(), 1);
+        for (fp, ok) in results {
+            assert_eq!(store.verify_host_fingerprint("srv", fp, "ts").is_ok(), ok);
+        }
+        assert!(store.clear_host_fingerprint("srv").unwrap());
+        assert!(store.verify_host_fingerprint("srv", "cc", "ts").is_ok());
+    }
+
+    #[test]
+    fn call_receipt_is_unique_across_reconnects_and_expires() {
+        let db = std::env::temp_dir().join(format!("sd-{}.db", uuid::Uuid::new_v4()));
+        {
+            let store = Store::open(&db).unwrap();
+            let deadline = shared::unix_ms() + 60_000;
+            assert!(store.reserve_call("id", "exec_command", "s-1", deadline).unwrap());
+            assert!(!store.reserve_call("id", "exec_command", "s-2", deadline).unwrap());
+            assert_eq!(store.call_receipt("id").unwrap()["status"], "running");
+            store.finish_call("id", "success").unwrap();
+            assert!(store.finish_call("id", "failed").is_err());
+            assert!(store.reserve_call("lost", "write_file", "s-2", 1).unwrap());
+        }
+        {
+            let store = Store::open(&db).unwrap();
+            assert!(!store.reserve_call("id", "write_file", "s-2", shared::unix_ms() + 1000).unwrap());
+            assert_eq!(store.call_receipt("id").unwrap(),
+                serde_json::json!({"requestId":"id","tool":"exec_command","status":"success"}));
+            assert_eq!(store.call_receipt("lost").unwrap()["status"], "unknown");
+            let audit = store.audit_list(10, None, None, Some(shared::action::MCP_CALL_FINISHED)).unwrap();
+            assert_eq!(audit.len(), 2);
+            assert!(audit.iter().any(|row| row.request_id == "id" && row.ok && row.session == "s-1"));
+            assert!(audit.iter().any(|row| row.request_id == "lost" && row.outcome == "unknown"));
+            store.lock().unwrap().execute("UPDATE mcp_calls SET created_ms=0", []).unwrap();
+            assert_eq!(store.call_receipt("id").unwrap()["status"], "not_found");
+            assert!(store.reserve_call("id", "exec_command", "s-3", shared::unix_ms() + 1000).unwrap());
+            store.wipe_all().unwrap();
+            assert_eq!(store.call_receipt("id").unwrap()["status"], "not_found");
+        }
+        let _ = std::fs::remove_file(db);
+    }
 
     #[test]
     fn retired_refs_only_disable_affected_assets_on_first_upgrade() {

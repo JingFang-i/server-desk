@@ -2,73 +2,155 @@
 //! AI 路径叠加：allow_ai 检查 → 泄露防护 → 黑名单拦截 → 人工审批 → 输出脱敏。
 //! 所有路径写审计（detail 脱敏）。
 
-use crate::guard::Decision;
+use crate::approvals::ApprovalPreview;
+use crate::tool_error::{ToolError, ToolResult};
+use crate::guard::{Decision, Guard};
+use crate::review::display_text;
+use crate::ssh::PathBinding;
 use crate::ssh::{ConnParams, ExecResult};
 use crate::state::AppState;
+use crate::store::ServerRow;
 use crate::store::Store;
 use crate::text::{truncate, APPROVAL_DETAIL_MAX, AUDIT_DETAIL_MAX, SERVER_NAME_MAX};
-use shared::{AuthMethod, ServerConfig};
+use shared::AuthMethod;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::Emitter;
 
-/// 解密并加载单台服务器配置（按 id 或精确名称解析）。
-pub fn load_server_config(state: &AppState, id_or_name: &str) -> Result<ServerConfig, String> {
-    let dek = state.vault.dek().map_err(|e| e.to_string())?;
-    let row = state
-        .store
-        .get(id_or_name)?
-        .or_else(|| {
-            state
-                .store
-                .find_by_name(id_or_name)
-                .ok()
-                .flatten()
-        })
-        .ok_or_else(|| format!("找不到服务器「{id_or_name}」"))?;
-    let plain = crate::crypto::decrypt(&dek, &row.secret_blob)?;
-    let auth: AuthMethod =
-        serde_json::from_slice(&plain).map_err(|e| format!("凭据数据损坏: {e}"))?;
-    let tags: Vec<String> = serde_json::from_str(&row.tags).unwrap_or_default();
-    Ok(ServerConfig {
-        id: row.id.clone(),
-        name: row.name.clone(),
-        host: row.host.clone(),
-        port: row.port,
-        username: row.username.clone(),
-        auth,
-        group: row.group_name.clone(),
-        tags,
-        notes: row.notes.clone(),
-        allow_ai: row.allow_ai,
-        created_at: row.created_at.clone(),
-        updated_at: row.updated_at.clone(),
-    })
+/// 连接所需的资产快照。版本同时覆盖连接参数、分组及加密凭据，兼容保留时间戳的导入。
+pub struct LoadedServer {
+    pub id: String,
+    pub name: String,
+    pub group: Option<String>,
+    pub allow_ai: bool,
+    params: ConnParams,
 }
 
-pub fn conn_params(cfg: &ServerConfig) -> ConnParams {
-    ConnParams {
-        host: cfg.host.clone(),
-        port: cfg.port,
-        username: cfg.username.clone(),
-        auth: cfg.auth.clone(),
+impl std::ops::Deref for LoadedServer {
+    type Target = ConnParams;
+    fn deref(&self) -> &Self::Target {
+        &self.params
     }
 }
 
-/// 由服务器行直接组装连接参数：批量执行路径用，避免再抄一遍凭据解密逻辑。
-fn conn_params_from_row(
+fn asset_revision(row: &ServerRow) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let fields = (
+        &row.id,
+        &row.name,
+        &row.host,
+        row.port,
+        &row.username,
+        &row.group_name,
+        row.allow_ai,
+        &row.created_at,
+        &row.updated_at,
+    );
+    digest.update(serde_json::to_vec(&fields).expect("资产版本仅含字符串、数字和布尔值"));
+    digest.update(&row.secret_blob);
+    format!("{:x}", digest.finalize())
+}
+
+/// 解密并加载单台服务器配置（按 id 或精确名称解析）。
+pub fn load_server_config(state: &AppState, id_or_name: &str) -> ToolResult<LoadedServer> {
+    let dek = state.vault.dek().map_err(|e| ToolError::rejected(e.to_string()))?;
+    let row = match state.store.get(id_or_name)? {
+        Some(row) => row,
+        None => state
+            .store
+            .find_by_name(id_or_name)?
+            .ok_or_else(|| format!("找不到服务器「{id_or_name}」"))?,
+    };
+    let revision = asset_revision(&row);
+    let plain = zeroize::Zeroizing::new(crate::crypto::decrypt(&dek, &row.secret_blob)?);
+    let auth: AuthMethod = serde_json::from_slice(&plain).map_err(|_| "凭据数据损坏")?;
+    Ok(LoadedServer {
+        id: row.id,
+        name: row.name,
+        group: row.group_name,
+        allow_ai: row.allow_ai,
+        params: ConnParams {
+            host: row.host,
+            port: row.port,
+            username: row.username,
+            auth,
+            revision,
+            check: None,
+            target: None,
+        },
+    })
+}
+
+pub fn conn_params(cfg: &LoadedServer) -> ConnParams {
+    cfg.params.clone()
+}
+
+/// 绑定资产快照。回调由 SSH/SFTP 在建连及真正发送请求前调用，覆盖队列和握手等待。
+fn guarded_params(
+    state: &AppState,
+    cfg: &LoadedServer,
+    policy: impl Fn(&Guard, &Store, &str) -> ToolResult<()> + Send + Sync + 'static,
+) -> ConnParams {
+    let mut params = conn_params(cfg);
+    let (store, vault, guard) = (
+        state.store.clone(),
+        state.vault.clone(),
+        state.guard.clone(),
+    );
+    let (id, revision) = (cfg.id.clone(), cfg.revision.clone());
+    params.check = Some(Arc::new(move || {
+        verify_access(&guard, &store, &vault, &id, &revision)?;
+        policy(&guard, &store, &id)
+    }));
+    params
+}
+
+fn verify_access(
+    guard: &Guard,
+    store: &Store,
     vault: &crate::vault::Vault,
-    row: &crate::store::ServerRow,
-) -> Result<ConnParams, String> {
-    let dek = vault.dek().map_err(|e| e.to_string())?;
-    let plain = crate::crypto::decrypt(&dek, &row.secret_blob)?;
-    let auth: AuthMethod =
-        serde_json::from_slice(&plain).map_err(|e| format!("凭据数据损坏: {e}"))?;
-    Ok(ConnParams {
-        host: row.host.clone(),
-        port: row.port,
-        username: row.username.clone(),
-        auth,
+    id: &str,
+    revision: &str,
+) -> ToolResult<()> {
+    if let Some(error) = guard.access_error() {
+        return Err(ToolError::rejected(error));
+    }
+    if !guard.ai_enabled() || !vault.is_unlocked() {
+        return Err(ToolError::rejected("AI 接入已关闭或保险库已锁定"));
+    }
+    let current = store.get(id)?.ok_or_else(|| ToolError::rejected("服务器已移除，请重新提交"))?;
+    if !current.allow_ai || asset_revision(&current) != revision {
+        return Err(ToolError::rejected("服务器授权或配置已变化，请重新提交"));
+    }
+    Ok(())
+}
+
+fn enforce(decision: Decision, approved: bool) -> ToolResult<()> {
+    match decision {
+        Decision::Blocked(reason) => Err(ToolError::rejected(format!("已拦截：{reason}"))),
+        Decision::NeedsApproval(_) if !approved => Err(ToolError::rejected("当前规则要求人工审批，请重新提交")),
+        _ => Ok(()),
+    }
+}
+
+fn enforce_group(guard: &Guard, store: &Store, id: &str, approved: bool) -> ToolResult<()> {
+    if !approved && guard.server_requires_approval(store, id)? {
+        return Err(ToolError::rejected("当前服务器分组要求审批，请重新提交"));
+    }
+    Ok(())
+}
+
+fn command_params(
+    state: &AppState,
+    cfg: &LoadedServer,
+    command: &str,
+    approved: bool,
+) -> ConnParams {
+    let command = command.to_owned();
+    guarded_params(state, cfg, move |guard, store, id| {
+        enforce(guard.evaluate(&command), approved)?;
+        enforce_group(guard, store, id, approved)
     })
 }
 
@@ -82,11 +164,11 @@ tokio::task_local! {
 }
 
 /// 在指定会话作用域内执行异步逻辑（IPC 请求入口 / 批量子任务）。
-pub async fn with_session<F>(session: String, fut: F) -> F::Output
+pub fn with_session<F>(session: String, fut: F) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
-    AI_SESSION.scope(session, fut).await
+    crate::review::inherit_display_scope(AI_SESSION.scope(session, fut))
 }
 
 /// 当前作用域的会话 id；不在作用域内（手动操作、后台任务）返回空串。
@@ -157,18 +239,19 @@ fn write_audit(
     } else {
         String::new()
     };
-    let sanitized = state.guard.sanitize(detail);
+    let sanitized = display_text(state, detail);
+    let outcome = truncate(&display_text(state, outcome), AUDIT_DETAIL_MAX);
     let (resolved_id, resolved_name) = resolve_audit_server(&state.store, server_id, server_name);
     let detail = truncate(&sanitized, AUDIT_DETAIL_MAX);
     if let Err(e) = state.store.insert_audit(
         &chrono::Utc::now().to_rfc3339(),
         &session,
         source,
-        resolved_id.as_deref(),
-        &resolved_name,
+        resolved_id.map(|id| display_text(state, &id)).as_deref(),
+        &display_text(state, &resolved_name),
         action,
         &detail,
-        outcome,
+        &outcome,
     ) {
         // 审计写不进去必须留下痕迹：计数 + stderr，供设置页/日志发现，不再静默。
         let n = state
@@ -190,19 +273,33 @@ fn register_approval(
     server_name: &str,
     summary: &str,
     ai_note: Option<&crate::approvals::ApprovalReview>,
+    mut preview: ApprovalPreview,
 ) -> (String, tokio::sync::oneshot::Receiver<bool>) {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let safe_command = truncate(
-        &state.guard.sanitize(summary.trim()),
-        APPROVAL_DETAIL_MAX,
+    let safe_command = display_text(state, summary.trim());
+    preview.truncated |= safe_command.chars().count() > APPROVAL_DETAIL_MAX;
+    if preview.targets.is_empty() {
+        preview.targets.push(server_name.to_string());
+    }
+    for target in &mut preview.targets {
+        let safe = display_text(state, target);
+        preview.truncated |= safe.chars().count() > 300;
+        *target = truncate(&safe, 300);
+    }
+    let safe_name = truncate(&display_text(state, server_name), SERVER_NAME_MAX);
+    let pending = state.approvals.create_with_preview(
+        server_id,
+        &safe_name,
+        &truncate(&safe_command, APPROVAL_DETAIL_MAX),
+        ai_note,
+        tx,
+        preview,
     );
-    let safe_name = truncate(&state.guard.sanitize(server_name), SERVER_NAME_MAX);
-    let pending = state
-        .approvals
-        .create(server_id, &safe_name, &safe_command, ai_note, tx);
+    let notification = pending.notification_summary();
     let _ = state.handle.emit("approvals-updated", ());
-    let _ = state.handle.emit("approval-requested", pending.clone());
-    crate::notify::approval_requested(&state.handle, &pending);
+    // 通知事件只触发刷新；窗口按自己的权限读取审批详情。
+    let _ = state.handle.emit("approval-requested", ());
+    crate::notify::approval_requested(&state.handle, &notification);
     (pending.id, rx)
 }
 
@@ -215,6 +312,7 @@ fn start_static_approval(
     ctx: &crate::review::ReviewContext<'_>,
     server_id: Option<&str>,
     approval_label: &str,
+    preview: &ApprovalPreview,
 ) -> tokio::sync::oneshot::Receiver<bool> {
     let waiting = state.reviewer.config().enabled.then(|| crate::approvals::ApprovalReview {
         verdict: "pending",
@@ -222,7 +320,7 @@ fn start_static_approval(
         reason: "模型意见就绪后会更新，当前可按静态规则处理审批".into(),
         cached: false,
     });
-    let (id, rx) = register_approval(state, server_id.unwrap_or_default(), approval_label, command, waiting.as_ref());
+    let (id, rx) = register_approval(state, server_id.unwrap_or_default(), approval_label, command, waiting.as_ref(), preview.clone());
     if waiting.is_some() {
         let state = Arc::clone(state);
         let command = command.to_string();
@@ -230,7 +328,7 @@ fn start_static_approval(
         let group = ctx.group.map(str::to_string);
         let server_name = ctx.server_name.map(str::to_string);
         let batch_size = ctx.batch_size;
-        tauri::async_runtime::spawn(with_session(current_session(), async move {
+        tauri::async_runtime::spawn(crate::ipc::with_call(crate::ipc::current_call(), with_session(current_session(), async move {
             let outcome = crate::review::review_and_merge(
                 &state, tool, &command, decision,
                 &crate::review::ReviewContext {
@@ -241,7 +339,7 @@ fn start_static_approval(
             if state.approvals.set_ai_note(&id, outcome.ai_note) {
                 let _ = state.handle.emit("approvals-updated", ());
             }
-        }));
+        })));
     }
     rx
 }
@@ -254,7 +352,11 @@ async fn review_command(
     ctx: &crate::review::ReviewContext<'_>,
     server_id: Option<&str>,
     approval_label: &str,
-) -> (crate::review::ReviewOutcome, Option<tokio::sync::oneshot::Receiver<bool>>) {
+    preview: &ApprovalPreview,
+) -> (
+    crate::review::ReviewOutcome,
+    Option<tokio::sync::oneshot::Receiver<bool>>,
+) {
     // 配置损坏时连静态审批也不能先入队，避免在修复前执行命令。
     if let Some(error) = state.reviewer.load_error() {
         return (crate::review::ReviewOutcome {
@@ -263,8 +365,23 @@ async fn review_command(
         }, None);
     }
     if matches!(decision, Decision::NeedsApproval(_)) {
-        let rx = start_static_approval(state, tool, command, decision.clone(), ctx, server_id, approval_label);
-        return (crate::review::ReviewOutcome { decision, ai_note: None }, Some(rx));
+        let rx = start_static_approval(
+            state,
+            tool,
+            command,
+            decision.clone(),
+            ctx,
+            server_id,
+            approval_label,
+            preview,
+        );
+        return (
+            crate::review::ReviewOutcome {
+                decision,
+                ai_note: None,
+            },
+            Some(rx),
+        );
     }
     (crate::review::review_and_merge(state, tool, command, decision, ctx, server_id).await, None)
 }
@@ -280,66 +397,91 @@ pub async fn run_fixed_template(
     action: &str,
     command: &str,
     timeout_secs: u64,
-) -> Result<ExecResult, String> {
+) -> ToolResult<ExecResult> {
     let cfg = load_server_config(state, server_ref)?;
-    ai_gate(state, &cfg, action, "模板命令")?;
-    match state.guard.evaluate_fixed_template(command) {
-        Decision::Blocked(reason) => {
-            audit(
-                state,
-                "ai",
-                Some(&cfg.id),
-                action,
-                "模板命令",
-                "blocked",
-            );
-            return Err(format!("已拦截：{reason}"));
+    run_template(state, &cfg, action, command, timeout_secs, None).await
+}
+
+pub(crate) async fn run_template(
+    state: &AppState,
+    cfg: &LoadedServer,
+    action: &str,
+    command: &str,
+    timeout_secs: u64,
+    file: Option<&PathBinding>,
+) -> ToolResult<ExecResult> {
+    ai_gate(state, cfg, action, command)?;
+    enforce(state.guard.evaluate_fixed_template(command), false)?;
+    let path_decision = file
+        .map(|target| file_policy(&state.guard, target, false))
+        .unwrap_or(Decision::Allow);
+    enforce(path_decision.clone(), true)?;
+    let approved = matches!(path_decision, Decision::NeedsApproval(_))
+        || state
+            .guard
+            .server_requires_approval(&state.store, &cfg.id)?;
+    if approved {
+        request_approval(state, cfg, command, "observe", ApprovalPreview::default()).await?;
+    }
+    let text = command.to_owned();
+    let target = file.cloned();
+    let params = guarded_params(state, cfg, move |guard, store, id| {
+        enforce(guard.evaluate_fixed_template(&text), approved)?;
+        if let Some(file) = &target {
+            enforce(file_policy(guard, file, false), approved)?;
         }
-        Decision::NeedsApproval(_) | Decision::Allow => {}
-    }
-    if state.guard.server_requires_approval(&state.store, &cfg.id)? {
-        wait_file_approval(state, &cfg, command).await?;
-    }
-    let res = state
+        enforce_group(guard, store, id, approved)
+    });
+    // Shell 与 SFTP 可能使用不同的根目录。路径观测在执行模板的同一 shell 里重新核对。
+    let actual = if let Some(file) = file {
+        let requested = crate::observe::sh_quote(&file.requested);
+        let canonical = crate::observe::sh_quote(&file.canonical);
+        format!(
+            r#"test -e {requested} && p=$(realpath -- {requested} 2>/dev/null || readlink -f -- {requested}) && [ "$p" = {canonical} ] && ( {command} )"#
+        )
+    } else {
+        command.to_owned()
+    };
+    let result = state
         .ssh
         .exec(
             &state.store,
             &cfg.id,
-            &conn_params(&cfg),
-            command,
+            &params,
+            &actual,
             Duration::from_secs(timeout_secs.clamp(1, 300)),
         )
         .await;
-    match &res {
-        Ok(r) => {
-            let out = state.guard.sanitize(&r.stdout);
-            let err = state.guard.sanitize(&r.stderr);
-            audit(
-                state,
-                "ai",
-                Some(&cfg.id),
-                action,
-                &truncate(command, crate::text::COMMAND_DIGEST_MAX),
-                &format!("exit={:?} bytes={}", r.exit_code, out.len() + err.len()),
-            );
-            Ok(ExecResult {
-                stdout: out,
-                stderr: err,
-                exit_code: r.exit_code,
-                truncated: r.truncated,
-                timed_out: r.timed_out,
-            })
+    finish_command(state, cfg, action, "ai", command, result)
+}
+
+fn finish_command(
+    state: &AppState,
+    cfg: &LoadedServer,
+    action: &str,
+    source: &str,
+    command: &str,
+    result: ToolResult<ExecResult>,
+) -> ToolResult<ExecResult> {
+    match result {
+        Ok(mut output) => {
+            audit(state, source, Some(&cfg.id), action, command, output.status);
+            if source == "ai" {
+                output.stdout = display_text(state, &output.stdout);
+                output.stderr = display_text(state, &output.stderr);
+            }
+            Ok(output)
         }
-        Err(e) => {
+        Err(error) => {
             audit(
                 state,
-                "ai",
+                source,
                 Some(&cfg.id),
                 action,
-                &truncate(command, crate::text::COMMAND_DIGEST_MAX),
-                &truncate(&e, crate::text::ERROR_MAX),
+                command,
+                error.status(false),
             );
-            Err(e.clone())
+            Err(error)
         }
     }
 }
@@ -353,22 +495,6 @@ fn command_policy(state: &AppState, command: &str, server_id: &str) -> Result<De
     })
 }
 
-fn validate_ai_dispatch(
-    state: &AppState,
-    command: &str,
-    server_id: &str,
-    approved: bool,
-) -> Result<(), String> {
-    if !state.guard.ai_enabled() || !state.vault.is_unlocked() {
-        return Err("AI 接入已关闭或保险库已锁定，命令未执行".into());
-    }
-    match command_policy(state, command, server_id)? {
-        Decision::Blocked(_) => Err("当前安全规则已阻止该命令".into()),
-        Decision::NeedsApproval(_) if !approved => Err("当前安全规则要求审批，请重新提交".into()),
-        _ => Ok(()),
-    }
-}
-
 /// 执行一条命令。source: "manual"（用户）或 "ai"（MCP 管线）。
 pub async fn run_command(
     state: &Arc<AppState>,
@@ -376,12 +502,13 @@ pub async fn run_command(
     command: &str,
     timeout_secs: u64,
     source: &str,
-) -> Result<ExecResult, String> {
+) -> ToolResult<ExecResult> {
     let command = command.trim().to_string();
     if command.is_empty() {
         return Err("命令不能为空".into());
     }
-    let mut cfg = load_server_config(state, server_ref)?;
+    let cfg = load_server_config(state, server_ref)?;
+    let mut params = conn_params(&cfg);
     let timeout = Duration::from_secs(timeout_secs.clamp(1, 300));
 
     // ---- AI 专属安全管线 ----
@@ -389,6 +516,10 @@ pub async fn run_command(
         ai_gate(state, &cfg, shared::action::MCP_EXEC_COMMAND, &command)?;
         let decision = command_policy(state, &command, &cfg.id)?;
         // R8.2/R8.4：AI 审查层——只能收紧判定（静态 Blocked 不送审）；ai_note 附到审批卡
+        let preview = ApprovalPreview {
+            targets: vec![format!("{} · {}:{}", cfg.name, cfg.host, cfg.port)],
+            ..Default::default()
+        };
         let (outcome, pending) = review_command(
             state,
             shared::action::MCP_EXEC_COMMAND,
@@ -401,6 +532,7 @@ pub async fn run_command(
             },
             Some(&cfg.id),
             &cfg.name,
+            &preview,
         )
         .await;
         let decision = outcome.decision;
@@ -408,11 +540,19 @@ pub async fn run_command(
         match decision {
             Decision::Blocked(reason) => {
                 audit(state, source, Some(&cfg.id), shared::action::MCP_EXEC_COMMAND, &command, "blocked");
-                return Err(format!("已拦截：{reason}"));
+                return Err(ToolError::rejected(format!("已拦截：{reason}")));
             }
             Decision::NeedsApproval(reason) => {
                 let rx = pending.unwrap_or_else(|| {
-                    register_approval(state, &cfg.id, &cfg.name, &command, outcome.ai_note.as_ref()).1
+                    register_approval(
+                        state,
+                        &cfg.id,
+                        &cfg.name,
+                        &command,
+                        outcome.ai_note.as_ref(),
+                        preview.clone(),
+                    )
+                    .1
                 });
                 audit(
                     state,
@@ -422,69 +562,28 @@ pub async fn run_command(
                     &command,
                     &reason,
                 );
-                let decided =
-                    tokio::time::timeout(Duration::from_secs(crate::guard::APPROVAL_TIMEOUT_SECS), rx).await;
-                let approved = matches!(decided, Ok(Ok(true)));
-                if !approved {
-                    audit(
-                        state,
-                        source,
-                        Some(&cfg.id),
-                        shared::action::MCP_EXEC_COMMAND,
-                        &command,
-                        "approval_denied_or_timeout",
-                    );
-                    return Err("审批被拒绝或已超时（120 秒），命令未执行".into());
+                if let Err(error) = await_approval(rx).await {
+                    audit(state, source, Some(&cfg.id), shared::action::MCP_EXEC_COMMAND,
+                        &command, error.status(false));
+                    return Err(error);
                 }
                 audit(state, source, Some(&cfg.id), shared::action::MCP_APPROVAL_GRANTED, &command, "ok");
             }
             Decision::Allow => {}
         }
-        let current = load_server_config(state, &cfg.id)?;
-        ai_gate(state, &current, shared::action::MCP_EXEC_COMMAND, &command)?;
-        if current.id != cfg.id || current.host != cfg.host || current.port != cfg.port
-            || current.username != cfg.username || current.updated_at != cfg.updated_at
-        {
-            return Err("服务器配置已变化，请重新提交".into());
-        }
-        if let Err(reason) = validate_ai_dispatch(state, &command, &current.id, approved) {
-            audit(state, "ai", Some(&current.id), shared::action::MCP_EXEC_COMMAND, &command, "blocked:policy_changed");
-            return Err(reason);
-        }
-        cfg = current;
+        params = command_params(state, &cfg, &command, approved);
     }
 
-    let res = state
+    let result = state
         .ssh
-        .exec(&state.store, &cfg.id, &conn_params(&cfg), &command, timeout)
+        .exec(&state.store, &cfg.id, &params, &command, timeout)
         .await;
-
-    let out = match res {
-        Ok(r) if source == "ai" => ExecResult {
-            stdout: state.guard.sanitize(&r.stdout),
-            stderr: state.guard.sanitize(&r.stderr),
-            exit_code: r.exit_code,
-            truncated: r.truncated,
-            timed_out: r.timed_out,
-        },
-        other => other?,
+    let action = if source == "ai" {
+        shared::action::MCP_EXEC_COMMAND
+    } else {
+        "ssh_exec"
     };
-
-    audit(
-        state,
-        source,
-        Some(&cfg.id),
-        if source == "ai" { shared::action::MCP_EXEC_COMMAND } else { "ssh_exec" },
-        &command,
-        &match &out {
-            ExecResult { exit_code, timed_out, truncated, .. } => format!(
-                "exit={exit_code:?}{}{}",
-                if *timed_out { " timed_out" } else { "" },
-                if *truncated { " truncated" } else { "" }
-            ),
-        },
-    );
-    Ok(out)
+    finish_command(state, &cfg, action, source, &command, result)
 }
 
 // ---------- SFTP：文件传输与远程文件读写 ----------
@@ -493,23 +592,46 @@ const AI_READ_FILE_CAP: u64 = 512 * 1024; // AI 读文件上限 512KB
 const AI_WRITE_FILE_CAP: usize = 1024 * 1024; // AI 写文件上限 1MB
 const UI_DOWNLOAD_CAP: u64 = 1024 * 1024 * 1024; // 界面下载上限 1GB
 
-pub fn ai_gate(state: &AppState, cfg: &ServerConfig, action: &str, detail: &str) -> Result<(), String> {
+pub fn ai_gate(
+    state: &AppState,
+    cfg: &LoadedServer,
+    action: &str,
+    detail: &str,
+) -> ToolResult<()> {
+    if let Some(error) = state.guard.access_error() {
+        return Err(ToolError::rejected(error));
+    }
+    if !state.guard.ai_enabled() || !state.vault.is_unlocked() {
+        return Err(ToolError::rejected("AI 接入已关闭或保险库已锁定"));
+    }
     if !cfg.allow_ai {
         audit(state, "ai", Some(&cfg.id), action, detail, "blocked:not_allow_ai");
-        return Err(format!("服务器「{}」未开放 AI 操作（allowAi=false）", cfg.name));
+        return Err(ToolError::rejected(format!("服务器「{}」未开放 AI 操作（allowAi=false）", cfg.name)));
     }
     Ok(())
+}
+
+/// 只有有效的显式拒绝才产生 rejected。审批到期或等待端关闭均属于未下发。
+async fn await_approval(rx: tokio::sync::oneshot::Receiver<bool>) -> ToolResult<()> {
+    let ttl = crate::approvals::APPROVAL_TTL;
+    let budget = crate::ipc::remaining_budget().unwrap_or(ttl).min(ttl);
+    match tokio::time::timeout(budget, rx).await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(ToolError::rejected("用户已拒绝审批，操作未下发")),
+        Ok(Err(_)) | Err(_) => Err("审批已过期或已取消，操作未下发".into()),
+    }
 }
 
 /// 请求一次人工审批：单机命令、文件写入、固定模板共用一条路径。
 /// `summary` 由 [`register_approval`] 统一脱敏；`kind` 写入审计 outcome 便于区分来源。
 pub(crate) async fn request_approval(
     state: &AppState,
-    cfg: &ServerConfig,
+    cfg: &LoadedServer,
     summary: &str,
     kind: &str,
-) -> Result<(), String> {
-    let (_, rx) = register_approval(state, &cfg.id, &cfg.name, summary, None);
+    preview: ApprovalPreview,
+) -> ToolResult<()> {
+    let (_, rx) = register_approval(state, &cfg.id, &cfg.name, summary, None, preview);
     audit(
         state,
         "ai",
@@ -518,130 +640,225 @@ pub(crate) async fn request_approval(
         summary,
         kind,
     );
-    let decided = tokio::time::timeout(
-        Duration::from_secs(crate::guard::APPROVAL_TIMEOUT_SECS),
-        rx,
-    )
-    .await;
-    let approved = matches!(decided, Ok(Ok(true)));
-    if !approved {
-        audit(
-            state,
-            "ai",
-            Some(&cfg.id),
-            shared::action::MCP_APPROVAL_REQUESTED,
-            summary,
-            "approval_denied_or_timeout",
-        );
-        return Err("审批被拒绝或已超时（120 秒），操作未执行".into());
+    if let Err(error) = await_approval(rx).await {
+        audit(state, "ai", Some(&cfg.id), shared::action::MCP_APPROVAL_REQUESTED,
+            summary, error.status(false));
+        return Err(error);
     }
     audit(state, "ai", Some(&cfg.id), shared::action::MCP_APPROVAL_GRANTED, summary, "ok");
     Ok(())
 }
 
-async fn wait_file_approval(state: &AppState, cfg: &ServerConfig, summary: &str) -> Result<(), String> {
-    request_approval(state, cfg, summary, "file_write").await
-}
-
-// ---------- 远端路径真实化（符号链接防护） ----------
-
-/// 把远端路径解析成真实路径（跟随符号链接）。
-///
-/// 路径保护原先只校验调用方提交的文本，SFTP 随后按远端文件系统解析，
-/// `ln -s /etc/shadow /tmp/innocent` 这类别名即可绕过。这里先取 `readlink -f`
-/// （文件不存在时退回 GNU 的 `readlink -m`），再对**解析结果**做黑名单判定；
-/// 对端不支持这两个命令时原样返回，行为与之前一致。
-///
-/// 该命令由应用固定生成、路径经 `sh_quote` 注入，不是 AI 自由输入。
-async fn resolve_remote_path(state: &AppState, cfg: &ServerConfig, path: &str) -> String {
-    let q = crate::observe::sh_quote(path);
-    let cmd = format!(
-        "( readlink -f -- {q} 2>/dev/null || readlink -m -- {q} 2>/dev/null || printf '%s' {q} )"
-    );
-    match state
-        .ssh
-        .exec(
-            &state.store,
-            &cfg.id,
-            &conn_params(cfg),
-            &cmd,
-            Duration::from_secs(10),
-        )
-        .await
-    {
-        Ok(r) => {
-            let p = r.stdout.trim();
-            if p.starts_with('/') && p != path {
-                p.to_string()
-            } else {
-                path.to_string()
-            }
-        }
-        Err(_) => path.to_string(),
+/// 提交路径与真实路径均参与判断，任一路径的拦截或审批要求优先。
+fn file_policy(guard: &Guard, target: &PathBinding, write: bool) -> Decision {
+    if write && guard.is_readonly() {
+        return Decision::Blocked("只读模式已开启".into());
     }
-}
-
-/// AI 读取远端路径的完整判定：原路径与解析后的真实路径都必须过泄露黑名单。
-/// 任一路径判定为「需审批」（`.env` 等）时，整体返回审批（不降级为放行）。
-pub(crate) async fn evaluate_remote_read(state: &AppState, cfg: &ServerConfig, path: &str) -> Decision {
-    let mut approval: Option<String> = None;
-    match state.guard.evaluate_read_path(path) {
-        Decision::Blocked(reason) => return Decision::Blocked(reason),
-        Decision::NeedsApproval(reason) => approval = Some(reason),
-        Decision::Allow => {}
-    }
-    let real = resolve_remote_path(state, cfg, path).await;
-    if real != path {
-        match state.guard.evaluate_read_path(&real) {
-            Decision::Blocked(reason) => {
-                return Decision::Blocked(format!("{reason}（解析后真实路径：{real}）"));
-            }
-            Decision::NeedsApproval(reason) => {
-                approval.get_or_insert(format!("{reason}（解析后真实路径：{real}）"));
-            }
+    let mut decision = Decision::Allow;
+    for path in [&target.requested, &target.canonical] {
+        match if write {
+            guard.evaluate_write_path(path)
+        } else {
+            guard.evaluate_read_path(path)
+        } {
+            blocked @ Decision::Blocked(_) => return blocked,
+            approval @ Decision::NeedsApproval(_) => decision = approval,
             Decision::Allow => {}
         }
     }
-    match approval {
-        Some(reason) => Decision::NeedsApproval(reason),
-        None => Decision::Allow,
-    }
+    decision
 }
 
-/// 读取类工具遇到「需审批」时的处理：弹审批卡，批准后继续读（内容仍会脱敏）。
-pub(crate) async fn ensure_read_approved(
+pub(crate) async fn resolve_target(
     state: &AppState,
-    cfg: &ServerConfig,
-    action: &str,
+    cfg: &LoadedServer,
     path: &str,
-    decision: Decision,
-) -> Result<(), String> {
-    match decision {
-        Decision::Blocked(reason) => {
-            audit(state, "ai", Some(&cfg.id), action, path, "blocked");
-            Err(format!("已拦截：{reason}"))
+    write: bool,
+) -> ToolResult<PathBinding> {
+    let preflight = if write {
+        state.guard.evaluate_write_path(path)
+    } else {
+        state.guard.evaluate_read_path(path)
+    };
+    enforce(preflight, true)?;
+    let params = guarded_params(state, cfg, |_, _, _| Ok(()));
+    let target = state
+        .ssh
+        .resolve_path(&state.store, &cfg.id, &params, path, write)
+        .await?;
+    enforce(file_policy(&state.guard, &target, write), true)?;
+    Ok(target)
+}
+
+fn file_params(
+    state: &AppState,
+    cfg: &LoadedServer,
+    target: &PathBinding,
+    write: bool,
+    approved: bool,
+) -> ConnParams {
+    let bound = target.clone();
+    let mut params = guarded_params(state, cfg, move |guard, store, id| {
+        enforce(file_policy(guard, &bound, write), approved)?;
+        enforce_group(guard, store, id, approved)
+    });
+    params.target = Some(target.clone());
+    params
+}
+
+async fn approved_read(
+    state: &AppState,
+    cfg: &LoadedServer,
+    path: &str,
+) -> ToolResult<(PathBinding, ConnParams)> {
+    let target = resolve_target(state, cfg, path, false).await?;
+    let approve = matches!(
+        file_policy(&state.guard, &target, false),
+        Decision::NeedsApproval(_)
+    ) || state
+        .guard
+        .server_requires_approval(&state.store, &cfg.id)?;
+    if approve {
+        request_approval(
+            state,
+            cfg,
+            &format!("读取 {path} → {}", target.canonical),
+            "file_read",
+            ApprovalPreview::default(),
+        )
+        .await?;
+    }
+    let p = file_params(state, cfg, &target, false, approve);
+    Ok((target, p))
+}
+
+/// 比较脱敏后的完整文本，仅保留发生变化的连续区段。预算在脱敏以后生效。
+fn changed_lines(old: &str, new: &str) -> (String, bool) {
+    let head: usize = old
+        .split_inclusive('\n')
+        .zip(new.split_inclusive('\n'))
+        .take_while(|(a, b)| a == b)
+        .map(|(line, _)| line.len())
+        .sum();
+    let (old, new) = (&old[head..], &new[head..]);
+    let tail: usize = old
+        .split_inclusive('\n')
+        .rev()
+        .zip(new.split_inclusive('\n').rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(line, _)| line.len())
+        .sum();
+    let mut text = String::new();
+    let mut remaining = APPROVAL_DETAIL_MAX;
+    for (sign, changed) in [
+        ("-", &old[..old.len() - tail]),
+        ("+", &new[..new.len() - tail]),
+    ] {
+        for line in changed.split_inclusive('\n') {
+            let line = line.trim_end_matches('\n');
+            let width = line.chars().count() + 3;
+            if width > remaining {
+                let fragment = format!("{sign} {}", truncate(line, remaining.saturating_sub(2)));
+                text.push_str(&truncate(&fragment, remaining));
+                return (text, true);
+            }
+            text.push_str(sign);
+            text.push(' ');
+            text.push_str(line);
+            text.push('\n');
+            remaining -= width;
         }
-        Decision::NeedsApproval(reason) => {
-            let summary = format!("读取 {path}（{reason}）");
-            request_approval(state, cfg, &summary, "read_env").await
+    }
+    if text.is_empty() {
+        return ("脱敏后内容一致".into(), false);
+    }
+    (text, false)
+}
+
+fn file_preview(
+    state: &AppState,
+    cfg: &LoadedServer,
+    target: &PathBinding,
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+) -> ApprovalPreview {
+    let (changes, truncated) = match (
+        old.and_then(|s| std::str::from_utf8(s).ok()),
+        new.and_then(|s| std::str::from_utf8(s).ok()),
+    ) {
+        (Some(a), Some(b)) if !a.contains('\0') && !b.contains('\0') => {
+            changed_lines(&display_text(state, a), &display_text(state, b))
         }
-        Decision::Allow => Ok(()),
+        _ if target.file_type.is_some_and(|kind| !kind.is_file()) => (
+            "仅显示文件信息（远端目标未确认为普通文件，已跳过内容预览）".into(),
+            true,
+        ),
+        _ => (
+            "仅显示文件信息（内容受保护、不可读、过大或为二进制）".into(),
+            true,
+        ),
+    };
+    ApprovalPreview {
+        targets: vec![format!(
+            "{} · {}:{} · {}",
+            cfg.name, cfg.host, cfg.port, target.canonical
+        )],
+        changes: Some(changes),
+        truncated,
     }
 }
 
-/// AI 写入远端路径的完整判定：原路径与解析后的真实路径都必须过禁写名单。
-/// 未被拦截时统一返回「需人工审批」，由调用方走审批流。
-async fn evaluate_remote_write(state: &AppState, cfg: &ServerConfig, path: &str) -> Decision {
-    if let Decision::Blocked(reason) = state.guard.evaluate_write_path(path) {
-        return Decision::Blocked(reason);
+async fn approval_original(
+    state: &AppState,
+    cfg: &LoadedServer,
+    target: &PathBinding,
+) -> Option<Vec<u8>> {
+    match target.file_type {
+        None => return Some(Vec::new()),
+        Some(kind) if !kind.is_file() => return None,
+        _ => {}
     }
-    let real = resolve_remote_path(state, cfg, path).await;
-    if real != path {
-        if let Decision::Blocked(reason) = state.guard.evaluate_write_path(&real) {
-            return Decision::Blocked(format!("{reason}（解析后真实路径：{real}）"));
+    if !matches!(file_policy(&state.guard, target, false), Decision::Allow) {
+        return None;
+    }
+    let p = file_params(state, cfg, target, false, false);
+    let (bytes, _, truncated) = state
+        .ssh
+        .sftp_read_file(
+            &state.store,
+            &cfg.id,
+            &p,
+            &target.canonical,
+            AI_WRITE_FILE_CAP as u64,
+        )
+        .await
+        .ok()?;
+    (!truncated).then_some(bytes)
+}
+
+async fn verify_preview_content(
+    state: &AppState,
+    cfg: &LoadedServer,
+    p: &ConnParams,
+    target: &PathBinding,
+    shown: Option<&[u8]>,
+) -> ToolResult<()> {
+    if let Some(shown) = shown.filter(|_| target.file_type.is_some()) {
+        let (current, _, clipped) = state
+            .ssh
+            .sftp_read_file(
+                &state.store,
+                &cfg.id,
+                p,
+                &target.canonical,
+                AI_WRITE_FILE_CAP as u64,
+            )
+            .await?;
+        if clipped || current != shown {
+            return Err(ToolError::rejected("文件内容自审批预览后已变化，请重新提交"));
         }
     }
-    Decision::NeedsApproval("AI 文件写入需人工审批".to_string())
+    Ok(())
 }
 
 /// 读取远程文件（source = "manual" 或 "ai"）。
@@ -650,27 +867,33 @@ pub async fn remote_read_file(
     server_ref: &str,
     path: &str,
     source: &str,
-) -> Result<(String, u64, bool), String> {
+) -> ToolResult<(String, u64, bool)> {
     let cfg = load_server_config(state, server_ref)?;
-    if source == "ai" {
-        ai_gate(state, &cfg, shared::action::MCP_READ_FILE, path)?;
-        let decision = evaluate_remote_read(state, &cfg, path).await;
-        ensure_read_approved(state, &cfg, shared::action::MCP_READ_FILE, path, decision).await?;
-    }
+    let (path, params) = if source == "ai" {
+        let (target, params) = approved_read(state, &cfg, path).await?;
+        (target.canonical, params)
+    } else {
+        (path.to_owned(), conn_params(&cfg))
+    };
+    let path = path.as_str();
     let res = state
         .ssh
         .sftp_read_file(
             &state.store,
             &cfg.id,
-            &conn_params(&cfg),
+            &params,
             path,
-            if source == "ai" { AI_READ_FILE_CAP } else { AI_READ_FILE_CAP * 4 },
+            if source == "ai" {
+                AI_READ_FILE_CAP
+            } else {
+                AI_READ_FILE_CAP * 4
+            },
         )
         .await;
     match res {
         Ok((data, full, truncated)) => {
             let content = if source == "ai" {
-                state.guard.sanitize(&String::from_utf8_lossy(&data))
+                display_text(state, &String::from_utf8_lossy(&data))
             } else {
                 String::from_utf8_lossy(&data).to_string()
             };
@@ -685,7 +908,14 @@ pub async fn remote_read_file(
             Ok((content, full, truncated))
         }
         Err(e) => {
-            audit(state, source, Some(&cfg.id), shared::action::MCP_READ_FILE, path, &truncate(&e, 200));
+            audit(
+                state,
+                source,
+                Some(&cfg.id),
+                shared::action::MCP_READ_FILE,
+                path,
+                e.message(),
+            );
             Err(e)
         }
     }
@@ -698,59 +928,76 @@ pub async fn remote_write_file(
     path: &str,
     content: &str,
     source: &str,
-) -> Result<u64, String> {
+) -> ToolResult<u64> {
     let cfg = load_server_config(state, server_ref)?;
-    if state.guard.is_readonly() {
-        audit(state, "ai", Some(&cfg.id), shared::action::MCP_WRITE_FILE, path, "blocked:readonly");
-        return Err("只读模式已开启：AI 不得写入文件".into());
-    }
-    if content.len() > AI_WRITE_FILE_CAP {
-        return Err(format!("内容超过 {}MB 上限", AI_WRITE_FILE_CAP / 1024 / 1024));
-    }
     if source == "ai" {
         ai_gate(state, &cfg, shared::action::MCP_WRITE_FILE, path)?;
-        match evaluate_remote_write(state, &cfg, path).await {
-            Decision::Blocked(reason) => {
-                audit(state, source, Some(&cfg.id), shared::action::MCP_WRITE_FILE, path, "blocked");
-                return Err(format!("已拦截：{reason}"));
-            }
-            Decision::NeedsApproval(_) => {
-                wait_file_approval(
-                    state,
-                    &cfg,
-                    &format!("写入文件 {path}（{} 字节）", content.len()),
-                )
-                .await?;
-            }
-            Decision::Allow => {}
-        }
     }
-    // 写前自动备份：原文件存在且 ≤1MB 时保存一份，供 restore_file 回滚
+    if state.guard.is_readonly() {
+        audit(state, "ai", Some(&cfg.id), shared::action::MCP_WRITE_FILE, path, "blocked:readonly");
+        return Err(ToolError::rejected("只读模式已开启：AI 不得写入文件"));
+    }
+    if content.len() > AI_WRITE_FILE_CAP {
+        return Err(format!("内容超过 {}MB 上限", AI_WRITE_FILE_CAP / 1024 / 1024).into());
+    }
     let mut backup_note = String::new();
-    if source == "ai" {
-        if let Ok((orig, orig_size, false)) = state
-            .ssh
-            .sftp_read_file(&state.store, &cfg.id, &conn_params(&cfg), path, 1024 * 1024)
-            .await
-        {
-            if orig_size <= 1024 * 1024 {
-                // 备份内容含远程配置原文，可能带口令/令牌：用保险库 DEK 加密后落盘
-                match state.vault.dek() {
-                    Ok(dek) => {
-                        if let Ok(meta) =
-                            crate::fbackups::save_encrypted(&state.dir, &dek, &cfg.id, path, &orig)
-                        {
-                            backup_note = format!(" backup={}", meta.id);
-                        }
-                    }
-                    Err(e) => eprintln!("写前备份跳过（保险库不可用）: {e}"),
+    let (path, params) = if source == "ai" {
+        let target = resolve_target(state, &cfg, path, true).await?;
+        let original = approval_original(state, &cfg, &target).await;
+        let preview = file_preview(
+            state,
+            &cfg,
+            &target,
+            original.as_deref(),
+            Some(content.as_bytes()),
+        );
+        let summary = format!(
+            "写入文件 {path} → {}（{} 字节）",
+            target.canonical,
+            content.len()
+        );
+        request_approval(state, &cfg, &summary, "file_write", preview).await?;
+        let params = file_params(state, &cfg, &target, true, true);
+        // 在相同已验证目标上读取写前版本；若预览过的正文发生变化，需要重新审批。
+        if target.file_type.is_some_and(|kind| kind.is_file()) {
+            let before = state
+                .ssh
+                .sftp_read_file(
+                    &state.store,
+                    &cfg.id,
+                    &params,
+                    &target.canonical,
+                    AI_WRITE_FILE_CAP as u64,
+                )
+                .await;
+            let backup = match (before, original) {
+                (Err(error), Some(_)) => return Err(error),
+                (Ok((data, _, clipped)), Some(shown)) if clipped || data != shown => {
+                    return Err(ToolError::rejected("文件内容自审批预览后已变化，请重新提交"));
                 }
+                (Ok((data, _, false)), _) => Some(data),
+                _ => None,
+            };
+            if let Some(data) = backup {
+                let dek = state.vault.dek().map_err(|e| ToolError::rejected(e.to_string()))?;
+                let meta = crate::fbackups::save_encrypted(
+                    &state.dir,
+                    &dek,
+                    &cfg.id,
+                    &target.canonical,
+                    &data,
+                )?;
+                backup_note = format!(" backup={}", meta.id);
             }
         }
-    }
+        (target.canonical, params)
+    } else {
+        (path.to_owned(), conn_params(&cfg))
+    };
+    let path = path.as_str();
     let res = state
         .ssh
-        .sftp_write_file(&state.store, &cfg.id, &conn_params(&cfg), path, content.as_bytes())
+        .sftp_write_file(&state.store, &cfg.id, &params, path, content.as_bytes())
         .await;
     match &res {
         Ok(n) => audit(
@@ -767,7 +1014,7 @@ pub async fn remote_write_file(
             Some(&cfg.id),
             shared::action::MCP_WRITE_FILE,
             path,
-            &truncate(e, 200),
+            e.message(),
         ),
     }
     res
@@ -800,10 +1047,10 @@ pub async fn sftp_upload_manual(
             Some(&cfg.id),
             "sftp_upload",
             &format!("{local_path} → {remote_path}"),
-            &truncate(e, 200),
+            e.message(),
         ),
     }
-    res
+    res.map_err(Into::into)
 }
 
 /// 界面：下载远程文件到本地。
@@ -840,48 +1087,19 @@ pub async fn sftp_download_manual(
             Some(&cfg.id),
             "sftp_download",
             &format!("{remote_path} → {save_path}"),
-            &truncate(e, 200),
+            e.message(),
         ),
     }
-    res
+    res.map_err(Into::into)
 }
 
 // ---------- R2：AI 文件能力（上传/下载/追加/回滚） ----------
 
-/// 本地（ServerDesk 所在机器）读取防护：防止 AI 把本机敏感文件推到服务器。
-/// 本地（ServerDesk 所在机器）读取防护：防止 AI 把本机敏感文件推到服务器。
-/// `.env` 家族转人工审批；私钥等敏感路径仍硬拒。
-async fn gate_local_read(
-    state: &AppState,
-    cfg: &ServerConfig,
-    action: &str,
-    local_path: &str,
-) -> Result<(), String> {
-    ai_gate(state, cfg, action, local_path)?;
-    let decision = state.guard.evaluate_read_path(local_path);
-    match decision {
-        Decision::Blocked(reason) => {
-            audit(state, "ai", Some(&cfg.id), action, local_path, "blocked:local_read");
-            Err(format!("已拦截：{reason}（本地路径）"))
-        }
-        Decision::NeedsApproval(reason) => {
-            let summary = format!("上传本地文件 {local_path}（{reason}）");
-            request_approval(state, cfg, &summary, "read_env").await
-        }
-        Decision::Allow => Ok(()),
-    }
-}
-
-/// AI 写远端路径的前置校验：解析真实路径后判定；被拦截即 Err，其余交给调用方的审批流。
-async fn remote_write_rules(state: &AppState, cfg: &ServerConfig, action: &str, path: &str) -> Result<(), String> {
-    match evaluate_remote_write(state, cfg, path).await {
-        Decision::Blocked(reason) => {
-            audit(state, "ai", Some(&cfg.id), action, path, "blocked");
-            Err(format!("已拦截：{reason}"))
-        }
-        Decision::NeedsApproval(_) => Ok(()),
-        Decision::Allow => Ok(()),
-    }
+/// 只接受能确认的本地路径；远端路径使用 SFTP 协议解析，避免误用宿主系统规则。
+async fn local_source(path: &str) -> Result<std::path::PathBuf, String> {
+    tokio::fs::canonicalize(path)
+        .await
+        .map_err(|_| "本地源文件不存在或无法解析".into())
 }
 
 /// AI 上传本地文件到服务器（本地与远端双重防护 + 审批）。
@@ -890,26 +1108,98 @@ pub async fn ai_upload_file(
     server_ref: &str,
     local_path: &str,
     remote_path: &str,
-) -> Result<u64, String> {
+) -> ToolResult<u64> {
     let cfg = load_server_config(state, server_ref)?;
+    ai_gate(state, &cfg, shared::action::MCP_UPLOAD_FILE, local_path)?;
     if state.guard.is_readonly() {
         audit(state, "ai", Some(&cfg.id), shared::action::MCP_UPLOAD_FILE, local_path, "blocked:readonly");
-        return Err("只读模式已开启：AI 不得上传文件".into());
+        return Err(ToolError::rejected("只读模式已开启：AI 不得上传文件"));
     }
-    gate_local_read(state, &cfg, shared::action::MCP_UPLOAD_FILE, local_path).await?;
-    remote_write_rules(state, &cfg, shared::action::MCP_UPLOAD_FILE, remote_path).await?;
-    let summary = format!(
-        "上传文件 {} → {}:{}",
-        local_path, cfg.host, remote_path
+    let local = local_source(local_path).await?;
+    let canonical = local.to_str().ok_or("本地路径无法验证")?;
+    let read_allowed = |path| state.guard.evaluate_read_path(path);
+    enforce(read_allowed(local_path), true)?;
+    enforce(read_allowed(canonical), true)?;
+    let target = resolve_target(state, &cfg, remote_path, true).await?;
+    let mut file = tokio::fs::File::open(&local)
+        .await
+        .map_err(|_| "无法打开本地源文件")?;
+    let meta = file.metadata().await.map_err(|_| "无法确认本地文件大小")?;
+    if !meta.is_file() || meta.len() > 512 * 1024 * 1024 {
+        return Err("上传仅支持 512MB 以内的普通文件".into());
+    }
+    use tokio::io::AsyncReadExt;
+    let mut data = Vec::new();
+    let can_preview = meta.len() <= AI_WRITE_FILE_CAP as u64
+        && [local_path, canonical]
+            .iter()
+            .all(|path| matches!(read_allowed(path), Decision::Allow));
+    if can_preview {
+        (&mut file)
+            .take(AI_WRITE_FILE_CAP as u64 + 1)
+            .read_to_end(&mut data)
+            .await
+            .map_err(|_| "读取本地文件失败")?;
+        if data.len() as u64 != meta.len() {
+            return Err(ToolError::rejected("本地文件已变化，请重新提交"));
+        }
+    }
+    let old = if can_preview {
+        approval_original(state, &cfg, &target).await
+    } else {
+        None
+    };
+    let preview = file_preview(
+        state,
+        &cfg,
+        &target,
+        old.as_deref(),
+        can_preview.then_some(data.as_slice()),
     );
-    wait_file_approval(state, &cfg, &summary).await?;
+    let summary = format!(
+        "上传本地文件 {canonical} → {}（{} 字节）",
+        target.canonical,
+        meta.len()
+    );
+    request_approval(state, &cfg, &summary, "file_upload", preview).await?;
+    let params = file_params(state, &cfg, &target, true, true);
+    params.check_access()?;
+    if local_source(local_path).await? != local {
+        return Err(ToolError::rejected("本地源路径已变化，请重新提交"));
+    }
+    enforce(read_allowed(local_path), true)?;
+    enforce(read_allowed(canonical), true)?;
+    if !can_preview {
+        file.take(meta.len() + 1)
+            .read_to_end(&mut data)
+            .await
+            .map_err(|_| "读取本地文件失败")?;
+        if data.len() as u64 != meta.len() {
+            return Err(ToolError::rejected("本地文件大小已变化，请重新提交"));
+        }
+    }
+    verify_preview_content(state, &cfg, &params, &target, old.as_deref()).await?;
     let res = state
         .ssh
-        .sftp_upload(&state.store, &cfg.id, &conn_params(&cfg), local_path, remote_path)
+        .sftp_write_file(&state.store, &cfg.id, &params, &target.canonical, &data)
         .await;
     match &res {
-        Ok(n) => audit(state, "ai", Some(&cfg.id), shared::action::MCP_UPLOAD_FILE, &format!("{local_path} → {remote_path}"), &format!("bytes={n}")),
-        Err(e) => audit(state, "ai", Some(&cfg.id), shared::action::MCP_UPLOAD_FILE, &format!("{local_path} → {remote_path}"), &truncate(e, 200)),
+        Ok(n) => audit(
+            state,
+            "ai",
+            Some(&cfg.id),
+            shared::action::MCP_UPLOAD_FILE,
+            &format!("{local_path} → {remote_path}"),
+            &format!("bytes={n}"),
+        ),
+        Err(e) => audit(
+            state,
+            "ai",
+            Some(&cfg.id),
+            shared::action::MCP_UPLOAD_FILE,
+            &format!("{local_path} → {remote_path}"),
+            e.message(),
+        ),
     }
     res
 }
@@ -919,18 +1209,10 @@ pub async fn ai_download_file(
     state: &AppState,
     server_ref: &str,
     remote_path: &str,
-) -> Result<String, String> {
+) -> ToolResult<String> {
     let cfg = load_server_config(state, server_ref)?;
     ai_gate(state, &cfg, shared::action::MCP_DOWNLOAD_FILE, remote_path)?;
-    let decision = evaluate_remote_read(state, &cfg, remote_path).await;
-    ensure_read_approved(
-        state,
-        &cfg,
-        shared::action::MCP_DOWNLOAD_FILE,
-        remote_path,
-        decision,
-    )
-    .await?;
+    let (target, params) = approved_read(state, &cfg, remote_path).await?;
     let downloads = state.dir.join("ai_downloads");
     std::fs::create_dir_all(&downloads).map_err(|e| format!("创建下载目录失败: {e}"))?;
     let base = remote_path.rsplit('/').next().unwrap_or("download");
@@ -938,22 +1220,36 @@ pub async fn ai_download_file(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' })
         .collect();
-    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let save_path = downloads.join(format!("{ts}-{safe_base}"));
+    let id = uuid::Uuid::new_v4();
+    let save_path = downloads.join(format!("{id}-{}", truncate(&safe_base, 120)));
     let res = state
         .ssh
         .sftp_download(
             &state.store,
             &cfg.id,
-            &conn_params(&cfg),
-            remote_path,
+            &params,
+            &target.canonical,
             &save_path.display().to_string(),
             100 * 1024 * 1024,
         )
         .await;
     match &res {
-        Ok(n) => audit(state, "ai", Some(&cfg.id), shared::action::MCP_DOWNLOAD_FILE, remote_path, &format!("bytes={n} → {}", save_path.display())),
-        Err(e) => audit(state, "ai", Some(&cfg.id), shared::action::MCP_DOWNLOAD_FILE, remote_path, &truncate(e, 200)),
+        Ok(n) => audit(
+            state,
+            "ai",
+            Some(&cfg.id),
+            shared::action::MCP_DOWNLOAD_FILE,
+            remote_path,
+            &format!("bytes={n} → {}", save_path.display()),
+        ),
+        Err(e) => audit(
+            state,
+            "ai",
+            Some(&cfg.id),
+            shared::action::MCP_DOWNLOAD_FILE,
+            remote_path,
+            e.message(),
+        ),
     }
     res?;
     // 明文留存控制：下载目录里的旧文件到期即清理（配置文件里常带口令/令牌）
@@ -994,76 +1290,109 @@ pub async fn ai_append_file(
     server_ref: &str,
     path: &str,
     content: &str,
-) -> Result<u64, String> {
+) -> ToolResult<u64> {
     let cfg = load_server_config(state, server_ref)?;
     if state.guard.is_readonly() {
         audit(state, "ai", Some(&cfg.id), shared::action::MCP_APPEND_FILE, path, "blocked:readonly");
-        return Err("只读模式已开启：AI 不得追加文件".into());
+        return Err(ToolError::rejected("只读模式已开启：AI 不得追加文件"));
     }
     ai_gate(state, &cfg, shared::action::MCP_APPEND_FILE, path)?;
     if content.len() > 512 * 1024 {
         return Err("追加内容超过 512KB 上限".into());
     }
-    remote_write_rules(state, &cfg, shared::action::MCP_APPEND_FILE, path).await?;
-    // 只读取「是否以换行结尾」用于排版，不参与写回：真正的写入是远端 APPEND，
-    // 审批期间服务写入的新内容不会被整文件覆盖（原实现的丢失更新问题）。
+    let target = resolve_target(state, &cfg, path, true).await?;
+    if target.file_type.is_none() {
+        return Err("追加仅限已有文件".into());
+    }
+    let preview = file_preview(state, &cfg, &target, Some(b""), Some(content.as_bytes()));
+    let summary = format!("追加内容到 {}（{} 字节）", target.canonical, content.len());
+    request_approval(state, &cfg, &summary, "file_append", preview).await?;
+    let params = file_params(state, &cfg, &target, true, true);
     let existing = state
         .ssh
-        .sftp_read_file(&state.store, &cfg.id, &conn_params(&cfg), path, 1024 * 1024)
-        .await
-        .map_err(|_| "远程文件不存在或不可读：append 仅限已有文件，新建请用 write_file".to_string())?;
-    let needs_newline = !existing.0.is_empty() && !existing.0.ends_with(b"\n");
-    let mut payload = Vec::with_capacity(content.len() + if needs_newline { 1 } else { 0 });
-    if needs_newline {
+        .sftp_last_byte(&state.store, &cfg.id, &params, &target.canonical)
+        .await?;
+    let mut payload = Vec::with_capacity(content.len() + 1);
+    if existing.is_some_and(|byte| byte != b'\n') {
         payload.push(b'\n');
     }
     payload.extend_from_slice(content.as_bytes());
-    let summary = format!("追加内容到 {}（{} 字节）", path, payload.len());
-    wait_file_approval(state, &cfg, &summary).await?;
     let res = state
         .ssh
-        .sftp_append_file(&state.store, &cfg.id, &conn_params(&cfg), path, &payload)
+        .sftp_append_file(&state.store, &cfg.id, &params, &target.canonical, &payload)
         .await;
     match &res {
-        Ok(n) => audit(state, "ai", Some(&cfg.id), shared::action::MCP_APPEND_FILE, path, &format!("bytes={n}")),
-        Err(e) => audit(state, "ai", Some(&cfg.id), shared::action::MCP_APPEND_FILE, path, &truncate(e, 200)),
+        Ok(n) => audit(
+            state,
+            "ai",
+            Some(&cfg.id),
+            shared::action::MCP_APPEND_FILE,
+            path,
+            &format!("bytes={n}"),
+        ),
+        Err(e) => audit(
+            state,
+            "ai",
+            Some(&cfg.id),
+            shared::action::MCP_APPEND_FILE,
+            path,
+            e.message(),
+        ),
     }
     res
 }
 
-/// AI 回滚远程文件到某份写前备份（需审批；不做禁写名单拦截——回滚目标为人工批准过的原始状态）。
+/// 回滚经过加密保存的远端文件版本，按当前写入规则审批。
 pub async fn ai_restore_file(
     state: &AppState,
     server_ref: &str,
     backup_id: &str,
-) -> Result<u64, String> {
+) -> ToolResult<u64> {
     let cfg = load_server_config(state, server_ref)?;
     if state.guard.is_readonly() {
         audit(state, "ai", Some(&cfg.id), shared::action::MCP_RESTORE_FILE, backup_id, "blocked:readonly");
-        return Err("只读模式已开启：AI 不得回滚文件".into());
+        return Err(ToolError::rejected("只读模式已开启：AI 不得回滚文件"));
     }
     ai_gate(state, &cfg, shared::action::MCP_RESTORE_FILE, backup_id)?;
-    let dek = state.vault.dek().map_err(|e| e.to_string())?;
+    let dek = state.vault.dek().map_err(|e| ToolError::rejected(e.to_string()))?;
     let (meta, content) =
         crate::fbackups::load_encrypted(&state.dir, &dek, backup_id).map_err(|e| e.to_string())?;
     if meta.server_id != cfg.id {
-        return Err("备份不属于该服务器".into());
+        return Err(ToolError::rejected("备份不属于该服务器"));
     }
     // 回滚等价于一次覆盖写：必须同样过禁写名单，否则可借旧备份覆盖
     // sshd_config / authorized_keys / .bashrc 等受保护路径。
-    remote_write_rules(state, &cfg, shared::action::MCP_RESTORE_FILE, &meta.path).await?;
+    let target = resolve_target(state, &cfg, &meta.path, true).await?;
+    let old = approval_original(state, &cfg, &target).await;
+    let preview = file_preview(state, &cfg, &target, old.as_deref(), Some(&content));
     let summary = format!(
         "回滚文件 {} 至备份 {}（{} 字节，备份于 {}）",
-        meta.path, meta.id, meta.size, meta.ts
+        target.canonical, meta.id, meta.size, meta.ts
     );
-    wait_file_approval(state, &cfg, &summary).await?;
+    request_approval(state, &cfg, &summary, "file_restore", preview).await?;
+    let params = file_params(state, &cfg, &target, true, true);
+    verify_preview_content(state, &cfg, &params, &target, old.as_deref()).await?;
     let res = state
         .ssh
-        .sftp_write_file(&state.store, &cfg.id, &conn_params(&cfg), &meta.path, &content)
+        .sftp_write_file(&state.store, &cfg.id, &params, &target.canonical, &content)
         .await;
     match &res {
-        Ok(n) => audit(state, "ai", Some(&cfg.id), shared::action::MCP_RESTORE_FILE, &meta.path, &format!("backup={} bytes={n}", meta.id)),
-        Err(e) => audit(state, "ai", Some(&cfg.id), shared::action::MCP_RESTORE_FILE, &meta.path, &truncate(e, 200)),
+        Ok(n) => audit(
+            state,
+            "ai",
+            Some(&cfg.id),
+            shared::action::MCP_RESTORE_FILE,
+            &meta.path,
+            &format!("backup={} bytes={n}", meta.id),
+        ),
+        Err(e) => audit(
+            state,
+            "ai",
+            Some(&cfg.id),
+            shared::action::MCP_RESTORE_FILE,
+            &meta.path,
+            e.message(),
+        ),
     }
     res
 }
@@ -1095,13 +1424,18 @@ pub fn resolve_batch_targets(
             if t.is_empty() || seen.contains(t) {
                 continue;
             }
-            match store.get(t)?.or_else(|| store.find_by_name(t).ok().flatten()) {
+            let resolved = match store.get(t)? {
+                Some(row) => Some(row),
+                None => store.find_by_name(t)?,
+            };
+            match resolved {
                 Some(r) => {
                     if seen.insert(r.id.clone()) {
                         rows.push(r);
                     }
                 }
-                None => missing.push(t.to_string()),
+                None if seen.insert(t.to_string()) => missing.push(t.to_string()),
+                None => {}
             }
         }
     }
@@ -1114,6 +1448,37 @@ pub fn resolve_batch_targets(
     Ok((rows, missing))
 }
 
+fn batch_preview(rows: &[ServerRow], missing: &[String]) -> ApprovalPreview {
+    let mut targets: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{} · {} · {}:{}{}",
+                r.name,
+                r.group_name.as_deref().unwrap_or("未分组"),
+                r.host,
+                r.port,
+                if r.allow_ai {
+                    ""
+                } else {
+                    "（已排除：未授权）"
+                }
+            )
+        })
+        .collect();
+    targets.extend(
+        missing
+            .iter()
+            .take(BATCH_MAX)
+            .map(|m| format!("{m}（已排除：未找到）")),
+    );
+    ApprovalPreview {
+        targets,
+        changes: None,
+        truncated: missing.len() > BATCH_MAX,
+    }
+}
+
 /// 批量执行：命令经 guard 一次判定/一次审批；并发 5 路；每台独立 allow_ai、脱敏、审计。
 pub async fn exec_batch(
     state: &Arc<AppState>,
@@ -1121,7 +1486,7 @@ pub async fn exec_batch(
     group: Option<&str>,
     command: &str,
     timeout_secs: u64,
-) -> Result<serde_json::Value, String> {
+) -> ToolResult<serde_json::Value> {
     let command = command.trim().to_string();
     if command.is_empty() {
         return Err("命令不能为空".into());
@@ -1130,6 +1495,7 @@ pub async fn exec_batch(
     let timeout = Duration::from_secs(timeout_secs.clamp(5, 120));
     let eligible_count = rows.iter().filter(|row| row.allow_ai).count();
     let batch_label = format!("批量 ×{eligible_count} 台");
+    let preview = batch_preview(&rows, &missing);
     let mut approved = false;
     if eligible_count > 0 {
 
@@ -1156,27 +1522,40 @@ pub async fn exec_batch(
             },
             None,
             &batch_label,
+            &preview,
         )
         .await;
         let decision = outcome.decision;
         match decision {
             Decision::Blocked(reason) => {
                 audit_named(state, "ai", None, &batch_label, shared::action::MCP_EXEC_BATCH, &command, &format!("blocked:{reason}"));
-                return Err(format!("已拦截：{reason}"));
+                return Err(ToolError::rejected(format!("已拦截：{reason}")));
             }
             Decision::NeedsApproval(reason) => {
                 let rx = pending.unwrap_or_else(|| {
-                    register_approval(state, "", &batch_label, &command, outcome.ai_note.as_ref()).1
+                    register_approval(
+                        state,
+                        "",
+                        &batch_label,
+                        &command,
+                        outcome.ai_note.as_ref(),
+                        preview.clone(),
+                    )
+                    .1
                 });
-                audit_named(state, "ai", None, &batch_label, shared::action::MCP_APPROVAL_REQUESTED, &command, &format!("batch:{reason}"));
-                let decided = tokio::time::timeout(
-                    Duration::from_secs(crate::guard::APPROVAL_TIMEOUT_SECS),
-                    rx,
-                )
-                .await;
-                if !matches!(decided, Ok(Ok(true))) {
-                    audit_named(state, "ai", None, &batch_label, shared::action::MCP_EXEC_BATCH, &command, "approval_denied_or_timeout");
-                    return Err("审批被拒绝或已超时（120 秒），批量命令未执行".into());
+                audit_named(
+                    state,
+                    "ai",
+                    None,
+                    &batch_label,
+                    shared::action::MCP_APPROVAL_REQUESTED,
+                    &command,
+                    &format!("batch:{reason}"),
+                );
+                if let Err(error) = await_approval(rx).await {
+                    audit_named(state, "ai", None, &batch_label, shared::action::MCP_EXEC_BATCH,
+                        &command, error.status(false));
+                    return Err(error);
                 }
                 approved = true;
                 audit_named(state, "ai", None, &batch_label, shared::action::MCP_APPROVAL_GRANTED, &command, "batch");
@@ -1188,98 +1567,87 @@ pub async fn exec_batch(
     // 并发执行（信号量限流 5）
     let sem = Arc::new(tokio::sync::Semaphore::new(5));
     let batch_session = current_session();
+    let call = crate::ipc::current_call();
     let mut handles = Vec::new();
     for r in rows {
         let st = state.clone();
         let sem = sem.clone();
         let cmd = command.clone();
-        handles.push(tokio::spawn(with_session(batch_session.clone(), async move {
+        handles.push(tokio::spawn(crate::ipc::with_call(call.clone(), with_session(batch_session.clone(), async move {
             // 真·并发上限：拿到许可才发起远程操作，并持有到该台服务器执行结束。
             let _permit = match sem.acquire_owned().await {
                 Ok(p) => p,
                 Err(e) => {
                     return serde_json::json!({
-                        "serverId": r.id, "name": r.name, "host": r.host,
-                        "ok": false, "error": format!("并发许可获取失败: {e}"),
+                        "serverId": r.id, "name": display_text(&st, &r.name), "host": display_text(&st, &r.host),
+                        "ok": false, "status": "not_dispatched", "error": format!("并发许可获取失败: {e}"),
                     });
                 }
             };
             let mut entry = serde_json::json!({
-                "serverId": r.id, "name": r.name, "host": r.host,
+                "status": "not_dispatched",
+                "serverId": r.id, "name": display_text(&st, &r.name), "host": display_text(&st, &r.host),
             });
             if !r.allow_ai {
+                entry["status"] = serde_json::json!("rejected");
                 entry["ok"] = serde_json::json!(false);
                 entry["error"] = serde_json::json!("未开放 AI 操作（allowAi=false）");
                 audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, "blocked:not_allow_ai");
                 return entry;
             }
-            let current = st.store.get(&r.id).and_then(|row| {
-                let row = row.ok_or("服务器已移除，请重新提交")?;
-                if !row.allow_ai {
-                    return Err("该服务器的 AI 操作已关闭".into());
-                }
-                if row.updated_at != r.updated_at || row.host != r.host || row.port != r.port
-                    || row.username != r.username || row.secret_blob != r.secret_blob
-                {
-                    return Err("服务器配置已变化，请重新提交".into());
-                }
-                validate_ai_dispatch(&st, &cmd, &row.id, approved)?;
-                Ok(row)
-            });
-            let current = match current {
-                Ok(row) => row,
-                Err(reason) => {
+            let cfg = match load_server_config(&st, &r.id) {
+                Ok(cfg) if cfg.id == r.id && cfg.revision == asset_revision(&r) => cfg,
+                wrong => {
+                    let error = wrong.err().unwrap_or_else(|| ToolError::rejected("服务器配置已变化，请重新提交"));
+                    entry["status"] = serde_json::json!(error.status(false));
                     entry["ok"] = serde_json::json!(false);
-                    entry["error"] = serde_json::json!(reason);
-                    audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, "blocked:policy_changed");
+                    entry["error"] = serde_json::json!(display_text(&st, error.message()));
+                    audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, error.status(false));
                     return entry;
                 }
             };
-            let params = match conn_params_from_row(&st.vault, &current) {
-                Ok(p) => p,
-                Err(e) => {
-                    entry["ok"] = serde_json::json!(false);
-                    entry["error"] = serde_json::json!(e);
-                    audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, "error:credential");
-                    return entry;
-                }
-            };
+            let params = command_params(&st, &cfg, &cmd, approved);
             let res = st.ssh.exec(&st.store, &r.id, &params, &cmd, timeout).await;
             match res {
                 Ok(x) => {
-                    let out = truncate(&st.guard.sanitize(&x.stdout), 4096);
-                    let errout = truncate(&st.guard.sanitize(&x.stderr), 2048);
-                    audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, &format!("exit={:?} bytes={}{}", x.exit_code, out.len(), if x.timed_out { " timed_out" } else { "" }));
+                    let stdout = display_text(&st, &x.stdout);
+                    let stderr = display_text(&st, &x.stderr);
+                    let truncated = x.truncated || stdout.chars().count() > 4096 || stderr.chars().count() > 2048;
+                    let out = truncate(&stdout, 4096);
+                    let errout = truncate(&stderr, 2048);
+                    audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, x.status);
                     // 读超时不等于执行成功：ok 为 false，但保留已收到的部分输出供排查
-                    entry["ok"] = serde_json::json!(!x.timed_out);
+                    entry["status"] = serde_json::json!(x.status);
+                    entry["ok"] = serde_json::json!(x.status == shared::CommandOutcome::Succeeded.as_str());
                     entry["timedOut"] = serde_json::json!(x.timed_out);
                     entry["exitCode"] = serde_json::json!(x.exit_code);
                     entry["stdout"] = serde_json::json!(out);
                     entry["stderr"] = serde_json::json!(errout);
-                    entry["truncated"] = serde_json::json!(x.truncated);
+                    entry["truncated"] = serde_json::json!(truncated);
                     if x.timed_out {
                         entry["error"] = serde_json::json!("读取输出超时：远端可能仍在执行，结果为部分输出");
                     }
                 }
                 Err(e) => {
-                    audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, &truncate(&e, crate::text::ERROR_MAX));
+                    entry["status"] = serde_json::json!(e.status(false));
+                    audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, e.status(false));
                     entry["ok"] = serde_json::json!(false);
-                    entry["error"] = serde_json::json!(truncate(&e, crate::text::ERROR_MAX));
+                    entry["error"] = serde_json::json!(truncate(&display_text(&st, e.message()), crate::text::ERROR_MAX));
                 }
             }
             entry
-        })));
+        }))));
     }
 
     let mut results = Vec::new();
     for h in handles {
         match h.await {
             Ok(v) => results.push(v),
-            Err(e) => results.push(serde_json::json!({ "ok": false, "error": format!("任务异常: {e}") })),
+            Err(e) => results.push(serde_json::json!({ "ok": false, "status": "unknown", "error": format!("任务异常: {e}") })),
         }
     }
     for m in &missing {
-        results.push(serde_json::json!({ "ok": false, "error": format!("找不到服务器「{m}」") }));
+        results.push(serde_json::json!({ "ok": false, "status": "not_dispatched", "error": format!("找不到服务器「{}」", display_text(state, m)) }));
     }
 
     let ok_count = results.iter().filter(|r| r["ok"] == serde_json::json!(true)).count();
@@ -1303,6 +1671,71 @@ mod r3_tests {
             allow_ai: true, created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(), sort_order: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn policy_and_human_denials_are_distinct_from_unfinished_calls() {
+        let policy = enforce(Decision::Blocked("安全策略".into()), false).unwrap_err();
+        assert_eq!(policy.status(false), "rejected");
+        assert_eq!(policy.status(true), "unknown");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(false).unwrap();
+        assert_eq!(await_approval(rx).await.unwrap_err().status(false), "rejected");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(tx);
+        assert_eq!(await_approval(rx).await.unwrap_err().status(false), "not_dispatched");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(true).unwrap();
+        assert!(await_approval(rx).await.is_ok());
+        assert_eq!(ToolError::from("连接失败").status(false), "not_dispatched");
+    }
+
+    #[test]
+    fn recheck_rejects_revocation_lock_and_same_timestamp_credential_change() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let guard = Guard::load(&store);
+        let vault = crate::vault::Vault::unlocked_for_test([7; 32]);
+        let mut server = row("one", "目标", Some("组一"));
+        let revision = asset_revision(&server);
+        store.insert(&server).unwrap();
+        guard.set_ai_enabled(&store, true).unwrap();
+        let check = || verify_access(&guard, &store, &vault, "one", &revision);
+        check().unwrap();
+        guard.set_ai_enabled(&store, false).unwrap();
+        assert!(check().is_err());
+        guard.set_ai_enabled(&store, true).unwrap();
+        server.allow_ai = false;
+        store.update(&server).unwrap();
+        assert!(check().is_err());
+        server.allow_ai = true;
+        store.update(&server).unwrap();
+        store.update_secret_blob("one", &[8; 8]).unwrap();
+        assert!(check().is_err());
+        store.update(&server).unwrap();
+        check().unwrap();
+        vault.lock();
+        assert!(check().is_err());
+    }
+
+    #[test]
+    fn batch_preview_distinguishes_groups_and_exclusions() {
+        let one = row("one", "同名", Some("生产"));
+        let mut two = row("two", "同名", Some("测试"));
+        two.allow_ai = false;
+        let preview = batch_preview(&[one, two], &["已移除".into()]);
+        assert!(preview.targets[0].contains("生产"));
+        assert!(preview.targets[1].contains("测试") && preview.targets[1].contains("已排除"));
+        assert!(preview.targets[2].contains("未找到"));
+    }
+
+    #[test]
+    fn diff_omits_unchanged_lines_and_marks_unicode_truncation() {
+        assert_eq!(
+            changed_lines("共同\n旧\n结尾\n", "共同\n新\n结尾\n"),
+            ("- 旧\n+ 新\n".into(), false)
+        );
+        let (text, truncated) = changed_lines("", &"变".repeat(8 * APPROVAL_DETAIL_MAX));
+        assert!(truncated && text.chars().count() <= APPROVAL_DETAIL_MAX);
     }
 
     #[test]

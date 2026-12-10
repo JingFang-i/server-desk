@@ -17,6 +17,15 @@ pub struct ApprovalReview {
     pub cached: bool,
 }
 
+/// 审批中心专用的脱敏预览；通知只使用简短摘要。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalPreview {
+    pub targets: Vec<String>,
+    pub changes: Option<String>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingApproval {
@@ -24,11 +33,27 @@ pub struct PendingApproval {
     pub server_id: String,
     pub server_name: String,
     pub command: String,
+    pub preview: ApprovalPreview,
     /// AI 审查意见（R8.4）：审查层给出的理由/降级说明，审批卡直接展示。
     /// 静态规则触发且审查未介入时为 None——不占位、不误导。
     pub ai_note: Option<ApprovalReview>,
     pub created_at: String,
     pub expires_at: String,
+}
+
+impl PendingApproval {
+    pub fn notification_summary(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            server_id: self.server_id.clone(),
+            server_name: self.server_name.clone(),
+            command: crate::text::summary(&self.command, crate::text::SUMMARY_MAX),
+            preview: ApprovalPreview::default(),
+            ai_note: None,
+            created_at: self.created_at.clone(),
+            expires_at: self.expires_at.clone(),
+        }
+    }
 }
 
 struct Entry {
@@ -44,29 +69,32 @@ pub struct Approvals {
 
 impl Approvals {
     /// 登记一条待审批操作；调用方持有 rx 等待决定。
-    pub fn create(
+    pub fn create_with_preview(
         &self,
         server_id: &str,
         server_name: &str,
         command: &str,
         ai_note: Option<&ApprovalReview>,
         tx: oneshot::Sender<bool>,
+        preview: ApprovalPreview,
     ) -> PendingApproval {
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
+        let ttl = crate::ipc::remaining_budget().unwrap_or(APPROVAL_TTL).min(APPROVAL_TTL);
         let pending = PendingApproval {
             id: id.clone(),
             server_id: server_id.to_string(),
             server_name: server_name.to_string(),
             command: command.to_string(),
+            preview,
             ai_note: ai_note.cloned(),
             created_at: now.to_rfc3339(),
-            expires_at: (now + chrono::Duration::seconds(APPROVAL_TTL.as_secs() as i64)).to_rfc3339(),
+            expires_at: (now + chrono::Duration::milliseconds(ttl.as_millis() as i64)).to_rfc3339(),
         };
         let entry = Entry {
             pending: pending.clone(),
             tx,
-            deadline: Instant::now() + APPROVAL_TTL,
+            deadline: Instant::now() + ttl,
         };
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).insert(id, entry);
         pending
@@ -75,7 +103,7 @@ impl Approvals {
     /// 审批可能已被处理，只有有效待审批项才更新意见。
     pub fn set_ai_note(&self, id: &str, note: Option<ApprovalReview>) -> bool {
         let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = entries.get_mut(id).filter(|e| e.deadline > Instant::now()) else {
+        let Some(entry) = entries.get_mut(id).filter(|e| !e.tx.is_closed() && e.deadline > Instant::now()) else {
             return false;
         };
         entry.pending.ai_note = note;
@@ -93,16 +121,8 @@ impl Approvals {
     /// 当前待审批列表（惰性清理过期项：丢弃 tx → 等待方按拒绝处理）。
     pub fn pending(&self) -> Vec<PendingApproval> {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let expired: Vec<String> = map
-            .iter()
-            .filter(|(_, e)| e.deadline <= Instant::now())
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in expired {
-            if let Some(e) = map.remove(&k) {
-                let _ = e.tx.send(false);
-            }
-        }
+        let now = Instant::now();
+        map.retain(|_, e| !e.tx.is_closed() && e.deadline > now);
         let mut list: Vec<PendingApproval> =
             map.values().map(|e| e.pending.clone()).collect();
         list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -116,7 +136,9 @@ fn review_note_updates_pending_entry_only() {
     let approvals = Approvals::default();
     let (tx, mut rx) = oneshot::channel();
     let waiting = ApprovalReview { verdict: "pending", risk: None, reason: String::new(), cached: false };
-    let pending = approvals.create("server", "服务器", "uptime", Some(&waiting), tx);
+    let pending = approvals.create_with_preview(
+        "server", "服务器", "uptime", Some(&waiting), tx, ApprovalPreview::default(),
+    );
     assert_eq!(approvals.pending()[0].ai_note.as_ref().unwrap().verdict, "pending");
     assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     let note = ApprovalReview {
@@ -130,4 +152,22 @@ fn review_note_updates_pending_entry_only() {
     assert!(approvals.decide(&pending.id, true));
     assert_eq!(rx.try_recv(), Ok(true));
     assert!(!approvals.set_ai_note(&pending.id, Some(note)));
+}
+
+#[test]
+fn notification_omits_details_reserved_for_approval_center() {
+    let approvals = Approvals::default();
+    let (tx, _rx) = oneshot::channel();
+    let preview = ApprovalPreview {
+        targets: vec!["仅审批中心可见的目标".into()],
+        changes: Some("差异正文".into()),
+        truncated: true,
+    };
+    let command = "多行命令\n".repeat(50);
+    let item = approvals.create_with_preview("test", "测试资产", &command, None, tx, preview);
+    let summary = item.notification_summary();
+    assert_eq!(summary.command.chars().count(), crate::text::SUMMARY_MAX);
+    assert!(!summary.command.contains('\n'));
+    assert!(summary.preview.targets.is_empty() && summary.preview.changes.is_none());
+    assert_eq!(approvals.pending()[0].preview.changes.as_deref(), Some("差异正文"));
 }

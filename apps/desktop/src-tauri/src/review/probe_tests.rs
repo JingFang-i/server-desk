@@ -4,6 +4,116 @@ use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+#[tokio::test]
+async fn concurrent_equivalent_reviews_share_only_valid_cacheable_results() {
+    for (ttl, risk, expected_calls) in [(60, "low", 1), (0, "low", 2), (60, "high", 2)] {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let reviewer = Reviewer::load(&store);
+        let rate = crate::guard::AiRate::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let ttl = Duration::from_secs(ttl);
+        let key = [1; 32];
+        let attempt = || async {
+            let _admission = reviewer.permit_for(key, !ttl.is_zero()).await;
+            if let Some(hit) = reviewer.after_permit(&key, ttl, &rate).unwrap() {
+                return hit;
+            }
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            let result = verdict::parse(&json!({
+                "verdict": "allow", "risk": risk, "reason": "只读", "categories": []
+            }).to_string());
+            reviewer.record_model_result(key, ttl, &result);
+            result.unwrap()
+        };
+        let (first, second) = tokio::join!(attempt(), attempt());
+        assert_eq!(calls.into_inner(), expected_calls);
+        assert_eq!(usize::from(first.cached) + usize::from(second.cached), 2 - expected_calls);
+        assert_eq!(reviewer.in_flight.lock().unwrap().len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_leader_wakes_followers_and_other_keys_run_concurrently() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let reviewer = Arc::new(Reviewer::load(&store));
+    let key = [5; 32];
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let leader = {
+        let reviewer = reviewer.clone();
+        tokio::spawn(async move {
+            let _admission = reviewer.permit_for(key, true).await;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        })
+    };
+    ready.await.unwrap();
+    let follower = reviewer.permit_for(key, true);
+    tokio::pin!(follower);
+    tokio::select! {
+        biased;
+        _ = &mut follower => panic!("同一 Key 的请求应等待首个审查"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(reviewer.sem.available_permits(), REVIEW_CONCURRENCY - 1);
+    let other = tokio::time::timeout(Duration::from_secs(1), reviewer.permit_for([6; 32], true)).await.unwrap();
+    assert_eq!(reviewer.in_flight.lock().unwrap().len(), 2);
+    leader.abort();
+    assert!(leader.await.unwrap_err().is_cancelled());
+    let next = tokio::time::timeout(Duration::from_secs(1), follower).await.unwrap();
+    drop((next, other));
+    assert!(reviewer.in_flight.lock().unwrap().is_empty());
+    assert_eq!(reviewer.sem.available_permits(), REVIEW_CONCURRENCY);
+}
+
+#[tokio::test]
+async fn replacing_draft_key_keeps_saved_key_out_of_samples_and_settings() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let vault = crate::vault::Vault::unlocked_for_test([9; 32]);
+    let guard = crate::guard::Guard::load(&store);
+    let reviewer = Reviewer::load(&store);
+    let cfg = ReviewConfig {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        ..ReviewConfig::default()
+    };
+    let saved = "fixture-key-old";
+    let replacement = "fixture-key-new";
+    reviewer.set_config(&store, &vault, cfg.clone(), KeyUpdate::Replace(saved)).unwrap();
+    let sample = format!("echo {saved}");
+    let result = reviewer.test_draft(&store, &vault, &guard, cfg.clone(), KeyUpdate::Replace(replacement), Some(&sample)).await.unwrap();
+    assert_eq!(result.ai_verdict, "skipped");
+    assert_eq!(result.final_verdict, "approval");
+    assert!(!result.response_received);
+    let mut exposed = cfg;
+    exposed.system_prompt = saved.into();
+    assert!(reviewer.set_config(&store, &vault, exposed.clone(), KeyUpdate::Replace(replacement)).is_err());
+    let info = ReviewInfo::of(&store, &vault, &exposed, None);
+    assert!(!info.system_prompt.contains(saved));
+    vault.lock();
+    let info = ReviewInfo::of(&store, &vault, &exposed, None);
+    assert!(info.key_unreadable && info.load_error.is_none() && info.system_prompt.is_empty());
+}
+
+#[test]
+fn corrupt_key_preserves_the_configured_failure_policy_in_settings() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let vault = crate::vault::Vault::unlocked_for_test([9; 32]);
+    let cfg = ReviewConfig {
+        enabled: true,
+        base_url: "https://review.example.invalid/v1".into(),
+        model: "fixture".into(),
+        failure_policy: config::FailurePolicy::Allow,
+        ..ReviewConfig::default()
+    };
+    store.set_meta(config::META_CONFIG, &serde_json::to_string(&cfg).unwrap()).unwrap();
+    store.set_meta(config::META_KEY_BLOB, "invalid").unwrap();
+    let info = Reviewer::load(&store).info(&store, &vault);
+    assert!(info.enabled && info.key_unreadable && info.load_error.is_none());
+    assert_eq!(info.failure_policy, config::FailurePolicy::Allow);
+    assert!(info.base_url.is_empty());
+}
+
 /// 接收一条审查请求，返回指定的模拟响应，同时保留请求供断言。
 async fn mock_provider(
     response: serde_json::Value,
@@ -213,7 +323,7 @@ async fn smoke_local_review_provider() {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(u64::from(cfg.timeout_ms));
         let ai = reviewer
-            .call_model(&guard, &cfg, None, &payload, deadline)
+            .call_model((&store, &vault, &guard), &cfg, None, &payload, deadline)
             .await
             .map_err(|(reason, _)| reason);
         let final_decision = verdict::merge(&static_decision, &ai, &cfg);

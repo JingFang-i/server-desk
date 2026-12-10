@@ -2,10 +2,9 @@
 //! 每个工具都是**固定安全命令模板**（参数仅经 sh_quote 注入），不走自由命令黑名单，
 //! 但保留：allow_ai 闸门 → 文件路径泄露防护（READ_PATH_DENY）→ 执行 → 输出脱敏 → 审计。
 
-use crate::ops::{ai_gate, audit, conn_params, load_server_config};
-use crate::state::AppState;
+use crate::ops::{load_server_config, resolve_target, run_fixed_template, run_template};
 use crate::ssh::ExecResult;
-use std::time::Duration;
+use crate::state::AppState;
 
 /// POSIX 安全引用：单引号包裹，内部单引号转义。
 pub fn sh_quote(s: &str) -> String {
@@ -14,8 +13,15 @@ pub fn sh_quote(s: &str) -> String {
 
 // ---------- 命令模板（纯函数，可单测） ----------
 
+const LIST_FILES_LINES: usize = 200;
+
 pub fn build_list_files_cmd(path: &str) -> String {
-    format!("ls -lah {} 2>&1 | head -200", sh_quote(path))
+    // 末行传递 ls 的退出码。远端只发送展示行和一行截断标记，仍能报告 ls 的错误。
+    format!(
+        r#"{{ ls -lah {}; printf '%s\n' "$?"; }} | awk 'NR != 1 && NR <= {} {{ print prev }} {{ prev = $0 }} END {{ exit (prev ~ /^[0-9]+$/ ? prev : 1) }}'"#,
+        sh_quote(path),
+        LIST_FILES_LINES + 2,
+    )
 }
 
 pub fn build_tail_log_cmd(path: &str, lines: u32) -> String {
@@ -34,7 +40,7 @@ pub fn build_log_search_cmd(
     let context = context.clamp(0, 5);
     let flag = if ignore_case { " -i" } else { "" };
     format!(
-        "grep -n{} -m {} -C {} -e {} {} 2>&1 | head -600",
+        r#"grep -n{} -m {} -C {} -e {} {} || {{ rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; }}"#,
         flag,
         max_matches,
         context,
@@ -44,109 +50,65 @@ pub fn build_log_search_cmd(
 }
 
 pub fn build_list_services_cmd() -> String {
-    "systemctl list-units --type=service --all --no-pager --plain 2>&1 | head -150 || service --status-all 2>&1 | head -100".to_string()
+    "systemctl list-units --type=service --all --no-pager --plain 2>/dev/null || service --status-all".to_string()
 }
 
 pub fn build_port_check_cmd(port: u16) -> String {
     format!(
-        "(ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null) | grep -E '[:.]{0}\\b' || echo 'no listener on port {0}'",
-        port
+        r#"listeners=$(ss -tlnp 2>/dev/null || netstat -tlnp) || exit $?
+printf '%s\n' "$listeners" | grep -E '[:.]{port}([[:space:]]|$)' || {{ rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; echo 'no listener on port {port}'; }}"#
     )
 }
 
-// ---------- 执行与审计 ----------
-
-fn cmd_digest(c: &str) -> String {
-    crate::text::truncate(c, crate::text::COMMAND_DIGEST_MAX)
-}
-
-async fn observe_exec(
-    state: &AppState,
-    cfg: &shared::ServerConfig,
-    action: &str,
-    command: &str,
-    timeout_secs: u64,
-) -> Result<ExecResult, String> {
-    // 固定模板同样要过 guard（凭据泄露防护 / 硬黑名单 / 只读写入检查）：
-    // 之前这里直接 SSH，绕过了整条安全管线。
-    if let crate::guard::Decision::Blocked(reason) = state.guard.evaluate_fixed_template(command) {
-        audit(state, "ai", Some(&cfg.id), action, &cmd_digest(command), "blocked");
-        return Err(format!("已拦截：{reason}"));
+/// 在保留远端退出码后限制展示行数，避免管道末端的 head 掩盖工具失败。
+fn limit_lines(mut result: ExecResult, cap: usize) -> ExecResult {
+    if let Some((end, _)) = result.stdout.match_indices('\n').nth(cap - 1) {
+        if end + 1 < result.stdout.len() {
+            result.stdout.truncate(end + 1);
+            result.truncated = true;
+        }
     }
-    // 严格分组：只读命令同样需要人工审批（设置页承诺「包括只读命令」）
-    if state.guard.server_requires_approval(&state.store, &cfg.id)? {
-        crate::ops::request_approval(state, cfg, command, "observe").await?;
-    }
-    let res = state
-        .ssh
-        .exec(
-            &state.store,
-            &cfg.id,
-            &conn_params(cfg),
-            command,
-            Duration::from_secs(timeout_secs.clamp(5, 120)),
-        )
-        .await;
-    match &res {
-        Ok(r) => audit(
-            state,
-            "ai",
-            Some(&cfg.id),
-            action,
-            &cmd_digest(command),
-            &format!(
-                "exit={:?} bytes={}{}",
-                r.exit_code,
-                r.stdout.len(),
-                if r.timed_out { " timed_out" } else { "" }
-            ),
-        ),
-        Err(e) => audit(
-            state,
-            "ai",
-            Some(&cfg.id),
-            action,
-            &cmd_digest(command),
-            &crate::text::truncate(e, crate::text::ERROR_MAX),
-        ),
-    }
-    match res {
-        Ok(r) => Ok(ExecResult {
-            stdout: state.guard.sanitize(&r.stdout),
-            stderr: state.guard.sanitize(&r.stderr),
-            exit_code: r.exit_code,
-            truncated: r.truncated,
-            timed_out: r.timed_out,
-        }),
-        Err(e) => Err(e),
-    }
-}
-
-async fn gate_path(
-    state: &AppState,
-    cfg: &shared::ServerConfig,
-    action: &str,
-    path: &str,
-) -> Result<(), String> {
-    ai_gate(state, cfg, action, path)?;
-    // 解析真实路径后再判定：符号链接别名不能把受保护文件带进来；
-    // `.env` 等需审批的路径走统一审批入口，其余受限路径仍拦截。
-    let decision = crate::ops::evaluate_remote_read(state, cfg, path).await;
-    crate::ops::ensure_read_approved(state, cfg, action, path, decision).await
+    result
 }
 
 // ---------- 对外入口 ----------
 
-pub async fn list_files(state: &AppState, server_ref: &str, path: &str) -> Result<ExecResult, String> {
+pub async fn list_files(
+    state: &AppState,
+    server_ref: &str,
+    path: &str,
+) -> crate::tool_error::ToolResult<ExecResult> {
     let cfg = load_server_config(state, server_ref)?;
-    gate_path(state, &cfg, shared::action::MCP_LIST_FILES, path).await?;
-    observe_exec(state, &cfg, shared::action::MCP_LIST_FILES, &build_list_files_cmd(path), 30).await
+    let target = resolve_target(state, &cfg, path, false).await?;
+    run_template(
+        state,
+        &cfg,
+        shared::action::MCP_LIST_FILES,
+        &build_list_files_cmd(&target.canonical),
+        30,
+        Some(&target),
+    )
+    .await
+    .map(|result| limit_lines(result, LIST_FILES_LINES))
 }
 
-pub async fn tail_log(state: &AppState, server_ref: &str, path: &str, lines: u32) -> Result<ExecResult, String> {
+pub async fn tail_log(
+    state: &AppState,
+    server_ref: &str,
+    path: &str,
+    lines: u32,
+) -> crate::tool_error::ToolResult<ExecResult> {
     let cfg = load_server_config(state, server_ref)?;
-    gate_path(state, &cfg, shared::action::MCP_TAIL_LOG, path).await?;
-    observe_exec(state, &cfg, shared::action::MCP_TAIL_LOG, &build_tail_log_cmd(path, lines), 30).await
+    let target = resolve_target(state, &cfg, path, false).await?;
+    run_template(
+        state,
+        &cfg,
+        shared::action::MCP_TAIL_LOG,
+        &build_tail_log_cmd(&target.canonical, lines),
+        30,
+        Some(&target),
+    )
+    .await
 }
 
 pub async fn log_search(
@@ -157,23 +119,53 @@ pub async fn log_search(
     ignore_case: bool,
     max_matches: u32,
     context: u32,
-) -> Result<ExecResult, String> {
+) -> crate::tool_error::ToolResult<ExecResult> {
     let cfg = load_server_config(state, server_ref)?;
-    gate_path(state, &cfg, shared::action::MCP_LOG_SEARCH, path).await?;
-    let cmd = build_log_search_cmd(path, pattern, ignore_case, max_matches, context);
-    observe_exec(state, &cfg, shared::action::MCP_LOG_SEARCH, &cmd, 60).await
+    let target = resolve_target(state, &cfg, path, false).await?;
+    let command = build_log_search_cmd(
+        &target.canonical,
+        pattern,
+        ignore_case,
+        max_matches,
+        context,
+    );
+    run_template(
+        state,
+        &cfg,
+        shared::action::MCP_LOG_SEARCH,
+        &command,
+        60,
+        Some(&target),
+    )
+    .await
+    .map(|result| limit_lines(result, 600))
 }
 
-pub async fn list_services(state: &AppState, server_ref: &str) -> Result<ExecResult, String> {
-    let cfg = load_server_config(state, server_ref)?;
-    ai_gate(state, &cfg, shared::action::MCP_LIST_SERVICES, "列出服务")?;
-    observe_exec(state, &cfg, shared::action::MCP_LIST_SERVICES, &build_list_services_cmd(), 30).await
+pub async fn list_services(state: &AppState, server_ref: &str) -> crate::tool_error::ToolResult<ExecResult> {
+    run_fixed_template(
+        state,
+        server_ref,
+        shared::action::MCP_LIST_SERVICES,
+        &build_list_services_cmd(),
+        30,
+    )
+    .await
+    .map(|result| limit_lines(result, 150))
 }
 
-pub async fn port_check(state: &AppState, server_ref: &str, port: u16) -> Result<ExecResult, String> {
-    let cfg = load_server_config(state, server_ref)?;
-    ai_gate(state, &cfg, shared::action::MCP_PORT_CHECK, &format!("port {port}"))?;
-    observe_exec(state, &cfg, shared::action::MCP_PORT_CHECK, &build_port_check_cmd(port), 30).await
+pub async fn port_check(
+    state: &AppState,
+    server_ref: &str,
+    port: u16,
+) -> crate::tool_error::ToolResult<ExecResult> {
+    run_fixed_template(
+        state,
+        server_ref,
+        shared::action::MCP_PORT_CHECK,
+        &build_port_check_cmd(port),
+        30,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -201,6 +193,68 @@ mod tests {
         let p = build_port_check_cmd(8080);
         assert!(p.contains("8080") && p.contains("[:.]"), "{p}");
         assert!(build_list_services_cmd().contains("systemctl"));
+    }
+
+    #[test]
+    fn line_limit_preserves_failure_and_marks_incomplete_output() {
+        let result = ExecResult {
+            status: "failed",
+            stdout: "一\n二\n三".into(),
+            stderr: String::new(),
+            exit_code: Some(2),
+            truncated: false,
+            timed_out: false,
+        };
+        let limited = limit_lines(result, 2);
+        assert_eq!(limited.stdout, "一\n二\n");
+        assert_eq!(limited.exit_code, Some(2));
+        assert!(limited.truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_listing_bounds_wire_output_and_preserves_ls_failure() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..(LIST_FILES_LINES + 32) {
+            std::fs::File::create(dir.join(i.to_string())).unwrap();
+        }
+        let list = |path: &std::path::Path| std::process::Command::new("/bin/sh")
+            .args(["-c", &build_list_files_cmd(path.to_str().unwrap())])
+            .output()
+            .unwrap();
+        let listing = list(&dir);
+        assert!(listing.status.success());
+        assert_eq!(String::from_utf8(listing.stdout).unwrap().lines().count(), LIST_FILES_LINES + 1);
+        let missing = dir.join("missing");
+        let expected = std::process::Command::new("ls").arg("-lah").arg(&missing).output().unwrap();
+        let actual = list(&missing);
+        assert!(!actual.status.success());
+        assert_eq!(actual.status.code(), expected.status.code());
+        assert!(actual.stdout.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_tools_fail_and_an_empty_search_is_successful() {
+        let status = |command: String, path: &str| {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(command)
+                .env("PATH", path)
+                .output()
+                .unwrap()
+                .status
+        };
+        assert!(!status(build_list_files_cmd("/"), "").success());
+        assert!(!status(build_list_services_cmd(), "").success());
+        assert!(!status(build_port_check_cmd(8080), "").success());
+        assert!(status(
+            build_log_search_cmd("/dev/null", "example", false, 10, 0),
+            "/usr/bin:/bin"
+        )
+        .success());
     }
 
     #[test]

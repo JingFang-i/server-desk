@@ -15,14 +15,17 @@
 pub mod cache;
 pub mod client;
 pub mod config;
+mod display;
 pub mod prompt;
 pub mod verdict;
 
+pub(crate) use display::{display_text, inherit_display_scope, with_display_redactor, with_display_scope};
 use crate::guard::Decision;
 use crate::review::cache::{cache_key, VerdictCache};
 use crate::review::config::{load_config, save_config};
 pub use crate::review::config::{ReviewConfig, ReviewInfo};
 use crate::store::{ReviewLogRow, Store};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -106,6 +109,20 @@ pub struct Reviewer {
     cache: Mutex<VerdictCache>,
     breaker: Mutex<Breaker>,
     sem: Arc<Semaphore>,
+    /// 每个在途项都持有一个模型并发许可，表的大小天然受 REVIEW_CONCURRENCY 约束。
+    in_flight: Mutex<HashMap<[u8; 32], tokio::sync::watch::Sender<()>>>,
+}
+
+struct InFlight<'a> {
+    reviewer: &'a Reviewer,
+    key: [u8; 32],
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        // 移除时关闭通知通道。即使发送任务取消，等候者也会醒来重新读取缓存。
+        self.reviewer.in_flight.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.key);
+    }
 }
 
 impl Reviewer {
@@ -125,6 +142,7 @@ impl Reviewer {
             cache: Mutex::new(VerdictCache::new(CACHE_CAP)),
             breaker: Mutex::new(Breaker::default()),
             sem: Arc::new(Semaphore::new(REVIEW_CONCURRENCY)),
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -164,7 +182,7 @@ impl Reviewer {
             return Err("远端审查服务需要配置 API Key".into());
         }
         if key.as_deref().is_some_and(|key| config_contains_key(draft, key)) {
-            return Err("模型名称或审查提示词含有 API Key，请移除后重试".into());
+            return Err("审查配置的公开字段含有 API Key，请移除后重试".into());
         }
         Ok(key)
     }
@@ -177,6 +195,11 @@ impl Reviewer {
         update: KeyUpdate<'_>,
     ) -> Result<(), String> {
         let mut settings = self.cfg.write().unwrap_or_else(|p| p.into_inner());
+        if display::display_key(store, vault).ok().flatten().as_deref()
+            .is_some_and(|key| config_contains_key(&cfg, key))
+        {
+            return Err("审查配置的公开字段含有 API Key，请移除后重试".into());
+        }
         if cfg.enabled {
             Self::resolve_key(store, vault, &settings.config, &cfg, update)?;
         }
@@ -184,7 +207,7 @@ impl Reviewer {
             KeyUpdate::Replace(key) => {
                 cfg.endpoint()?;
                 if config_contains_key(&cfg, key) {
-                    return Err("模型名称或审查提示词含有 API Key，请移除后重试".into());
+                    return Err("审查配置的公开字段含有 API Key，请移除后重试".into());
                 }
                 let dek = vault.dek().map_err(|e| e.to_string())?;
                 Some(config::encode_key_blob(&dek, key)?)
@@ -267,8 +290,12 @@ impl Reviewer {
         if matches!(static_decision, Decision::Blocked(_)) {
             return local("blocked", "本机静态规则已拦截此样本");
         }
-        if client::redact(guard, key, command) != command {
-            return local("approval", "样本可能包含凭据，按本地策略转人工确认");
+        let sensitive = display::with_redactor(store, vault, guard, key, |redact| {
+            [command, cfg.model.as_str(), cfg.system_prompt.as_str(), cfg.base_url.as_str()]
+                .iter().any(|&text| redact(text) != text)
+        });
+        if sensitive {
+            return local("approval", "样本或服务配置可能包含凭据，按本地策略转人工确认");
         }
         let payload = prompt::build_payload(
             &cfg,
@@ -283,13 +310,13 @@ impl Reviewer {
         };
         let started = Instant::now();
         let deadline = started + Duration::from_millis(u64::from(cfg.timeout_ms));
-        let result = self.call_model(guard, &cfg, key, &payload, deadline).await;
+        let result = self.call_model((store, vault, guard), &cfg, key, &payload, deadline).await;
         let response_received = !matches!(&result, Err((_, "call_failed")));
         let ai = result.map_err(|(reason, _)| reason);
         let final_decision = verdict::merge(&static_decision, &ai, &cfg);
         let note = ai_note_of(&ai);
         let error = match &ai {
-            Ok(review) if review.format_issue => "模型返回的判定字段不完整或无效".into(),
+            Ok(review) if review.format_issue => "模型判定字段无效或相互冲突".into(),
             Ok(review) if sample.is_none() && review.verdict != verdict::AiVerdict::Allow => {
                 "只读样本 uptime 的预期判定为放行".into()
             }
@@ -305,7 +332,7 @@ impl Reviewer {
                 |review| review.latency_ms,
             ),
             model: ai.as_ref().map(|review| review.model.clone())
-                .unwrap_or_else(|_| client::redact(guard, key, &cfg.model)),
+                .unwrap_or_else(|_| display::with_redactor(store, vault, guard, key, |redact| redact(&cfg.model))),
             ai_verdict: note.verdict,
             final_verdict: decision_str(&final_decision),
             reason: note.reason,
@@ -315,7 +342,7 @@ impl Reviewer {
 
     async fn call_model(
         &self,
-        guard: &crate::guard::Guard,
+        (store, vault, guard): (&Store, &crate::vault::Vault, &crate::guard::Guard),
         cfg: &ReviewConfig,
         key: Option<&str>,
         payload: &str,
@@ -325,13 +352,15 @@ impl Reviewer {
         let out = client::chat_json(http, cfg, key, &prompt::effective_prompt(cfg), payload, deadline)
             .await
             .map_err(|reason| (crate::text::summary(&reason, 120), "call_failed"))?;
-        let mut review = verdict::parse_redacted(&out.content, |text| client::redact(guard, key, text))
-            .map_err(|reason| (reason, "parse"))?;
-        review.latency_ms = out.latency_ms;
-        review.model = crate::text::summary(&client::redact(guard, key, &out.model), 120);
-        review.tokens_in = out.tokens_in;
-        review.tokens_out = out.tokens_out;
-        Ok(review)
+        display::with_redactor(store, vault, guard, key, |redact| {
+            let mut review = verdict::parse_redacted(&out.content, redact)
+                .map_err(|reason| (reason, "parse"))?;
+            review.latency_ms = out.latency_ms;
+            review.model = crate::text::summary(&redact(&out.model), 120);
+            review.tokens_in = out.tokens_in;
+            review.tokens_out = out.tokens_out;
+            Ok(review)
+        })
     }
 
     async fn permit(&self) -> tokio::sync::SemaphorePermit<'_> {
@@ -342,7 +371,33 @@ impl Reviewer {
             .expect("审查并发信号量被意外关闭")
     }
 
+    async fn permit_for(
+        &self, key: [u8; 32], cache_enabled: bool,
+    ) -> (Option<InFlight<'_>>, tokio::sync::SemaphorePermit<'_>) {
+        loop {
+            let permit = self.permit().await;
+            if !cache_enabled {
+                return (None, permit);
+            }
+            let mut wait = {
+                let mut active = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+                match active.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.get().subscribe(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(tokio::sync::watch::channel(()).0);
+                        return (Some(InFlight { reviewer: self, key }), permit);
+                    }
+                }
+            };
+            drop(permit);
+            let _ = wait.changed().await;
+        }
+    }
+
     fn cache_get(&self, key: &[u8; 32], ttl: Duration) -> Option<verdict::AiReview> {
+        if ttl.is_zero() {
+            return None;
+        }
         self.cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -356,6 +411,23 @@ impl Reviewer {
             .put(key, value);
     }
 
+    /// 获得并发额度后先复用排队期间的结果，实际要发送请求时才消耗限额。
+    fn after_permit(
+        &self,
+        key: &[u8; 32],
+        ttl: Duration,
+        rate: &crate::guard::AiRate,
+    ) -> Result<Option<verdict::AiReview>, (&'static str, &'static str)> {
+        if let Some(hit) = self.cache_get(key, ttl) {
+            return Ok(Some(hit));
+        }
+        if self.breaker_open() {
+            return Err(("审查熔断中，暂不调用模型", "breaker"));
+        }
+        rate.check(REVIEW_RATE_PER_MIN).map_err(|_| ("审查速率已达上限", "rate_limited"))?;
+        Ok(None)
+    }
+
     fn breaker_open(&self) -> bool {
         self.breaker.lock().unwrap_or_else(|p| p.into_inner()).is_open()
     }
@@ -367,9 +439,12 @@ impl Reviewer {
             .on_fail();
     }
 
-    fn record_model_result(&self, result: &Result<verdict::AiReview, String>) {
-        if result.as_ref().is_ok_and(|review| !review.format_issue) {
+    fn record_model_result(&self, key: [u8; 32], ttl: Duration, result: &Result<verdict::AiReview, String>) {
+        if let Some(review) = result.as_ref().ok().filter(|review| !review.format_issue) {
             self.breaker.lock().unwrap_or_else(|p| p.into_inner()).on_success();
+            if !ttl.is_zero() {
+                self.cache_put(key, review.clone());
+            }
         } else {
             self.breaker_fail();
         }
@@ -377,7 +452,8 @@ impl Reviewer {
 }
 
 fn config_contains_key(cfg: &ReviewConfig, key: &str) -> bool {
-    !key.is_empty() && (cfg.model.contains(key) || prompt::effective_prompt(cfg).contains(key))
+    !key.is_empty() && (cfg.base_url.contains(key) || cfg.model.contains(key)
+        || cfg.prompt_version.contains(key) || prompt::effective_prompt(cfg).contains(key))
 }
 
 #[derive(serde::Serialize)]
@@ -496,14 +572,47 @@ fn repeated_incomplete_verdicts_open_the_breaker() {
     let reviewer = Reviewer::load(&store);
     let incomplete = verdict::parse("{}");
     let valid = verdict::parse(r#"{"verdict":"allow","reason":"只读","risk":"low","categories":[]}"#);
-    reviewer.record_model_result(&incomplete);
-    reviewer.record_model_result(&valid);
+    let key = [2; 32];
+    let ttl = Duration::from_secs(60);
+    reviewer.record_model_result(key, ttl, &incomplete);
+    assert!(reviewer.cache_get(&key, ttl).is_none());
+    reviewer.record_model_result(key, ttl, &valid);
     for _ in 1..BREAKER_THRESHOLD {
-        reviewer.record_model_result(&incomplete);
+        reviewer.record_model_result(key, ttl, &incomplete);
         assert!(!reviewer.breaker_open());
     }
-    reviewer.record_model_result(&incomplete);
+    reviewer.record_model_result(key, ttl, &incomplete);
     assert!(reviewer.breaker_open());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn queued_cache_hit_precedes_breaker_and_rate_limit() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let reviewer = Reviewer::load(&store);
+    let rate = crate::guard::AiRate::new();
+    let key = [3; 32];
+    let ttl = Duration::from_secs(60);
+    let permits = reviewer.sem.acquire_many(REVIEW_CONCURRENCY as u32).await.unwrap();
+    assert!(reviewer.cache_get(&key, ttl).is_none());
+    let waiter = reviewer.permit();
+    tokio::pin!(waiter);
+    tokio::select! {
+        biased;
+        _ = &mut waiter => panic!("并发额度尚未释放"),
+        _ = tokio::task::yield_now() => {}
+    }
+    reviewer.cache_put(key, verdict::AiReview::manual_confirmation("需复核"));
+    for _ in 0..BREAKER_THRESHOLD { reviewer.breaker_fail(); }
+    drop(permits);
+    let _permit = waiter.await;
+    let hit = reviewer.after_permit(&key, ttl, &rate).unwrap().unwrap();
+    assert!(hit.cached);
+    assert_eq!(reviewer.after_permit(&key, Duration::ZERO, &rate).unwrap_err().1, "breaker");
+    reviewer.breaker.lock().unwrap().on_success();
+    for _ in 0..REVIEW_RATE_PER_MIN { rate.check(REVIEW_RATE_PER_MIN).unwrap(); }
+    assert!(reviewer.after_permit(&key, ttl, &rate).unwrap().is_some());
+    assert_eq!(reviewer.after_permit(&[4; 32], ttl, &rate).unwrap_err().1, "rate_limited");
 }
 
 #[cfg(test)]
@@ -541,10 +650,10 @@ pub(crate) async fn review_and_merge(
         return ReviewOutcome::plain(static_decision);
     }
     let key_text = api_key.as_ref().ok().and_then(Option::as_deref).map(String::as_str);
-    let redact = |text: &str| client::redact(&state.guard, key_text, text);
-    let safe_command = redact(command);
-    let safe_group = ctx.group.map(redact);
-    let safe_name = ctx.server_name.map(redact);
+    let (safe_command, safe_group, safe_name) = display::with_redactor(
+        &state.store, &state.vault, &state.guard, key_text,
+        |redact| (redact(command), ctx.group.map(redact), ctx.server_name.map(redact)),
+    );
     let safe_ctx = ReviewContext {
         group: safe_group.as_deref(),
         server_name: safe_name.as_deref(),
@@ -585,6 +694,13 @@ pub(crate) async fn review_and_merge(
         return finish(Err("静态规则硬拒".into()), "blocked_by_static");
     }
 
+    if let Err(reason) = &api_key {
+        // 无法读取 Key 时展示文本已隐藏；保留配置的失败策略和真实的错误类型。
+        if cfg.failure_policy == config::FailurePolicy::Allow && state.guard.sanitize(command) != command {
+            return finish(Ok(verdict::AiReview::manual_confirmation("命令可能含凭据，需人工确认")), "credential_input");
+        }
+        return finish(Err(format!("读取审查 API Key 失败：{reason}")), "key_error");
+    }
     if safe_command != command || key_text.is_some_and(|key| config_contains_key(&cfg, key)) {
         // 命中凭据规则的命令由本地人工判断，避免将部分脱敏的参数送出。
         let reason = "识别到可能含凭据的命令或审查配置，需人工确认";
@@ -598,23 +714,20 @@ pub(crate) async fn review_and_merge(
     };
     let key = cache::request_key(tool, command, static_str, &cfg, &payload, generation);
     let ttl = Duration::from_secs(cfg.cache_ttl_secs);
-    let api_key = match api_key {
-        Ok(Some(key)) => Some(key),
-        Ok(None) if cfg.requires_key() == Ok(false) => None,
-        Ok(_) => return finish(Err("未配置审查 API Key".into()), "no_key"),
-        Err(e) => return finish(Err(format!("读取审查 API Key 失败：{e}")), "key_error"),
-    };
-    if ttl > Duration::ZERO {
-        if let Some(hit) = state.reviewer.cache_get(&key, ttl) {
-            return finish(Ok(hit), "");
-        }
+    if key_text.is_none() && cfg.requires_key() != Ok(false) {
+        return finish(Err("未配置审查 API Key".into()), "no_key");
+    }
+    if let Some(hit) = state.reviewer.cache_get(&key, ttl) {
+        return finish(Ok(hit), "");
     }
     if state.reviewer.breaker_open() {
         return finish(Err("审查熔断中，暂不调用模型".into()), "breaker");
     }
 
     let deadline = Instant::now() + Duration::from_millis(u64::from(cfg.timeout_ms));
-    let Ok(_permit) = tokio::time::timeout_at(deadline.into(), state.reviewer.permit()).await else {
+    let Ok(admission) = tokio::time::timeout_at(
+        deadline.into(), state.reviewer.permit_for(key, !ttl.is_zero()),
+    ).await else {
         return finish(Err("等待审查并发额度超时".into()), "queue_timeout");
     };
     {
@@ -623,14 +736,19 @@ pub(crate) async fn review_and_merge(
             return ReviewOutcome::plain(Decision::Blocked("审查期间配置或访问权限已变化，请重新提交".into()));
         }
     }
-    if state.reviewer.breaker_open() {
-        return finish(Err("审查熔断中，暂不调用模型".into()), "breaker");
-    }
-    if state.review_rate.check(REVIEW_RATE_PER_MIN).is_err() {
-        return finish(Err("审查速率已达上限".into()), "rate_limited");
+    match state.reviewer.after_permit(&key, ttl, &state.review_rate) {
+        Ok(Some(hit)) => {
+            drop(admission);
+            return finish(Ok(hit), "");
+        }
+        Err((reason, tag)) => {
+            drop(admission);
+            return finish(Err(reason.into()), tag);
+        }
+        Ok(None) => {}
     }
     let (ai, tag) = match state.reviewer.call_model(
-        &state.guard, &cfg, api_key.as_deref().map(String::as_str), &payload, deadline,
+        (&state.store, &state.vault, &state.guard), &cfg, key_text, &payload, deadline,
     ).await {
         Ok(review) if review.format_issue => (Ok(review), "format"),
         Ok(review) => (Ok(review), ""),
@@ -639,14 +757,10 @@ pub(crate) async fn review_and_merge(
     {
         let settings = state.reviewer.cfg.read().unwrap_or_else(|p| p.into_inner());
         if settings.generation == generation {
-            state.reviewer.record_model_result(&ai);
-            if let Ok(review) = &ai {
-                if ttl > Duration::ZERO && !review.format_issue {
-                    state.reviewer.cache_put(key, review.clone());
-                }
-            }
+            state.reviewer.record_model_result(key, ttl, &ai);
         }
     }
+    drop(admission);
     finish(ai, tag)
 }
 
@@ -701,7 +815,7 @@ fn record_review(
         Ok(v) => (
             v.risk.as_str().to_string(),
             if v.format_issue {
-                crate::text::summary(&format!("模型判定字段不完整或无效。{}", v.reason), 200)
+                crate::text::summary(&format!("模型判定字段无效或相互冲突。{}", v.reason), 200)
             } else {
                 v.reason.clone()
             },
@@ -719,13 +833,13 @@ fn record_review(
             0,
         ),
     };
-    let digest = crate::text::summary(safe_command, 200);
+    let digest = crate::text::summary(safe_command, crate::text::COMMAND_DIGEST_MAX);
     let row = ReviewLogRow {
         ts: chrono::Utc::now().to_rfc3339(),
-        session: crate::ops::current_session(),
+        session: display_text(state, &crate::ops::current_session()),
         tool: tool.to_string(),
-        server_id: server_id.map(|s| s.to_string()),
-        server_name: crate::text::summary(&state.guard.sanitize(ctx.server_name.unwrap_or("")), crate::text::SERVER_NAME_MAX),
+        server_id: server_id.map(|s| display_text(state, s)),
+        server_name: crate::text::summary(ctx.server_name.unwrap_or(""), crate::text::SERVER_NAME_MAX),
         command_hash: to_hex(&cache_key(tool, command, static_verdict, cfg)),
         command_digest: digest.clone(),
         static_verdict: static_verdict.to_string(),
@@ -756,7 +870,7 @@ fn audit_review(
     command: &str,
     outcome: &str,
 ) {
-    let digest = crate::text::summary(&state.guard.sanitize(command), 200);
+    let digest = crate::text::summary(command, crate::text::COMMAND_DIGEST_MAX);
     crate::ops::audit(
         state,
         "ai",
@@ -810,4 +924,17 @@ pub struct ReviewEntry {
     pub latency_ms: i64,
     pub cached: bool,
     pub error: String,
+}
+
+impl ReviewEntry {
+    /// 历史记录可能存于脱敏规则升级前，展示前重新净化所有自由文本。
+    pub(crate) fn sanitize(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.server_name = redact(&self.server_name);
+        self.command_digest = redact(&self.command_digest);
+        self.reason = redact(&self.reason);
+        self.model = redact(&self.model);
+        for category in &mut self.categories {
+            *category = redact(category);
+        }
+    }
 }

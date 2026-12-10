@@ -347,26 +347,30 @@ pub struct ReviewInfo {
     /// 内置默认提示词：设置页展示与「恢复默认」用
     pub default_system_prompt: String,
     pub load_error: Option<String>,
+    pub key_unreadable: bool,
     pub has_key: bool,
     pub key_mask: String,
 }
 
 impl ReviewInfo {
     pub fn of(store: &Store, vault: &Vault, cfg: &ReviewConfig, load_error: Option<String>) -> Self {
-        let key_mask = if has_key(store) {
-            // 掩码需要明文：保险库解锁时可得；锁定时不透露任何内容细节
-            match load_api_key(store, vault) {
-                Ok(Some(k)) => mask_key(&k),
-                _ => "••••".to_string(),
-            }
-        } else {
-            String::new()
+        let key = super::display::display_key(store, vault);
+        let key_mask = match &key {
+            Ok(Some(key)) => mask_key(key),
+            Ok(None) => String::new(),
+            Err(_) => "••••".to_string(),
+        };
+        let public_text = |text: &str| match &key {
+            Ok(Some(key)) if !key.is_empty() => text.replace(key.as_str(), "[REDACTED]"),
+            Err(_) => String::new(),
+            _ => text.to_string(),
         };
         Self {
             load_error,
+            key_unreadable: key.is_err(),
             enabled: cfg.enabled,
-            base_url: cfg.base_url.clone(),
-            model: cfg.model.clone(),
+            base_url: public_text(&cfg.base_url),
+            model: public_text(&cfg.model),
             protocol: cfg.protocol,
             timeout_ms: cfg.timeout_ms,
             max_input_bytes: cfg.max_input_bytes,
@@ -376,10 +380,10 @@ impl ReviewInfo {
             review_files: cfg.review_files,
             send_server_context: cfg.send_server_context,
             cache_ttl_secs: cfg.cache_ttl_secs,
-            prompt_version: cfg.effective_prompt_version().to_string(),
-            system_prompt: cfg.system_prompt.clone(),
+            prompt_version: public_text(cfg.effective_prompt_version()),
+            system_prompt: public_text(&cfg.system_prompt),
             default_system_prompt: crate::review::prompt::system_prompt(),
-            has_key: has_key(store),
+            has_key: key.as_ref().map_or_else(|_| has_key(store), Option::is_some),
             key_mask,
         }
     }
@@ -493,13 +497,13 @@ mod tests {
             serde_json::from_str(r#"{"enabled":true,"base_url":"https://x.invalid/v1","model":"m"}"#)
                 .unwrap();
         assert_eq!(back.system_prompt, "");
-        assert_eq!(back.prompt_version, "v4");
+        assert_eq!(back.prompt_version, crate::review::prompt::DEFAULT_PROMPT_VERSION);
         let mut legacy: ReviewConfig = serde_json::from_str(
             r#"{"enabled":true,"base_url":"https://x.invalid/v1","model":"m","promptVersion":"v2"}"#,
         )
         .unwrap();
         assert_eq!(legacy.prompt_version, "v2");
-        assert_eq!(legacy.effective_prompt_version(), "v4");
+        assert_eq!(legacy.effective_prompt_version(), crate::review::prompt::DEFAULT_PROMPT_VERSION);
         legacy.system_prompt = "自定义提示词".into();
         assert_eq!(legacy.effective_prompt_version(), "v2");
     }

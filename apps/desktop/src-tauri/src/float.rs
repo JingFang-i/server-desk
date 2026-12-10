@@ -71,15 +71,18 @@ fn place(app: &AppHandle, win: &WebviewWindow) {
         return;
     };
     let scale = monitor.scale_factor();
-    let screen = monitor.size().to_logical::<f64>(scale);
-    let origin = monitor.position().to_logical::<f64>(scale);
-    let width = win
-        .inner_size()
-        .map(|s| s.to_logical::<f64>(scale).width)
-        .unwrap_or(SIZE_ORB.0);
-    let x = origin.x + screen.width - width - MARGIN;
-    let y = origin.y + screen.height - SIZE_ORB.1 - ANCHOR_BOTTOM;
-    let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+    #[cfg(windows)]
+    let (origin, screen) = (&monitor.work_area().position, &monitor.work_area().size);
+    #[cfg(not(windows))]
+    let (origin, screen) = (monitor.position(), monitor.size());
+    let size = win.outer_size().unwrap_or_else(|_| {
+        tauri::LogicalSize::new(SIZE_ORB.0, SIZE_ORB.1).to_physical(scale)
+    });
+    let right = origin.x + screen.width as i32 - size.width as i32;
+    let bottom = origin.y + screen.height as i32 - size.height as i32;
+    let x = fit_axis(right - (MARGIN * scale).round() as i32, origin.x, screen.width, size.width);
+    let y = fit_axis(bottom - (ANCHOR_BOTTOM * scale).round() as i32, origin.y, screen.height, size.height);
+    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
 }
 
 /// 记住用户拖动后的位置（物理坐标，换缩放不用换算）。

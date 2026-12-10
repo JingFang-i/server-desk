@@ -2,15 +2,16 @@
 //! 命令执行（超时 + 输出截断）、TOFU 主机密钥校验（known_hosts 指纹比对）。
 
 use crate::store::Store;
-use tokio::io::{AsyncReadExt as FuturesRead, AsyncWriteExt as FuturesWrite};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{FileType, OpenFlags};
 use russh::client::Handle;
 use russh::Disconnect;
 use shared::AuthMethod;
+use crate::tool_error::{ToolError, ToolResult};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt as FuturesRead, AsyncWriteExt as FuturesWrite};
 use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_OUTPUT: usize = 512 * 1024;
@@ -35,6 +36,7 @@ pub struct ConnInfo {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecResult {
+    pub status: &'static str,
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<u32>,
@@ -50,13 +52,98 @@ pub struct ConnParams {
     pub port: u16,
     pub username: String,
     pub auth: AuthMethod,
+    pub revision: String,
+    pub check: Option<Arc<dyn Fn() -> ToolResult<()> + Send + Sync>>,
+    pub target: Option<PathBinding>,
+}
+
+impl ConnParams {
+    pub(crate) fn check_access(&self) -> ToolResult<()> {
+        if let Some(check) = &self.check {
+            check()?;
+        }
+        Ok(())
+    }
+}
+
+/// 保存提交路径和当时验证的远端位置，审批期间任一项变化均需要重新提交。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathBinding {
+    pub requested: String,
+    pub canonical: String,
+    pub file_type: Option<FileType>,
+}
+
+fn validate_canonical(path: String) -> Result<String, String> {
+    if !path.starts_with('/')
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| part == "." || part == "..")
+    {
+        return Err("服务器未返回可信的绝对路径".into());
+    }
+    Ok(path)
+}
+
+impl PathBinding {
+    async fn resolve(sftp: &SftpSession, path: &str, allow_create: bool) -> Result<Self, String> {
+        use russh_sftp::{client::error::Error, protocol::StatusCode};
+        if path.is_empty() || path.chars().any(char::is_control) {
+            return Err("路径为空或含控制字符".into());
+        }
+        let unconfirmed = |_| "无法确认远端路径或访问权限".to_string();
+        let (real, file_type) = match sftp.symlink_metadata(path).await {
+            Ok(_) => {
+                let attrs = sftp.metadata(path).await.map_err(unconfirmed)?;
+                (sftp.canonicalize(path).await.map_err(unconfirmed)?, Some(attrs.file_type()))
+            }
+            Err(Error::Status(error))
+                if allow_create && error.status_code == StatusCode::NoSuchFile =>
+            {
+                let (parent, leaf) = path.rsplit_once('/').unwrap_or((".", path));
+                if matches!(leaf, "" | "." | "..") {
+                    return Err("无效的新文件名".into());
+                }
+                let parent = if parent.is_empty() { "/" } else { parent };
+                if !sftp.metadata(parent).await.map_err(unconfirmed)?.is_dir() {
+                    return Err("无法确认新文件的父目录".into());
+                }
+                let parent =
+                    validate_canonical(sftp.canonicalize(parent).await.map_err(unconfirmed)?)?;
+                (format!("{}/{}", parent.trim_end_matches('/'), leaf), None)
+            }
+            _ => return Err("远端路径不存在或无法验证".into()),
+        };
+        Ok(Self {
+            requested: path.to_string(),
+            canonical: validate_canonical(real)?,
+            file_type,
+        })
+    }
+
+    fn verify(&self, current: &Self) -> ToolResult<()> {
+        if self != current {
+            return Err(ToolError::rejected("远端路径或文件类型已变化，请重新提交"));
+        }
+        Ok(())
+    }
+}
+
+async fn check_file_open(p: &ConnParams, sftp: &SftpSession, path: &str) -> ToolResult<()> {
+    if let Some(bound) = &p.target {
+        if path != bound.canonical {
+            return Err(ToolError::rejected("文件目标与审批不一致"));
+        }
+        bound.verify(&PathBinding::resolve(sftp, &bound.requested, bound.file_type.is_none()).await?)?;
+    }
+    p.check_access()
 }
 
 /// TOFU 主机密钥校验器：首次记录指纹，之后不一致即拒绝。
 pub struct HostKeyVerifier {
     pub store: Arc<Store>,
     pub server_id: String,
-    pub verdict: std::sync::Mutex<Option<Result<(), String>>>,
+    generation: Option<Generation>,
+    refusal: Arc<std::sync::Mutex<Option<ToolError>>>,
 }
 
 impl russh::client::Handler for HostKeyVerifier {
@@ -76,40 +163,57 @@ impl russh::client::Handler for HostKeyVerifier {
                     .to_string()
             }
         };
-        let verdict = match self.store.get_host_fingerprint(&self.server_id) {
-            Ok(Some(existing)) => {
-                if existing == fp {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "主机密钥指纹与首次记录不一致（可能存在中间人攻击）。\
-                         现有指纹 {existing}，服务器当前指纹 {fp}。\
-                         若确认服务器已重装/换钥，可在应用中重置该服务器的主机密钥记录。"
-                    ))
-                }
-            }
-            Ok(None) => {
-                let ts = chrono::Utc::now().to_rfc3339();
-                match self.store.set_host_fingerprint(&self.server_id, &fp, &ts) {
-                    Ok(()) => Ok(()),
-                    Err(e) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        };
+        let ts = chrono::Utc::now().to_rfc3339();
+        let verdict = self.generation.as_ref().map_or(Ok(()), Generation::check)
+            .and_then(|_| self.store.verify_host_fingerprint(&self.server_id, &fp, &ts));
         let ok = verdict.is_ok();
-        let msg = verdict.err();
-        *self.verdict.lock().unwrap() = Some(match msg {
-            None => Ok(()),
-            Some(m) => Err(m),
-        });
+        *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) = verdict.err();
         Ok(ok)
+    }
+}
+
+/// 每个已借出的会话持有同一代的标记，断开或换版本会即时撤销旧标记。
+#[derive(Clone, Default)]
+struct Generation(Arc<std::sync::atomic::AtomicBool>);
+
+impl Generation {
+    fn invalidate(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        *self = Self::default();
+    }
+
+    fn check(&self) -> ToolResult<()> {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ToolError::rejected("SSH 连接已断开或配置已变化，请重新提交"));
+        }
+        Ok(())
     }
 }
 
 #[derive(Default)]
 struct Pool {
-    sessions: HashMap<String, Handle<HostKeyVerifier>>,
+    sessions: HashMap<String, Lease>,
+    generations: HashMap<String, (String, Generation)>,
+}
+
+struct Lease {
+    session: Handle<HostKeyVerifier>,
+    generation: Generation,
+}
+
+impl Pool {
+    fn invalidate(&mut self, id: &str) {
+        self.generations.entry(id.to_owned()).or_default().1.invalidate();
+    }
+
+    fn bind(&mut self, id: &str, revision: &str) -> Generation {
+        let (current, generation) = self.generations.entry(id.to_owned()).or_default();
+        if current != revision {
+            *current = revision.to_owned();
+            generation.invalidate();
+        }
+        generation.clone()
+    }
 }
 
 /// 手动连接的取消通道：key = server_id，value = (连接代号, 取消发送端)。
@@ -229,14 +333,6 @@ impl SshPool {
         }
     }
 
-    fn take(
-        &self,
-        pool: &mut Pool,
-        server_id: &str,
-    ) -> Option<Handle<HostKeyVerifier>> {
-        pool.sessions.remove(server_id)
-    }
-
     /// 表单未保存时的完整 SSH 认证探测（不入池、不落盘主机指纹）。
     pub async fn probe(&self, p: &ConnParams, timeout: Duration) -> Result<(), String> {
         let addr = format!("{}:{}", p.host, p.port);
@@ -264,17 +360,22 @@ impl SshPool {
         server_id: &str,
         p: &ConnParams,
     ) -> Result<Handle<HostKeyVerifier>, String> {
+        self.establish_bound(store, server_id, p, None).await.map_err(Into::into)
+    }
+
+    async fn establish_bound(&self, store: &Arc<Store>, server_id: &str, p: &ConnParams,
+        generation: Option<Generation>) -> ToolResult<Handle<HostKeyVerifier>> {
+        p.check_access()?;
+        let refusal = Arc::new(std::sync::Mutex::new(None));
         let verifier = HostKeyVerifier {
-            store: store.clone(),
-            server_id: server_id.to_string(),
-            verdict: std::sync::Mutex::new(None),
+            store: store.clone(), server_id: server_id.to_owned(),
+            generation: generation.clone(), refusal: refusal.clone(),
         };
         let mut session = russh::client::connect(make_config(), (p.host.as_str(), p.port), verifier)
-            .await
-            .map_err(|e| {
-                // 优先呈现主机密钥校验结论
-                format!("SSH 连接失败：{e}")
-            })?;
+            .await.map_err(|e| refusal.lock().unwrap_or_else(|e| e.into_inner()).take()
+                .unwrap_or_else(|| format!("SSH 连接失败：{e}").into()))?;
+        if let Some(generation) = generation { generation.check()?; }
+        p.check_access()?;
         authenticate_session(&mut session, p).await?;
         Ok(session)
     }
@@ -290,10 +391,12 @@ impl SshPool {
         p: ConnParams,
     ) -> Result<(), String> {
         // 重建前先丢弃旧会话（短暂持锁，随后释放）
-        {
+        let generation = {
             let mut pool = self.pool.lock().await;
-            let _ = self.take(&mut pool, server_id);
-        }
+            pool.sessions.remove(server_id);
+            pool.invalidate(server_id);
+            pool.bind(server_id, &p.revision)
+        };
 
         // 注册取消通道：同一服务器重复发起连接时，旧连接的取消信号先失效（视为被取消）
         let my_id = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -304,8 +407,8 @@ impl SshPool {
             .insert(server_id.to_string(), (my_id, tx));
 
         let result = tokio::select! {
-            r = self.establish(store, server_id, &p) => r,
-            _ = rx => Err(CONNECT_CANCELLED.to_string()),
+            r = self.establish_bound(store, server_id, &p, Some(generation.clone())) => r,
+            _ = rx => Err(CONNECT_CANCELLED.into()),
         };
 
         // 只清理本连接自己的登记：若已被新一轮连接覆盖（代号不同），保持不动
@@ -318,7 +421,8 @@ impl SshPool {
 
         let session = result?;
         let mut pool = self.pool.lock().await;
-        pool.sessions.insert(server_id.to_string(), session);
+        generation.check().map_err(|_| CONNECT_CANCELLED.to_string())?;
+        pool.sessions.insert(server_id.to_owned(), Lease { session, generation });
         Ok(())
     }
 
@@ -342,9 +446,11 @@ impl SshPool {
     }
     pub async fn disconnect(&self, server_id: &str) -> bool {
         let mut pool = self.pool.lock().await;
-        match self.take(&mut pool, server_id) {
+        pool.invalidate(server_id);
+        match pool.sessions.remove(server_id) {
             Some(s) => {
                 let _ = s
+                    .session
                     .disconnect(Disconnect::ByApplication, "client close", "en")
                     .await;
                 true
@@ -373,22 +479,47 @@ impl SshPool {
         store: &Arc<Store>,
         server_id: &str,
         p: &ConnParams,
-    ) -> Result<Handle<HostKeyVerifier>, String> {
-        {
+    ) -> ToolResult<Lease> {
+        p.check_access()?;
+        let generation = {
             let mut pool = self.pool.lock().await;
-            if let Some(s) = pool.sessions.remove(server_id) {
-                return Ok(s);
+            let generation = pool.bind(server_id, &p.revision);
+            if let Some(lease) = pool.sessions.remove(server_id) {
+                if lease.generation.check().is_ok() {
+                    return Ok(lease);
+                }
             }
-        }
-        self.establish(store, server_id, p).await
+            generation
+        };
+        let session = self.establish_bound(store, server_id, p, Some(generation.clone())).await?;
+        Ok(Lease {
+            session,
+            generation,
+        })
     }
 
-    async fn release_session(&self, server_id: &str, s: Handle<HostKeyVerifier>) {
-        self.pool
-            .lock()
-            .await
-            .sessions
-            .insert(server_id.to_string(), s);
+    async fn release_session(&self, server_id: &str, lease: Lease) {
+        let mut pool = self.pool.lock().await;
+        if lease.generation.check().is_ok() {
+            pool.sessions.insert(server_id.to_string(), lease);
+        }
+    }
+
+    pub async fn resolve_path(
+        &self,
+        store: &Arc<Store>,
+        id: &str,
+        p: &ConnParams,
+        path: &str,
+        allow_create: bool,
+    ) -> ToolResult<PathBinding> {
+        let mut lease = self.acquire_session(store, id, p).await?;
+        let sftp = Self::open_sftp(&mut lease.session).await?;
+        p.check_access()?;
+        lease.generation.check()?;
+        let result = PathBinding::resolve(&sftp, path, allow_create).await;
+        self.release_session(id, lease).await;
+        Ok(result?)
     }
 
     async fn open_sftp(session: &mut Handle<HostKeyVerifier>) -> Result<SftpSession, String> {
@@ -406,13 +537,22 @@ impl SshPool {
     }
 
     async fn sftp_write_bytes(
-        session: &mut Handle<HostKeyVerifier>,
+        session: &mut Lease,
+        p: &ConnParams,
         remote_path: &str,
         data: &[u8],
-    ) -> Result<u64, String> {
-        let sftp = Self::open_sftp(session).await?;
+    ) -> ToolResult<u64> {
+        let sftp = Self::open_sftp(&mut session.session).await?;
+        check_file_open(p, &sftp, remote_path).await?;
+        session.generation.check()?;
+        let flags = match &p.target {
+            Some(target) if target.file_type.is_some() => OpenFlags::WRITE | OpenFlags::TRUNCATE,
+            Some(_) => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            None => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+        };
+        crate::ipc::dispatch_checkpoint()?;
         let mut file = sftp
-            .create(remote_path)
+            .open_with_flags(remote_path, flags)
             .await
             .map_err(|e| format!("创建远程文件失败（路径不存在或无权限）：{e}"))?;
         let mut off = 0usize;
@@ -426,6 +566,9 @@ impl SshPool {
         FuturesWrite::flush(&mut file)
             .await
             .map_err(|e| format!("刷新远程文件失败：{e}"))?;
+        file.shutdown()
+            .await
+            .map_err(|e| format!("确认远程文件关闭失败：{e}"))?;
         Ok(data.len() as u64)
     }
 
@@ -437,7 +580,7 @@ impl SshPool {
         p: &ConnParams,
         local_path: &str,
         remote_path: &str,
-    ) -> Result<u64, String> {
+    ) -> ToolResult<u64> {
         let meta = tokio::fs::metadata(local_path)
             .await
             .map_err(|e| format!("读取本地文件失败：{e}"))?;
@@ -448,7 +591,7 @@ impl SshPool {
             .await
             .map_err(|e| format!("读取本地文件失败：{e}"))?;
         let mut session = self.acquire_session(store, server_id, p).await?;
-        match Self::sftp_write_bytes(&mut session, remote_path, &data).await {
+        match Self::sftp_write_bytes(&mut session, p, remote_path, &data).await {
             Ok(n) => {
                 self.release_session(server_id, session).await;
                 Ok(n)
@@ -465,15 +608,47 @@ impl SshPool {
         p: &ConnParams,
         remote_path: &str,
         content: &[u8],
-    ) -> Result<u64, String> {
+    ) -> ToolResult<u64> {
         let mut session = self.acquire_session(store, server_id, p).await?;
-        match Self::sftp_write_bytes(&mut session, remote_path, content).await {
+        match Self::sftp_write_bytes(&mut session, p, remote_path, content).await {
             Ok(n) => {
                 self.release_session(server_id, session).await;
                 Ok(n)
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// 追加前仅读取末字节，处理大日志时也能准确判断是否需要换行。
+    pub async fn sftp_last_byte(
+        &self,
+        store: &Arc<Store>,
+        id: &str,
+        p: &ConnParams,
+        path: &str,
+    ) -> ToolResult<Option<u8>> {
+        use tokio::io::AsyncSeekExt;
+        let mut lease = self.acquire_session(store, id, p).await?;
+        let sftp = Self::open_sftp(&mut lease.session).await?;
+        check_file_open(p, &sftp, path).await?;
+        lease.generation.check()?;
+        let mut file = sftp.open(path).await.map_err(|_| "无法读取追加目标")?;
+        let size = file
+            .metadata()
+            .await
+            .map_err(|_| "无法确认文件大小")?
+            .size
+            .ok_or("远端未提供文件大小")?;
+        let byte = if size == 0 {
+            None
+        } else {
+            file.seek(std::io::SeekFrom::Start(size - 1))
+                .await
+                .map_err(|_| "定位文件尾失败")?;
+            Some(file.read_u8().await.map_err(|_| "读取文件尾失败")?)
+        };
+        self.release_session(id, lease).await;
+        Ok(byte)
     }
 
     /// 真正的追加语义：以 APPEND 打开（不 truncate、不创建），审批期间别人写入的内容不会被覆盖。
@@ -484,9 +659,9 @@ impl SshPool {
         p: &ConnParams,
         remote_path: &str,
         content: &[u8],
-    ) -> Result<u64, String> {
+    ) -> ToolResult<u64> {
         let mut session = self.acquire_session(store, server_id, p).await?;
-        match Self::sftp_append_bytes(&mut session, remote_path, content).await {
+        match Self::sftp_append_bytes(&mut session, p, remote_path, content).await {
             Ok(n) => {
                 self.release_session(server_id, session).await;
                 Ok(n)
@@ -496,11 +671,15 @@ impl SshPool {
     }
 
     async fn sftp_append_bytes(
-        session: &mut Handle<HostKeyVerifier>,
+        session: &mut Lease,
+        p: &ConnParams,
         remote_path: &str,
         data: &[u8],
-    ) -> Result<u64, String> {
-        let sftp = Self::open_sftp(session).await?;
+    ) -> ToolResult<u64> {
+        let sftp = Self::open_sftp(&mut session.session).await?;
+        check_file_open(p, &sftp, remote_path).await?;
+        session.generation.check()?;
+        crate::ipc::dispatch_checkpoint()?;
         // 不带 CREATE：文件不存在直接报错（append 只对已有文件；新建走 write_file）
         let mut file = sftp
             .open_with_flags(
@@ -520,37 +699,74 @@ impl SshPool {
         FuturesWrite::flush(&mut file)
             .await
             .map_err(|e| format!("刷新远程文件失败：{e}"))?;
+        file.shutdown()
+            .await
+            .map_err(|e| format!("确认远程文件关闭失败：{e}"))?;
         Ok(data.len() as u64)
     }
 
     /// 读远程文件到内存，cap 为大小上限；返回 (数据, 完整大小, 是否截断)。
     async fn sftp_read_bytes(
-        session: &mut Handle<HostKeyVerifier>,
+        session: &mut Lease,
+        p: &ConnParams,
         remote_path: &str,
         cap: u64,
-    ) -> Result<(Vec<u8>, u64, bool), String> {
-        let sftp = Self::open_sftp(session).await?;
+    ) -> ToolResult<(Vec<u8>, u64, bool)> {
+        let sftp = Self::open_sftp(&mut session.session).await?;
+        check_file_open(p, &sftp, remote_path).await?;
+        session.generation.check()?;
         let mut file = sftp
             .open(remote_path)
             .await
             .map_err(|_| "远程文件不存在或无法读取".to_string())?;
+        let reported = file.metadata().await.ok().and_then(|meta| meta.size);
         let mut buf = Vec::new();
-        let mut chunk = [0u8; 32768];
-        loop {
-            let n = FuturesRead::read(&mut file, &mut chunk)
-                .await
-                .map_err(|e| format!("读取远程文件失败：{e}"))?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        let full = buf.len() as u64;
-        let truncated = full > cap;
-        if truncated {
-            buf.truncate(cap as usize);
-        }
+        (&mut file)
+            .take(cap.saturating_add(1))
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("读取远程文件失败：{e}"))?;
+        let truncated = buf.len() as u64 > cap;
+        let full = if truncated {
+            reported.unwrap_or_default().max(buf.len() as u64)
+        } else {
+            buf.len() as u64
+        };
+        buf.truncate(cap.min(usize::MAX as u64) as usize);
         Ok((buf, full, truncated))
+    }
+
+    /// 受管下载使用同目录临时文件；只有确认授权仍有效且内容完整才原子发布。
+    async fn save_download(p: &ConnParams, save_path: &str, data: &[u8]) -> ToolResult<()> {
+        if p.target.is_none() {
+            return tokio::fs::write(save_path, data)
+                .await
+                .map_err(|e| format!("写入本地文件失败：{e}").into());
+        }
+        let target = std::path::Path::new(save_path);
+        let temp = target.with_file_name(format!(".{}.part", uuid::Uuid::new_v4()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&temp)
+            .map_err(|e| format!("创建下载临时文件失败：{e}"))?;
+        let partial = PartialDownload(temp);
+        let mut file = tokio::fs::File::from_std(file);
+        file.write_all(data)
+            .await
+            .map_err(|e| format!("写入本地文件失败：{e}"))?;
+        file.flush()
+            .await
+            .map_err(|e| format!("刷新本地文件失败：{e}"))?;
+        drop(file);
+        p.check_access()?;
+        crate::ipc::dispatch_checkpoint()?;
+        std::fs::rename(&partial.0, target).map_err(|e| format!("发布下载文件失败：{e}").into())
     }
 
     /// 下载远程文件到本地路径。
@@ -562,22 +778,19 @@ impl SshPool {
         remote_path: &str,
         save_path: &str,
         max: u64,
-    ) -> Result<u64, String> {
+    ) -> ToolResult<u64> {
         let mut session = self.acquire_session(store, server_id, p).await?;
-        let res = Self::sftp_read_bytes(&mut session, remote_path, max).await;
+        let res = Self::sftp_read_bytes(&mut session, p, remote_path, max).await;
         match res {
             Ok((data, _full, truncated)) => {
                 if truncated {
-                    Err(format!("文件超过 {}MB 上限", max / 1024 / 1024))
+                    Err(format!("文件超过 {}MB 上限", max / 1024 / 1024).into())
                 } else {
                     let n = data.len() as u64;
-                    match tokio::fs::write(save_path, &data).await {
-                        Ok(()) => {
-                            self.release_session(server_id, session).await;
-                            Ok(n)
-                        }
-                        Err(e) => Err(format!("写入本地文件失败：{e}")),
-                    }
+                    p.check_access()?;
+                    Self::save_download(p, save_path, &data).await?;
+                    self.release_session(server_id, session).await;
+                    Ok(n)
                 }
             }
             Err(e) => Err(e),
@@ -592,12 +805,13 @@ impl SshPool {
         p: &ConnParams,
         remote_path: &str,
         cap: u64,
-    ) -> Result<(Vec<u8>, u64, bool), String> {
+    ) -> ToolResult<(Vec<u8>, u64, bool)> {
         let mut session = self.acquire_session(store, server_id, p).await?;
-        let res = Self::sftp_read_bytes(&mut session, remote_path, cap).await;
+        let res = Self::sftp_read_bytes(&mut session, p, remote_path, cap).await;
         match res {
             Ok(v) => {
                 self.release_session(server_id, session).await;
+                p.check_access()?;
                 Ok(v)
             }
             Err(e) => Err(e),
@@ -612,61 +826,53 @@ impl SshPool {
         p: &ConnParams,
         command: &str,
         timeout: Duration,
-    ) -> Result<ExecResult, String> {
-        let mut last_err = String::new();
+    ) -> ToolResult<ExecResult> {
+        let mut last_err = ToolError::from("SSH 连接失败");
         for attempt in 0..=RECONNECT_MAX {
-            let session = {
-                let mut pool = self.pool.lock().await;
-                match self.take(&mut pool, server_id) {
-                    Some(s) => Some(s),
-                    None => {
-                        if attempt > 0 {
-                            tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
-                        }
-                        match self.establish(store, server_id, p).await {
-                            Ok(s) => Some(s),
-                            Err(e) => {
-                                last_err = format!("重连失败：{e}");
-                                continue;
-                            }
-                        }
-                    }
-                }
-            };
-            let mut session = match session {
-                Some(s) => s,
-                None => continue,
-            };
-            match Self::exec_on(&mut session, command, timeout).await {
-                Ok(r) => {
-                    self.pool.lock().await.sessions.insert(server_id.to_string(), session);
-                    return Ok(r);
-                }
-                Err(e) => {
-                    last_err = e;
-                    if attempt < RECONNECT_MAX {
-                        continue; // 丢弃坏会话，下一轮自动重连
-                    }
-                }
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
             }
+            p.check_access()?;
+            let lease = match self.acquire_session(store, server_id, p).await {
+                Ok(lease) => lease,
+                Err(error @ ToolError::Rejected(_)) => return Err(error),
+                Err(error) => {
+                    last_err = error;
+                    continue;
+                }
+            };
+            let mut channel = match lease.session.channel_open_session().await {
+                Ok(channel) => channel,
+                Err(error) => {
+                    last_err = format!("打开通道失败：{error}").into();
+                    continue;
+                }
+            };
+            p.check_access()?;
+            lease.generation.check()?;
+            crate::ipc::dispatch_checkpoint()?;
+            // 发送后连接异常时，远端可能已经执行。直接报告未知，禁止自动重放。
+            if channel.exec(true, command).await.is_err() {
+                return Ok(ExecResult {
+                    status: shared::CommandOutcome::Unknown.as_str(),
+                    stdout: String::new(),
+                    stderr: "无法确认远端是否收到命令".into(),
+                    exit_code: None,
+                    truncated: false,
+                    timed_out: false,
+                });
+            }
+            let result = Self::read_channel(&mut channel, timeout).await;
+            self.release_session(server_id, lease).await;
+            return Ok(result);
         }
         Err(last_err)
     }
 
-    async fn exec_on(
-        session: &mut Handle<HostKeyVerifier>,
-        command: &str,
+    async fn read_channel(
+        channel: &mut russh::Channel<russh::client::Msg>,
         timeout: Duration,
-    ) -> Result<ExecResult, String> {
-        let mut channel = session
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("打开通道失败：{e}"))?;
-        channel
-            .exec(true, command)
-            .await
-            .map_err(|e| format!("命令下发失败：{e}"))?;
-
+    ) -> ExecResult {
         // 用字节缓冲累积，边收边限长：不会先把整段输出读进内存再截断。
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
@@ -680,15 +886,9 @@ impl SshPool {
                     match channel.wait().await {
                         Some(russh::ChannelMsg::Data { data }) => {
                             push_capped(&mut stdout, data.as_ref(), &mut truncated);
-                            if truncated {
-                                break;
-                            }
                         }
                         Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
                             push_capped(&mut stderr, data.as_ref(), &mut truncated);
-                            if truncated {
-                                break;
-                            }
                         }
                         Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
                             code = Some(exit_status);
@@ -702,13 +902,22 @@ impl SshPool {
             tokio::time::timeout_at(deadline, read).await.is_err()
         };
 
-        Ok(ExecResult {
+        ExecResult {
+            status: shared::CommandOutcome::from_exit(code, timed_out).as_str(),
             stdout: bytes_to_string(stdout),
             stderr: bytes_to_string(stderr),
             exit_code: code,
             truncated,
             timed_out,
-        })
+        }
+    }
+}
+
+struct PartialDownload(std::path::PathBuf);
+
+impl Drop for PartialDownload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -735,7 +944,6 @@ fn bytes_to_string(buf: Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Store;
 
     #[test]
     fn normalize_private_key_strips_bom_and_crlf() {
@@ -781,45 +989,7 @@ mod tests {
             ]
         );
     }
-
-    /// 反向冒烟：github.com:22 是真实 SSH 服务（禁用密码认证）。
-    /// 用错误凭据连接，预期走到「认证被拒」分支，验证握手与认证链路。
-    #[tokio::test]
-    async fn github_wrong_password_reaches_auth_rejection() {
-        let db = std::env::temp_dir().join("serverdesk-smoke-test.db");
-        let _ = std::fs::remove_file(&db);
-        let store = Arc::new(Store::open(&db).expect("temp store"));
-        let pool = SshPool::new();
-        let p = ConnParams {
-            host: "github.com".into(),
-            port: 22,
-            username: "serverdesk-smoke".into(),
-            auth: AuthMethod::Password {
-                password: "definitely-wrong".into(),
-            },
-        };
-        let res = tokio::time::timeout(
-            Duration::from_secs(20),
-            pool.establish(&store, "smoke-1", &p),
-        )
-        .await;
-        let inner = match res {
-            Err(_) => {
-                println!("SKIP: github.com:22 网络不可达，冒烟跳过");
-                return;
-            }
-            Ok(v) => v,
-        };
-        match inner {
-            Err(msg) => {
-                assert!(
-                    msg.contains("认证失败") || msg.contains("认证过程出错"),
-                    "期望认证被拒，实际错误：{msg}"
-                );
-                println!("PASS: {msg}");
-            }
-            Ok(_) => panic!("错误密码不应认证成功"),
-        }
-        let _ = std::fs::remove_file(&db);
-    }
 }
+
+#[cfg(test)]
+mod dispatch_tests;

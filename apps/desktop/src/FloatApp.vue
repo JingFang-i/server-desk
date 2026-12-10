@@ -6,7 +6,7 @@ import PelicanHead from "./components/PelicanHead.vue";
 import bellUrl from "./assets/bicycle-bell.wav";
 import { api } from "./api";
 import pelicanCallUrl from "./assets/pelican-call.wav";
-import { useActivityStore, type ActivityItem } from "./stores/activity";
+import { activityLabel, useActivityStore, type ActivityItem } from "./stores/activity";
 
 const activity = useActivityStore();
 const historyOpen = ref(false);
@@ -98,6 +98,7 @@ const toolLabels: Record<string, string> = {
   write_file: "文件写入", append_file: "文件追加", upload_file: "文件上传",
   download_file: "文件下载", restore_file: "文件恢复", tail_log: "日志读取",
   log_search: "日志搜索", list_services: "服务查询", port_check: "端口检查",
+  list_file_backups: "文件备份", get_call_status: "调用状态",
 };
 function toolLabel(item: ActivityItem) {
   return toolLabels[item.tool.replace(/^mcp_/, "")] ?? item.tool;
@@ -237,7 +238,7 @@ onUnmounted(() => {
             <span class="history-name" :title="`${item.server || '全局'} · ${item.tool}`">
               {{ item.server || "全局" }} · {{ item.tool }}
             </span>
-            <span class="history-state">{{ item.running ? "执行中" : item.ok ? "完成" : "失败／拦截" }}</span>
+            <span class="history-state">{{ activityLabel(item) }}</span>
           </summary>
           <pre v-if="item.detail" tabindex="0">{{ item.detail }}</pre>
           <p v-else class="history-empty">无调用详情</p>
@@ -381,7 +382,7 @@ onUnmounted(() => {
 
       <div v-if="recent.length" class="tracks" aria-label="最近调用的车辙">
         <button v-for="item in recent.slice(0, 5)" :key="item.id" type="button" :class="{ failed: item.ok === false, running: item.running }"
-          :title="item.tool + ' · ' + (item.running ? '执行中' : item.ok ? '完成' : '未完成')"
+          :title="toolLabel(item) + ' · ' + activityLabel(item)"
           :aria-label="'查看 ' + (item.server || '全局') + ' 的 ' + item.tool + ' 记录'" @click.stop="showEntry(item)">
           {{ item.running ? '•' : item.ok ? '✓' : '!' }}
         </button>

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 const META_GUARD_CONFIG: &str = "guard_config";
 const META_MCP_ENABLED: &str = "mcp_enabled";
-pub const APPROVAL_TIMEOUT_SECS: u64 = 120;
 
 /// 用户可维护的拦截/审批规则（子串匹配，大小写不敏感）。
 ///
@@ -19,7 +18,7 @@ pub const APPROVAL_TIMEOUT_SECS: u64 = 120;
 /// 未知字段丢弃——于是「白名单模式 / 速率限制 / 严格分组」永远存不进去（只读模式是单词，
 /// 恰好命中，才显得「有的能存有的不能」）。旧库里已存的 JSON 是 snake_case，靠 alias 兼容。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GuardRules {
     /// 硬拒绝（AI 不可执行，也不可申请审批）
     pub deny: Vec<String>,
@@ -40,11 +39,26 @@ pub struct GuardRules {
     pub strict_groups: Vec<String>,
 }
 
+/// R4 以前只有两组规则。只接受这个确切的旧结构，避免把缺字段的新配置当旧版加载。
+fn stored_rules(json: &str) -> Result<GuardRules, &'static str> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyRules {
+        deny: Vec<String>,
+        approval: Vec<String>,
+    }
+    serde_json::from_str(json).or_else(|_| {
+        let old: LegacyRules = serde_json::from_str(json).map_err(|_| "已保存的安全规则格式无效")?;
+        Ok(GuardRules { deny: old.deny, approval: old.approval, ..GuardRules::default() })
+    })
+}
+
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GuardRuleScope {
     #[default]
     All,
+    Repair,
     Rules,
     Policy,
 }
@@ -284,7 +298,7 @@ impl LeakGuard {
         .collect();
         let out_scrubbers = vec![
             (
-                Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
+                Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)")
                     .expect("pem regex"),
                 "[REDACTED-PRIVATE-KEY]",
             ),
@@ -293,9 +307,15 @@ impl LeakGuard {
                 Regex::new(r"(?i)((?:https?|rediss?)://)[^/\s:@]*:[^/\s@]+@").expect("url cred regex"),
                 "$1[REDACTED]@",
             ),
+            // 保留 JSON 键、引号和相邻字段，让脱敏后的配置仍可读取。
+            (
+                Regex::new(r#"(?i)("(?:pass(?:word)?|pwd|secret|api[_-]?key|access[_-]?key|token|credential)s?"\s*:\s*)"(?:\\.|[^"\\])*(?:"|\z)"#)
+                    .expect("JSON 凭据字段正则"),
+                r#"$1"[REDACTED]""#,
+            ),
             // 键值形态：password=hunter2 / token: xxx / api_key=...
             (
-                Regex::new(r"(?i)\b(pass(?:word)?|pwd|secret|api[_-]?key|access[_-]?key|token|credential)s?\b\s*[=:]\s*\S+")
+                Regex::new(r#"(?i)\b(pass(?:word)?|pwd|secret|api[_-]?key|access[_-]?key|token|credential)s?\b\s*[=:]\s*(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|\S+)"#)
                     .expect("cred regex"),
                 "$1=[REDACTED]",
             ),
@@ -326,7 +346,7 @@ impl LeakGuard {
             ),
             (Regex::new(r"AKIA[0-9A-Z]{16}").expect("aws regex"), "[REDACTED-AWS-KEY]"),
             (
-                Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-]{16,}").expect("auth regex"),
+                Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/\-=]{16,}").expect("auth regex"),
                 "$1 [REDACTED]",
             ),
         ];
@@ -341,6 +361,7 @@ impl LeakGuard {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuardInfo {
+    pub load_error: Option<String>,
     pub deny: Vec<String>,
     pub approval: Vec<String>,
     pub ai_enabled: bool,
@@ -450,6 +471,7 @@ const WRITE_PATH_DENY: &[&str] = &[
 ];
 
 struct GuardInner {
+    load_error: Option<String>,
     rules: GuardRules,
     leak: LeakGuard,
     ai_enabled: bool,
@@ -464,21 +486,27 @@ pub struct Guard {
 impl Guard {
     /// 启动时从 meta 加载（无配置则用默认规则）。
     pub fn load(store: &Store) -> Self {
-        let rules = store
-            .get_meta(META_GUARD_CONFIG)
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<GuardRules>(&s).ok())
-            .unwrap_or_default();
-        let ai_enabled = store
-            .get_meta(META_MCP_ENABLED)
-            .ok()
-            .flatten()
-            .map(|s| s == "1")
-            .unwrap_or(false);
+        let rules = store.get_meta(META_GUARD_CONFIG)
+            .map_err(|_| "无法读取安全规则")
+            .and_then(|raw| match raw {
+                None => Ok(GuardRules::default()),
+                Some(json) => stored_rules(&json),
+            });
+        let enabled = store.get_meta(META_MCP_ENABLED)
+            .map_err(|_| "无法读取 MCP 开关")
+            .and_then(|value| match value.as_deref() {
+                Some("1") => Ok(true),
+                Some("0") | None => Ok(false),
+                _ => Err("已保存的 MCP 开关无效"),
+            });
+        let load_error = rules.as_ref().err().or(enabled.as_ref().err())
+            .map(|reason| format!("{reason}，MCP 已暂停。请核对两张策略卡片后保存完整配置。"));
+        let ai_enabled = load_error.is_none() && enabled.unwrap_or(false);
+        let rules = rules.unwrap_or_default();
         Self {
             inner: Arc::new(RwLock::new(GuardInner {
                 rules,
+                load_error,
                 leak: LeakGuard::build(),
                 ai_enabled,
             })),
@@ -492,6 +520,7 @@ impl Guard {
     pub fn info(&self) -> GuardInfo {
         let g = self.read();
         GuardInfo {
+            load_error: g.load_error.clone(),
             deny: g.rules.deny.clone(),
             approval: g.rules.approval.clone(),
             ai_enabled: g.ai_enabled,
@@ -526,6 +555,10 @@ impl Guard {
         }))
     }
 
+    pub fn access_error(&self) -> Option<String> {
+        self.read().load_error.clone()
+    }
+
     pub fn ai_enabled(&self) -> bool {
         self.read().ai_enabled
     }
@@ -533,8 +566,22 @@ impl Guard {
     /// 保存指定卡片的字段。使用当前规则补齐未提交的字段，避免旧表单覆盖新策略。
     pub fn set_rules(&self, store: &Store, rules: GuardRules, scope: GuardRuleScope) -> Result<(), String> {
         let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        if g.load_error.is_some() && !matches!(scope, GuardRuleScope::Repair) {
+            return Err("安全配置异常，请核对后保存完整配置".into());
+        }
         let mut next = g.rules.clone();
         match scope {
+            GuardRuleScope::Repair => {
+                if g.load_error.is_none() {
+                    return Err("安全配置已经恢复，请刷新后再操作".into());
+                }
+                let json = serde_json::to_string(&rules).map_err(|e| e.to_string())?;
+                store.set_meta_values(&[(META_GUARD_CONFIG, &json), (META_MCP_ENABLED, "0")])?;
+                g.rules = rules;
+                g.ai_enabled = false;
+                g.load_error = None;
+                return Ok(());
+            }
             GuardRuleScope::All => next = rules,
             GuardRuleScope::Rules => {
                 next.deny = rules.deny;
@@ -558,6 +605,7 @@ impl Guard {
 
     pub fn rename_group(&self, store: &Store, from: &str, to: &str) -> Result<usize, String> {
         let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(error) = &g.load_error { return Err(error.clone()); }
         if !g.rules.strict_groups.iter().any(|name| group_matches(name, from)) {
             return store.rename_group(from, to, &[]);
         }
@@ -573,11 +621,13 @@ impl Guard {
     }
 
     pub fn set_ai_enabled(&self, store: &Store, enabled: bool) -> Result<(), String> {
-        {
-            let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            g.ai_enabled = enabled;
+        let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        if enabled {
+            if let Some(error) = &g.load_error { return Err(error.clone()); }
         }
-        store.set_meta(META_MCP_ENABLED, if enabled { "1" } else { "0" })
+        store.set_meta(META_MCP_ENABLED, if enabled { "1" } else { "0" })?;
+        g.ai_enabled = enabled;
+        Ok(())
     }
 
     /// 对 AI 命令做安全判定：泄露防护 → 只读模式 → 硬黑名单 → 白名单模式 → 审批名单 → 放行。
@@ -748,7 +798,9 @@ impl Guard {
         let g = self.read();
         let mut s = text.to_string();
         for (re, repl) in &g.leak.out_scrubbers {
-            s = re.replace_all(&s, *repl).to_string();
+            if let std::borrow::Cow::Owned(redacted) = re.replace_all(&s, *repl) {
+                s = redacted;
+            }
         }
         s
     }
@@ -768,6 +820,7 @@ mod tests {
     fn guard() -> Guard {
         Guard {
             inner: Arc::new(RwLock::new(GuardInner {
+                load_error: None,
                 rules: GuardRules::default(),
                 leak: LeakGuard::build(),
                 ai_enabled: true,
@@ -779,11 +832,59 @@ mod tests {
     fn guard_rules(rules: GuardRules) -> Guard {
         Guard {
             inner: Arc::new(RwLock::new(GuardInner {
+                load_error: None,
                 rules,
                 leak: LeakGuard::build(),
                 ai_enabled: true,
             })),
         }
+    }
+
+    #[test]
+    fn damaged_policy_pauses_until_explicit_full_repair() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.set_meta(META_MCP_ENABLED, "1").unwrap();
+        assert!(Guard::load(&store).ai_enabled());
+        for damaged in ["{", "{}", r#"{"readonly":"invalid"}"#, r#"{"unknown_rule":true}"#,
+            r#"{"deny":[],"approval":[],"readonly":false}"#] {
+            store.set_meta(META_GUARD_CONFIG, damaged).unwrap();
+            let guard = Guard::load(&store);
+            assert!(guard.info().load_error.is_some());
+            assert!(!guard.ai_enabled());
+            assert!(guard.set_ai_enabled(&store, true).is_err());
+            assert!(guard.set_rules(&store, GuardRules::default(), GuardRuleScope::Policy).is_err());
+            assert_eq!(store.get_meta(META_GUARD_CONFIG).unwrap().as_deref(), Some(damaged));
+        }
+        let guard = Guard::load(&store);
+        guard.set_rules(&store, GuardRules { readonly: true, ..Default::default() }, GuardRuleScope::Repair).unwrap();
+        let reloaded = Guard::load(&store);
+        assert!(reloaded.access_error().is_none());
+        assert!(reloaded.is_readonly());
+        assert!(!reloaded.ai_enabled());
+        store.set_meta(META_MCP_ENABLED, "invalid").unwrap();
+        let guard = Guard::load(&store);
+        assert!(guard.is_readonly());
+        assert!(guard.access_error().is_some());
+        assert!(!guard.ai_enabled());
+        store.set_meta(META_GUARD_CONFIG, r#"{"deny":["demo-old"],"approval":[]}"#).unwrap();
+        store.set_meta(META_MCP_ENABLED, "1").unwrap();
+        let legacy = Guard::load(&store);
+        assert!(legacy.ai_enabled());
+        assert!(matches!(legacy.evaluate("demo-old"), Decision::Blocked(_)));
+    }
+
+    #[test]
+    fn unreadable_policy_store_is_not_a_new_install() {
+        let dir = std::env::temp_dir().join(format!("sd-policy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.db");
+        let store = Store::open(&path).unwrap();
+        rusqlite::Connection::open(&path).unwrap().execute("DROP TABLE meta", []).unwrap();
+        let guard = Guard::load(&store);
+        assert!(guard.access_error().is_some());
+        assert!(!guard.ai_enabled());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1141,6 +1242,18 @@ mod tests {
     #[test]
     fn sanitizes_sensitive_output() {
         let g = guard();
+        let json = g.sanitize(r#"{"password":"fixture \"quoted\" value","port":22}"#);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({"password":"[REDACTED]","port":22}),
+        );
+        for value in [
+            r#"{"password": "公共测试标记 fixture value"}"#,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n",
+            "Authorization: Basic MDEyMzQ1Njc4OSthL2M=/fixture",
+        ] {
+            assert!(!g.sanitize(value).contains("fixture"));
+        }
         let out = g.sanitize(
             "password=hunter2\n\
              -----BEGIN OPENSSH PRIVATE KEY-----\nabc\ndef\n-----END OPENSSH PRIVATE KEY-----\n\
@@ -1158,7 +1271,7 @@ mod tests {
     async fn approval_decide_flow() {
         let q = Approvals::default();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let pending = q.create("s1", "srv-01", "dd if=/dev/zero of=/tmp/x", None, tx);
+        let pending = q.create_with_preview("s1", "srv-01", "测试命令", None, tx, Default::default());
         assert_eq!(q.pending().len(), 1);
         assert!(q.decide(&pending.id, true));
         assert_eq!(rx.await, Ok(true));
@@ -1169,7 +1282,7 @@ mod tests {
     async fn approval_reject_flow() {
         let q = Approvals::default();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let pending = q.create("s1", "srv-01", "reboot", None, tx);
+        let pending = q.create_with_preview("s1", "srv-01", "测试命令", None, tx, Default::default());
         assert!(q.decide(&pending.id, false));
         assert_eq!(rx.await, Ok(false));
     }
@@ -1188,6 +1301,7 @@ mod r4_tests {
     fn guard_with(rules: GuardRules) -> Guard {
         Guard {
             inner: Arc::new(RwLock::new(GuardInner {
+                load_error: None,
                 rules,
                 leak: LeakGuard::build(),
                 ai_enabled: true,

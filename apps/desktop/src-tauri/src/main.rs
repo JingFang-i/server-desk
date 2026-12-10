@@ -19,13 +19,16 @@ mod ssh;
 mod state;
 mod store;
 mod text;
+mod tool_error;
 mod vault;
 
 #[cfg(target_os = "macos")]
 use tauri::menu::SubmenuBuilder;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 use tauri::menu::PredefinedMenuItem;
-use tauri::menu::{MenuBuilder, MenuItem};
+use tauri::menu::MenuBuilder;
+#[cfg(not(windows))]
+use tauri::menu::MenuItem;
 use state::AppState;
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,56 +116,46 @@ fn main() {
             // AI 下载目录里的明文文件 7 天后自动清理（配置文件常带口令/令牌）
             ops::cleanup_downloads_on_startup(&dir);
 
-            // 关闭主窗口 = 收起来，不退出：悬浮窗和托盘还在，随时能再打开。
-            // 真正退出只有托盘「退出 ServerDesk」（或 Cmd+Q）。
-            if let Some(main) = app.get_webview_window("main") {
-                let win = main.clone();
-                main.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = win.hide();
-                    }
-                });
-            }
-
-            // 原生应用菜单：mac/win 菜单里提供「检查更新」「锁定保险库」入口，
-            // 触发后以事件形式转给前端（复用 UpdatePrompt 的检查与锁屏流程）
-            let check_item = MenuItem::with_id(
-                app,
-                "menu-check-update",
-                "检查更新…",
-                true,
-                if cfg!(target_os = "macos") { Some("Cmd+U") } else { Some("Ctrl+U") },
-            )?;
-            let lock_item = MenuItem::with_id(
-                app,
-                "menu-lock-vault",
-                "锁定保险库",
-                true,
-                if cfg!(target_os = "macos") { Some("Cmd+L") } else { Some("Ctrl+L") },
-            )?;
-            #[cfg(target_os = "macos")]
+            // Windows 使用工作区内的菜单，保留系统标题栏的贴靠与窗口控制。
+            #[cfg(not(windows))]
             {
-                let sub = SubmenuBuilder::new(app, "ServerDesk")
-                    .about(None)
-                    .separator()
-                    .item(&check_item)
-                    .separator()
-                    .item(&lock_item)
-                    .separator()
-                    .quit()
-                    .build()?;
-                app.set_menu(MenuBuilder::new(app).item(&sub).build()?)?;
-            }
-            #[cfg(not(target_os = "macos"))]
-            if let Some(main) = app.get_webview_window("main") {
-                // 应用级菜单会被后续创建的悬浮窗继承，占用它的绘制区域。
-                let quit_item = PredefinedMenuItem::quit(app, None)?;
-                let sep_item = PredefinedMenuItem::separator(app)?;
-                let menu = MenuBuilder::new(app)
-                    .items(&[&check_item, &lock_item, &sep_item, &quit_item])
-                    .build()?;
-                main.set_menu(menu)?;
+                let check_item = MenuItem::with_id(
+                    app,
+                    "menu-check-update",
+                    "检查更新…",
+                    true,
+                    if cfg!(target_os = "macos") { Some("Cmd+U") } else { Some("Ctrl+U") },
+                )?;
+                let lock_item = MenuItem::with_id(
+                    app,
+                    "menu-lock-vault",
+                    "锁定保险库",
+                    true,
+                    if cfg!(target_os = "macos") { Some("Cmd+L") } else { Some("Ctrl+L") },
+                )?;
+                #[cfg(target_os = "macos")]
+                {
+                    let sub = SubmenuBuilder::new(app, "ServerDesk")
+                        .about(None)
+                        .separator()
+                        .item(&check_item)
+                        .separator()
+                        .item(&lock_item)
+                        .separator()
+                        .quit()
+                        .build()?;
+                    app.set_menu(MenuBuilder::new(app).item(&sub).build()?)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                if let Some(main) = app.get_webview_window("main") {
+                    // 应用级菜单会被后续创建的悬浮窗继承，占用它的绘制区域。
+                    let quit_item = PredefinedMenuItem::quit(app, None)?;
+                    let sep_item = PredefinedMenuItem::separator(app)?;
+                    let menu = MenuBuilder::new(app)
+                        .items(&[&check_item, &lock_item, &sep_item, &quit_item])
+                        .build()?;
+                    main.set_menu(menu)?;
+                }
             }
             app.on_menu_event(move |handle, event| {
                 let _ = match event.id().as_ref() {
@@ -275,6 +268,9 @@ fn main() {
                 audit_failures: std::sync::atomic::AtomicU64::new(0),
             });
             app.manage(state.clone());
+            if let Some(error) = state.guard.access_error() {
+                ops::audit(&state, "system", None, "guard_load", &error, "failed");
+            }
             notify::check_startup_permission(app.handle());
 
             // AI 实时活动悬浮窗：与主窗口同生共死的对等窗口，启动即常驻显示。
@@ -299,7 +295,7 @@ fn main() {
             }
 
             // 菜单栏常驻图标：主窗口关掉之后靠它回来；真正退出也在这里。
-            match app.default_window_icon().cloned() {
+            let tray_available = match app.default_window_icon().cloned() {
                 Some(icon) => {
                     let tray_menu = MenuBuilder::new(app)
                         .text("tray-open-main", "打开主界面")
@@ -334,7 +330,7 @@ fn main() {
                         })
                         .build(app)
                     {
-                        eprintln!("托盘图标创建失败（关闭主窗口后将无法从菜单栏唤起）: {e}");
+                        eprintln!("托盘图标创建失败: {e}");
                         ops::audit(
                             &state,
                             "user",
@@ -343,9 +339,29 @@ fn main() {
                             &format!("托盘图标创建失败：{e}"),
                             "failed",
                         );
+                        false
+                    } else {
+                        true
                     }
                 }
-                None => eprintln!("没有可用的应用图标，托盘不可用"),
+                None => {
+                    eprintln!("没有可用的应用图标，托盘不可用");
+                    false
+                }
+            };
+            if let Some(main) = app.get_webview_window("main") {
+                let win = main.clone();
+                main.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if tray_available {
+                            api.prevent_close();
+                            let _ = win.hide();
+                        } else {
+                            // 没有托盘入口时，关闭窗口应一并退出后台进程和悬浮窗。
+                            win.app_handle().exit(0);
+                        }
+                    }
+                });
             }
 
             // 本地 IPC（MCP sidecar 桥）：token 文件 0600，端口随机

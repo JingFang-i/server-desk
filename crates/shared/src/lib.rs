@@ -73,6 +73,10 @@ pub struct IpcRequest {
     /// sidecar 进程级会话 id（同一次 MCP 客户端会话聚合审计用）
     #[serde(default)]
     pub session: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
 }
 
 /// 主应用 → sidecar 的统一应答。
@@ -83,15 +87,67 @@ pub struct IpcResponse {
     pub data: serde_json::Value,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 impl IpcResponse {
     pub fn ok(data: serde_json::Value) -> Self {
-        Self { ok: true, data, error: None }
+        Self { ok: true, data, error: None, status: None }
     }
     pub fn err(msg: impl Into<String>) -> Self {
-        Self { ok: false, data: serde_json::Value::Null, error: Some(msg.into()) }
+        Self { ok: false, data: serde_json::Value::Null, error: Some(msg.into()), status: None }
     }
+}
+
+
+/// 命令执行结果由远端退出码和本地计时器共同决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandOutcome {
+    Succeeded,
+    Failed,
+    TimedOut,
+    Unknown,
+}
+
+impl CommandOutcome {
+    pub fn from_exit(exit_code: Option<u32>, timed_out: bool) -> Self {
+        match (exit_code, timed_out) {
+            (_, true) => Self::TimedOut,
+            (Some(0), false) => Self::Succeeded,
+            (Some(_), false) => Self::Failed,
+            (None, false) => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "success",
+            Self::Failed => "failed",
+            Self::TimedOut => "timeout",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// 同机两进程交换绝对截止时间，在各自进程内换算为单调时钟。
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis() as u64
+}
+
+/// 包括语义审查、人工审批、建连和执行。批量最多 20 台、并发 5 台。
+pub fn call_budget(tool: &str, args: &serde_json::Value) -> std::time::Duration {
+    // 预留 120 秒审批，余量覆盖模型审查与连接建立。文件传输另留 I/O 预算。
+    let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(30);
+    let secs = match tool {
+        "list_servers" | "list_file_backups" | "get_call_status" => 15,
+        "exec_command" => 180 + timeout.clamp(1, 300),
+        "exec_batch" => 180 + 4 * (30 + timeout.clamp(5, 120)),
+        "upload_file" | "download_file" | "write_file" | "append_file" | "restore_file" => 600,
+        _ => 180,
+    };
+    std::time::Duration::from_secs(secs)
 }
 
 /// 应用数据目录（主应用 Tauri app_data_dir 与 sidecar 推导保持一致）。
@@ -103,7 +159,7 @@ pub fn data_dir() -> Option<std::path::PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA").map(|h| std::path::PathBuf::from(h).join("com.qsmx.serverdesk"))
+        dirs::data_dir().map(|dir| dir.join("com.qsmx.serverdesk"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -143,6 +199,7 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
     "exec_batch",
     "read_file",
     "write_file",
+    "get_call_status",
 ];
 
 /// 审计动作名（单一来源）。Rust 写入、`api/index.ts` 的 `AuditAction`、前端筛选共用这一套。
@@ -166,6 +223,8 @@ pub mod action {
     pub const MCP_LIST_SERVERS: &str = "mcp_list_servers";
     pub const MCP_APPROVAL_REQUESTED: &str = "mcp_approval_requested";
     pub const MCP_APPROVAL_GRANTED: &str = "mcp_approval_granted";
+    pub const MCP_GET_CALL_STATUS: &str = "mcp_get_call_status";
+    pub const MCP_CALL_FINISHED: &str = "mcp_call_finished";
     pub const MCP_SET_ENABLED: &str = "mcp_set_enabled";
     /// AI 智能审查（R8）：审查步骤本身的审计动作，结论写在 outcome
     /// （约定：ok:ai_review:{verdict} 为正常路径；ai_review:degraded:* 为降级）
@@ -191,6 +250,8 @@ pub mod action {
         MCP_LIST_SERVERS,
         MCP_APPROVAL_REQUESTED,
         MCP_APPROVAL_GRANTED,
+        MCP_GET_CALL_STATUS,
+        MCP_CALL_FINISHED,
         MCP_SET_ENABLED,
         AI_REVIEW,
     ];

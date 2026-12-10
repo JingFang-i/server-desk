@@ -189,7 +189,7 @@ impl Vault {
         let g = self.inner();
         VaultStatus {
             initialized: g.wrapped_dek.is_some() && !g.salt_hex.is_empty(),
-            unlocked: g.dek.is_some(),
+            unlocked: g.dek.is_some() && !Self::expired(&g),
             auto_lock_minutes: g.auto_lock_minutes,
             keychain_auto_unlock: g.keychain_auto_unlock,
         }
@@ -254,7 +254,8 @@ impl Vault {
     }
 
     pub fn is_unlocked(&self) -> bool {
-        self.inner().dek.is_some()
+        let g = self.inner();
+        g.dek.is_some() && !Self::expired(&g)
     }
 
     /// 取 DEK（同时刷新活动时间）；若已越过空闲阈值则先自动锁定。
@@ -269,11 +270,29 @@ impl Vault {
         }
     }
 
+    /// 后台脱敏只在保险库仍有效时临时借用 DEK，不延长解锁时间。
+    pub(crate) fn dek_for_display(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
+        let g = self.inner();
+        if Self::expired(&g) {
+            return Err(VaultError::Locked);
+        }
+        g.dek.clone().ok_or(VaultError::Locked)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlocked_for_test(dek: [u8; KEY_LEN]) -> Self {
+        // 仅内存夹具，避免测试读写系统钥匙串。
+        let vault = Self::open(Path::new("."), Path::new(":memory:")).unwrap();
+        vault.inner().dek = Some(Zeroizing::new(dek));
+        vault
+    }
+
+    fn expired(g: &Inner) -> bool {
+        g.auto_lock_minutes > 0 && g.last_activity.elapsed().as_secs() >= g.auto_lock_minutes * 60
+    }
+
     fn auto_lock_if_expired(&self, g: &mut Inner) {
-        if g.dek.is_some()
-            && g.auto_lock_minutes > 0
-            && g.last_activity.elapsed().as_secs() >= g.auto_lock_minutes * 60
-        {
+        if g.dek.is_some() && Self::expired(g) {
             g.dek = None;
         }
     }
@@ -423,5 +442,27 @@ impl Vault {
         }
         crypto::remove_legacy_key(&self.dir);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_reads_respect_idle_deadline_without_refreshing_it() {
+        let vault = Vault::unlocked_for_test([7; KEY_LEN]);
+        let before = vault.inner().last_activity;
+        assert!(vault.dek_for_display().is_ok());
+        assert_eq!(vault.inner().last_activity, before);
+        {
+            let mut inner = vault.inner();
+            inner.auto_lock_minutes = 1;
+            inner.last_activity = before - std::time::Duration::from_secs(61);
+        }
+        assert!(vault.dek_for_display().is_err());
+        assert!(!vault.is_unlocked());
+        assert!(!vault.status().unlocked);
+        assert!(vault.check_auto_lock(), "后台仍能发出自动锁定事件");
     }
 }

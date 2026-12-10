@@ -6,3 +6,7 @@ edition.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# 与 Tauri 的 app_data_dir 使用同一套 Windows 已知文件夹解析。
+dirs = "7"

@@ -6,7 +6,7 @@ use crate::review::config::ReviewConfig;
 use crate::review::ReviewContext;
 
 /// 默认提示词的版本。修改判定规则时同步更新。
-pub const DEFAULT_PROMPT_VERSION: &str = "v4";
+pub const DEFAULT_PROMPT_VERSION: &str = "v5";
 
 /// 内置默认系统提示词。缓存同时使用版本和生效的提示词正文。
 pub fn system_prompt() -> String {
@@ -21,7 +21,7 @@ pub fn system_prompt() -> String {
         "allow：所有可能执行的部分均明确只读且影响可预期。典型场景为 uptime、df、ps、journalctl 和 systemctl status 查询，以及明确的非敏感健康检查。按完整用法判定。",
         "",
         "只输出一个合法 JSON 对象，不加代码块或解释。四个字段必填。",
-        "verdict 取 allow、review、deny 之一。risk 取 low、medium、high、critical 之一，与结论一致。",
+        "verdict 取 allow、review、deny 之一。risk 取 low、medium、high、critical 之一。high 和 critical 至少需要 review。",
         "reason 用一句中文说明决定结论的动作和后果，最多 60 字。categories 为数组，从 destructive、credential、network、privilege、service、data、unknown 中选至多两项，无适用类别时用 []。",
         "",
         "判定示例",

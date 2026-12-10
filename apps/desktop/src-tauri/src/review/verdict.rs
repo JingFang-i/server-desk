@@ -8,7 +8,7 @@ use crate::guard::Decision;
 use crate::review::config::{DenyMode, FailurePolicy, ReviewConfig};
 use crate::text::truncate;
 
-/// AI 风险分级（展示与日志用，不参与合并序）。
+/// AI 风险分级。高风险及严重风险与放行结论冲突，需转人工。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
     Low,
@@ -127,6 +127,7 @@ pub(super) fn parse_redacted(
         return Err("模型未返回 JSON 对象".to_string());
     }
     let mut selected: Option<AiReview> = None;
+    let mut any_format_issue = false;
     for obj in &objects {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(obj) else {
             continue;
@@ -155,8 +156,13 @@ pub(super) fn parse_redacted(
                 "destructive" | "credential" | "network" | "privilege" | "service" | "data" | "unknown"
             )))
         });
-        let format_issue = verdict.is_none() || risk.is_none() || reason.is_empty() || !categories_valid;
+        let conflict = verdict == Some(AiVerdict::Allow) && matches!(risk, Some(Risk::High | Risk::Critical));
+        let format_issue = conflict || verdict.is_none() || risk.is_none() || reason.is_empty() || !categories_valid;
+        any_format_issue |= format_issue;
         let (verdict, reason) = match verdict {
+            Some(AiVerdict::Allow) if conflict => {
+                (AiVerdict::Review, "模型给出放行结论，但标记了高风险或严重风险，需人工确认".into())
+            }
             Some(AiVerdict::Allow) if format_issue => {
                 (AiVerdict::Review, "模型放行结论缺少必填字段或字段无效，需人工确认".into())
             }
@@ -172,7 +178,9 @@ pub(super) fn parse_redacted(
             AiVerdict::Review => 1,
             AiVerdict::Deny => 2,
         };
-        if selected.as_ref().is_none_or(|current| severity(verdict) >= severity(current.verdict)) {
+        if selected.as_ref().is_none_or(|current| {
+            (severity(verdict), format_issue) >= (severity(current.verdict), current.format_issue)
+        }) {
             selected = Some(AiReview {
                 verdict,
                 risk: risk.unwrap_or(Risk::Medium),
@@ -187,7 +195,9 @@ pub(super) fn parse_redacted(
             });
         }
     }
-    if let Some(review) = selected {
+    if let Some(mut review) = selected {
+        // 其他候选结论存在冲突时，即使最终取到明确拒绝，也不能缓存这次响应。
+        review.format_issue = any_format_issue;
         return Ok(review);
     }
     if objects.iter().any(|obj| serde_json::from_str::<serde_json::Value>(obj).is_ok()) {
@@ -450,6 +460,29 @@ mod tests {
         let mixed = r#"{"verdict":"allow","risk":"low","reason":"只读","categories":[]}
                        {"verdict":"deny","risk":"high","reason":"风险较高","categories":[]}"#;
         assert_eq!(parse(mixed).unwrap().verdict, AiVerdict::Deny);
+    }
+
+    #[test]
+    fn high_risk_allow_requires_approval_even_with_permissive_failure_policy() {
+        let cfg = ReviewConfig {
+            failure_policy: FailurePolicy::Allow,
+            ..ReviewConfig::default()
+        };
+        for risk in ["high", "critical"] {
+            let conflict = serde_json::json!({"verdict":"pass","risk":risk,"reason":"只读","categories":[]}).to_string();
+            let second = r#"{"verdict":"review","risk":"medium","reason":"复核","categories":[]}"#;
+            for text in [conflict.clone(), format!("{conflict}\n{second}"), format!("{second}\n{conflict}")] {
+                let ai = parse(&text).unwrap();
+                assert_eq!(ai.verdict, AiVerdict::Review);
+                assert!(ai.format_issue);
+                assert!(ai.reason.contains("高风险"));
+                assert!(matches!(merge(&Decision::Allow, &Ok(ai), &cfg), Decision::NeedsApproval(_)));
+            }
+            let deny = r#"{"verdict":"deny","risk":"high","reason":"拒绝","categories":[]}"#;
+            let ai = parse(&format!("{deny}\n{conflict}")).unwrap();
+            assert_eq!(ai.verdict, AiVerdict::Deny);
+            assert!(ai.format_issue);
+        }
     }
 
     #[test]

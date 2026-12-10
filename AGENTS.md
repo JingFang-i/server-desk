@@ -43,10 +43,10 @@ docs/                     # 方案与各里程碑验收文档（plan.md、m1~m5�
 | `backup.rs` / `fbackups.rs` | 加密备份导出/恢复；AI 写文件前的自动备份与回滚 | |
 | `commands.rs` / `ipc.rs` | Tauri IPC 命令层 | |
 
-`apps/mcp-sidecar/src/main.rs`：stdio MCP Server，共 **16 个工具**
+`apps/mcp-sidecar/src/main.rs`：stdio MCP Server，共 **17 个工具**
 （list_servers / server_status / exec_command / exec_batch / list_files /
 read_file / tail_log / log_search / list_services / port_check /
-upload_file / download_file / append_file / write_file / list_file_backups / restore_file）。
+upload_file / download_file / append_file / write_file / list_file_backups / restore_file / get_call_status）。
 新增工具时同步更新：sidecar `main.rs` → `crates/shared` 契约 → `guard.rs` 管线 → README 工具数 → docs 验收文档。
 
 ## 常用命令

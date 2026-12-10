@@ -13,6 +13,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, type VaultStatus } from "./api";
 import logoUrl from "./assets/logo.png";
 import ApprovalAlert from "./components/ApprovalAlert.vue";
+import WindowsAppMenu from "./components/WindowsAppMenu.vue";
 import UpdatePrompt from "./components/UpdatePrompt.vue";
 import ServersView from "./views/ServersView.vue";
 import SettingsView from "./views/SettingsView.vue";
@@ -21,7 +22,7 @@ import AuditView from "./views/AuditView.vue";
 import BackupView from "./views/BackupView.vue";
 import ChangeLogView from "./views/ChangeLogView.vue";
 import LockGate from "./views/LockGate.vue";
-import { useActivityStore } from "./stores/activity";
+import { activityLabel, useActivityStore } from "./stores/activity";
 import { matchesServer, useServersStore } from "./stores/servers";
 
 const pages = {
@@ -57,6 +58,9 @@ const searchInput = ref<InputInst | null>(null);
 const focusRequest = ref<{ id: string } | null>(null);
 
 const rootStyle = getComputedStyle(document.documentElement);
+const isWindows = /^Win/i.test(navigator.platform);
+const updater = ref<InstanceType<typeof UpdatePrompt> | null>(null);
+function checkForUpdates() { void updater.value?.check(true); }
 const searchShortcut = /Mac/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
 const token = (name: string) => rootStyle.getPropertyValue(name).trim();
 const theme: GlobalThemeOverrides = {
@@ -168,6 +172,14 @@ function onResultKey(event: KeyboardEvent) {
 }
 
 function onShortcut(event: KeyboardEvent) {
+  if (isWindows && event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey &&
+    !event.isComposing && event.keyCode !== 229 && ["u", "l"].includes(event.key.toLowerCase())) {
+    event.preventDefault();
+    if (event.repeat) return;
+    if (event.key.toLowerCase() === "u") checkForUpdates();
+    else if (unlocked.value) void lockVault();
+    return;
+  }
   if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey ||
     event.key.toLowerCase() !== "k" || event.isComposing || event.keyCode === 229 ||
     !unlocked.value || document.activeElement?.closest('[role="dialog"], [aria-modal="true"]')) return;
@@ -246,7 +258,8 @@ onUnmounted(() => {
       <n-notification-provider placement="top-right" :max="3">
         <ApprovalAlert ref="approvalAlert" :current-page="page" :unlocked="unlocked" @count="approvalCount = $event" @open="navigate('approvals')" />
         <n-dialog-provider>
-          <UpdatePrompt />
+          <UpdatePrompt ref="updater" />
+          <WindowsAppMenu v-if="isWindows && !unlocked" class="startup-menu" :unlocked="false" @check="checkForUpdates" />
           <LockGate v-if="vault && !unlocked" :status="vault" @unlocked="refreshVault" />
           <div v-else-if="unlocked" class="workbench" :class="{ 'nav-compact': navCollapsed }">
             <aside class="workbench-nav">
@@ -284,11 +297,14 @@ onUnmounted(() => {
             </aside>
             <header class="workbench-header">
               <h1>{{ pages[page].label }}</h1>
-              <button class="search-trigger" aria-label="搜索服务器或页面" @click="openSearch">
-                <n-icon :component="SearchOutline" size="18" />
-                <span>搜索服务器或页面</span>
-                <kbd>{{ searchShortcut }}</kbd>
-              </button>
+              <div class="header-actions">
+                <button class="search-trigger" aria-label="搜索服务器或页面" @click="openSearch">
+                  <n-icon :component="SearchOutline" size="18" />
+                  <span>搜索服务器或页面</span>
+                  <kbd>{{ searchShortcut }}</kbd>
+                </button>
+                <WindowsAppMenu v-if="isWindows" :unlocked="unlocked" @check="checkForUpdates" @lock="lockVault" />
+              </div>
             </header>
             <main class="workbench-content" :class="{ 'server-workspace': page === 'servers' }">
               <KeepAlive include="ServersView,AuditView">
@@ -307,7 +323,7 @@ onUnmounted(() => {
                     :class="{ 'track-running': latestActivity.running, 'track-success': latestActivity.ok, 'track-error': latestActivity.ok === false }">
                     <span class="track-dot" />
                     <span class="track-text">{{ latestActivity.server || "全局" }} · {{ latestActivity.tool }}</span>
-                    <span class="track-state">{{ latestActivity.running ? "进行中" : latestActivity.ok ? "已完成" : "未成功" }}</span>
+                    <span class="track-state">{{ activityLabel(latestActivity) }}</span>
                   </span>
                   <span v-else key="idle" class="track-item"><span class="track-dot" />暂无 AI 活动</span>
                 </Transition>

@@ -1,6 +1,7 @@
 // IPC 以请求 ID 关联活动的开始和结束，审批和审计走各自的事件流。
 import { defineStore } from "pinia";
 import { listen } from "@tauri-apps/api/event";
+import { callOutcome, type CallOutcome } from "../api/callOutcome";
 
 export interface ActivityItem {
   id: string;
@@ -11,6 +12,12 @@ export interface ActivityItem {
   detail: string;
   running: boolean;
   ok: boolean | null;
+  status?: CallOutcome;
+}
+
+export function activityLabel(item: ActivityItem) {
+  if (item.running) return "执行中";
+  return callOutcome(item.status)?.label ?? (item.ok ? "已完成" : "未成功");
 }
 
 interface ActivityEvent {
@@ -21,6 +28,7 @@ interface ActivityEvent {
   /** 已脱敏的调用内容；done 事件也会带（与 start 相同） */
   detail?: string;
   ok?: boolean;
+  status?: CallOutcome;
 }
 
 const MAX_ENTRIES = 50;
@@ -40,7 +48,7 @@ export const useActivityStore = defineStore("activity", {
       try {
         await listen<ActivityEvent>("tool-activity", ({ payload }) => {
           if (!isVisible()) return;
-          const { id, phase, tool, server, detail, ok } = payload;
+          const { id, phase, tool, server, detail, ok, status } = payload;
           const ts = new Date().toISOString();
           const index = this.entries.findIndex(entry => entry.id === id);
           if (index >= 0 && phase === "start") return;
@@ -50,6 +58,7 @@ export const useActivityStore = defineStore("activity", {
             detail: detail ?? previous?.detail ?? "",
             running: phase === "start",
             ok: phase === "start" ? null : ok === true,
+            status,
           });
           // 保留全部在途调用，历史容量只限制已结束的记录。
           if (this.entries.length > MAX_ENTRIES) {

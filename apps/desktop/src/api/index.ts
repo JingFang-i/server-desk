@@ -85,6 +85,7 @@ export interface ApprovalReview {
 }
 
 export interface PendingApproval {
+  preview?: { targets: string[]; changes: string | null; truncated: boolean };
   id: string;
   serverId: string;
   serverName: string;
@@ -120,6 +121,8 @@ export type AuditAction =
   | "mcp_list_services"
   | "mcp_port_check"
   | "mcp_server_status"
+  | "mcp_call_finished"
+  | "mcp_get_call_status"
   | "mcp_approval_requested"
   | "mcp_approval_granted"
   | "ssh_exec"
@@ -164,6 +167,7 @@ export interface AuditEntry {
   detail: string;
   outcome: string;
   session: string;
+  requestId: string;
   /** 由后端 SQL 判定的成功标志（不再由前端猜 outcome 前缀） */
   ok: boolean;
 }
@@ -179,6 +183,7 @@ export interface FileBackupMeta {
 }
 
 export interface GuardInfo {
+  loadError: string | null;
   deny: string[];
   approval: string[];
   aiEnabled: boolean;
@@ -236,6 +241,7 @@ export interface ReviewConfig {
 
 export interface ReviewInfo extends ReviewConfig {
   loadError: string | null;
+  keyUnreadable: boolean;
   hasKey: boolean;
   /** sk-****abcd 形态掩码；明文 Key 永不出后端 */
   keyMask: string;
@@ -347,7 +353,7 @@ export const api = {
   sshResetHostkey: (serverId: string) => invoke<void>("ssh_reset_hostkey", { serverId }),
   // AI 安全管线 / 审批 / 审计 / MCP
   guardInfo: () => invoke<GuardInfo>("guard_info"),
-  guardSetRules: (rules: GuardRules, scope?: "rules" | "policy") =>
+  guardSetRules: (rules: GuardRules, scope?: "rules" | "policy" | "repair") =>
     invoke<GuardInfo>("guard_set_rules", { rules, scope }),
   mcpSetEnabled: (enabled: boolean) => invoke<GuardInfo>("mcp_set_enabled", { enabled }),
   approvalsPending: () => invoke<PendingApproval[]>("approvals_pending"),

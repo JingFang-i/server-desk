@@ -162,7 +162,7 @@ notify_test | ok | auth=granted focused=true channel=native delay=Some(5.0) acce
 - **悬浮窗内**：审批提示点开 → `show_main_window("approvals")`（unminimize → show → focus，
   并广播 `navigate`）落到审批中心，同时收起主窗口已有的审批通知卡片。停车时路面提示（`🔔 N 条审批待处理 ›`）整条是按钮，
   悬停高亮、`focus-visible` 有描边，点它或右上角角标效果一致；点某条记录就地展开该次调用的命令内容。
-- Linux 和 Windows 的原生窗口菜单仅挂载在主窗口。悬浮窗仍支持右键菜单。
+- Linux 原生窗口菜单仅挂载在主窗口。Windows 主窗口在搜索框旁提供「菜单」，可检查更新、锁定保险库或退出。锁屏时保留检查更新和退出。悬浮窗仍支持右键菜单。
 - 主界面原来的右下角活动面板（`ActivityWidget.vue`）已删除，`App.vue` 也不再订阅活动事件。
 - **鹈鹕悬浮窗**（168×118，内联 SVG）
   - 车轮、牙盘/曲柄、脚踏板、鹈鹕的两只脚**同一周期顺时针转**（单项执行 1.3s，多项并行 0.64s）

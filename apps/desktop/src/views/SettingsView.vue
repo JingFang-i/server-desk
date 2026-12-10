@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  NAlert,
   NButton,
   NCard,
   NEmpty,
@@ -198,6 +199,11 @@ function applyPreset(label: string) {
   if (p.maxTokens !== undefined) rvMaxTokens.value = p.maxTokens;
 }
 
+const keyFailureMessages = {
+  allow: "审查失败策略为按静态规则放行。",
+  escalate: "需审查的命令将转人工审批。",
+  block: "需审查的命令将被拒绝。",
+};
 const failurePolicyOptions = [
   { label: "转人工审批（推荐）", value: "escalate" },
   { label: "按静态规则放行", value: "allow" },
@@ -285,7 +291,7 @@ const rvDraft = computed<Omit<ReviewConfig, "enabled">>(() => ({
   reviewFiles: rv.value?.reviewFiles ?? false,
   sendServerContext: rvSendCtx.value,
   cacheTtlSecs: rv.value?.cacheTtlSecs ?? 1800,
-  promptVersion: rv.value?.promptVersion ?? "v4",
+  promptVersion: rv.value?.promptVersion ?? "v5",
   systemPrompt: rvSystemPrompt.value.trim() === rvDefaultPrompt.value.trim() ? "" : rvSystemPrompt.value.trim(),
 }));
 
@@ -476,7 +482,7 @@ function parseLines(text: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-async function saveRules(scope: "rules" | "policy") {
+async function saveRules(scope: "rules" | "policy" | "repair") {
   if (!guard.value || savingRules.value) return;
   savingRules.value = true;
   try {
@@ -490,11 +496,11 @@ async function saveRules(scope: "rules" | "policy") {
       strictGroups: strictGroups.value,
     };
     // 仅回填本次保存的卡片，保留另一张卡片的草稿。
-    applyGuardInfo(await api.guardSetRules(rules, scope), scope);
+    applyGuardInfo(await api.guardSetRules(rules, scope), scope === "repair" ? undefined : scope);
     message.success(
       scope === "policy"
         ? `高级策略已保存${readonly.value ? "（只读模式已立即生效）" : ""}`
-        : "安全规则已保存"
+        : scope === "repair" ? "安全配置已修复，可手动开启 MCP" : "安全规则已保存"
     );
   } catch (e) {
     message.error(String(e));
@@ -706,6 +712,10 @@ async function copy(text: string, label: string) {
     </n-card>
 
     <n-card id="sec-mcp" title="AI 安全管线（MCP 接入）" size="small">
+      <n-alert v-if="guard?.loadError" type="error" title="安全配置需要修复">
+        {{ guard.loadError }} 保存后需手动开启 MCP。
+        <n-button size="small" :loading="savingRules" @click="saveRules('repair')">用当前表单修复完整策略</n-button>
+      </n-alert>
       <div class="row">
         <div class="label">
           <div class="field-title">
@@ -716,7 +726,9 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-switch :value="guard?.aiEnabled ?? false" @update:value="toggleAi" />
+        <n-switch aria-label="允许 AI 通过 MCP 操作服务器"
+          :aria-disabled="!guard || !!guard.loadError" :disabled="!guard || !!guard.loadError"
+          :value="guard?.aiEnabled ?? false" @update:value="toggleAi" />
       </div>
       <div class="row">
         <div class="label">
@@ -787,7 +799,7 @@ async function copy(text: string, label: string) {
       </div>
       <template #footer>
         <div style="display: flex; align-items: center; gap: 10px">
-          <n-button type="primary" :loading="savingRules" :disabled="!guard" @click="saveRules('policy')">
+          <n-button type="primary" :loading="savingRules" :disabled="!guard || !!guard.loadError" @click="saveRules('policy')">
             保存高级策略
           </n-button>
         </div>
@@ -809,6 +821,7 @@ async function copy(text: string, label: string) {
         <div class="label">
           <div>启用 AI 审查</div>
           <div v-if="rv?.loadError" class="desc" role="alert">{{ rv.loadError }}。单台和批量命令已暂停。请重新配置并保存，或明确保存为关闭。</div>
+          <div v-else-if="rv?.keyUnreadable" class="desc" role="alert">无法读取审查 Key，配置文本已隐藏。{{ rv.enabled ? keyFailureMessages[rv.failurePolicy] : "AI 审查已关闭。" }}请解锁保险库或重新配置 Key。</div>
           <div v-else class="desc">当前{{ rv?.enabled ? "已启用" : "已关闭" }}{{ rv && rvEnabled !== rv.enabled ? " · 开关变更待保存" : "" }}</div>
         </div>
         <n-switch v-model:value="rvEnabled" />
@@ -1069,7 +1082,7 @@ async function copy(text: string, label: string) {
       </div>
 
       <template #footer>
-        <n-button type="primary" :loading="savingRules" :disabled="!guard" @click="saveRules('rules')">
+        <n-button type="primary" :loading="savingRules" :disabled="!guard || !!guard.loadError" @click="saveRules('rules')">
           保存安全规则
         </n-button>
       </template>

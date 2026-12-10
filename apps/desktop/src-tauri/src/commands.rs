@@ -486,6 +486,9 @@ pub async fn test_ssh_params(
     }
 
     let params = crate::ssh::ConnParams {
+        revision: String::new(),
+        check: None,
+        target: None,
         host: host.clone(),
         port: input.port,
         username: username.clone(),
@@ -624,12 +627,17 @@ pub async fn ssh_exec(
 ) -> Result<crate::ssh::ExecResult, String> {
     let timeout = timeout_secs.unwrap_or(30);
     ops::run_command(&state, &server_id, &command, timeout, "manual").await
+        .map_err(|e| crate::review::display_text(&state, e.message()))
 }
 
 /// 重置某服务器的主机密钥指纹（确认服务器重装/换钥后使用）。
 #[tauri::command]
-pub fn ssh_reset_hostkey(state: State<'_, Arc<AppState>>, server_id: String) -> Result<(), String> {
+pub async fn ssh_reset_hostkey(state: State<'_, Arc<AppState>>, server_id: String) -> Result<(), String> {
+    if !state.vault.is_unlocked() {
+        return Err("请解锁保险库后重置主机指纹".into());
+    }
     state.store.clear_host_fingerprint(&server_id)?;
+    state.ssh.disconnect(&server_id).await;
     ops::audit(&state, "user", Some(&server_id), "ssh_reset_hostkey", "重置主机密钥指纹", "ok");
     Ok(())
 }
@@ -647,13 +655,16 @@ pub fn guard_set_rules(
     rules: GuardRules,
     scope: Option<GuardRuleScope>,
 ) -> Result<crate::guard::GuardInfo, String> {
+    if !state.vault.is_unlocked() { return Err("请解锁保险库后保存安全策略".into()); }
     // 记录前后差异，便于追溯生效的策略变化。
     let before = state.guard.info();
     state
         .guard
         .set_rules(&state.store, rules, scope.unwrap_or_default())?;
     let after = state.guard.info();
-    let detail = summarize_rule_change(&before, &after);
+    let detail = if before.load_error.is_some() {
+        "已修复完整安全策略，MCP 接入保持关闭".to_string()
+    } else { summarize_rule_change(&before, &after) };
     ops::audit(&state, "user", None, "guard_set_rules", &detail, "ok");
     Ok(after)
 }
@@ -698,6 +709,7 @@ pub fn mcp_set_enabled(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<crate::guard::GuardInfo, String> {
+    if enabled && !state.vault.is_unlocked() { return Err("请解锁保险库后开启 MCP".into()); }
     state
         .guard
         .set_ai_enabled(&state.store, enabled)
@@ -774,9 +786,9 @@ pub async fn ai_review_test(
     sample: Option<String>,
 ) -> Result<crate::review::ReviewTestResult, String> {
     let update = crate::review::KeyUpdate::from_input(api_key.as_deref(), clear_key.unwrap_or(false))?;
-    let result = state.reviewer
-        .test_draft(&state.store, &state.vault, &state.guard, config, update, sample.as_deref())
-        .await;
+    let result = crate::review::with_display_scope(&state, state.reviewer.test_draft(
+        &state.store, &state.vault, &state.guard, config, update, sample.as_deref(),
+    )).await;
     let (detail, outcome) = match &result {
         Ok(test) => (
             format!(
@@ -798,25 +810,42 @@ pub fn ai_review_recent(
     limit: Option<i64>,
 ) -> Result<Vec<crate::review::ReviewEntry>, String> {
     let mut entries = state.store.recent_reviews(limit.unwrap_or(20))?;
-    for entry in &mut entries {
-        entry.command_digest = state.guard.sanitize(&entry.command_digest);
-    }
+    crate::review::with_display_redactor(&state, |redact| {
+        for entry in &mut entries {
+            entry.sanitize(redact);
+        }
+    });
     Ok(entries)
 }
 
 // ---------- 审批 ----------
 
 #[tauri::command]
-pub fn approvals_pending(state: State<'_, Arc<AppState>>) -> Vec<crate::approvals::PendingApproval> {
-    state.approvals.pending()
+pub fn approvals_pending(window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>) -> Vec<crate::approvals::PendingApproval> {
+    let mut pending = state.approvals.pending();
+    // 悬浮窗只需要数量和截止时间，锁屏时主窗口也不需要操作详情。
+    if window.label() != "main" || !state.vault.is_unlocked() {
+        for item in &mut pending {
+            item.server_name.clear();
+            item.server_id.clear();
+            item.command.clear();
+            item.preview = Default::default();
+            item.ai_note = None;
+        }
+    }
+    pending
 }
 
 #[tauri::command]
 pub fn approval_decide(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     id: String,
     approve: bool,
 ) -> Result<(), String> {
+    if window.label() != "main" || !state.vault.is_unlocked() {
+        return Err("请在已解锁的主窗口处理审批".into());
+    }
     if !state.approvals.decide(&id, approve) {
         return Err("审批不存在或已过期".into());
     }
@@ -834,9 +863,25 @@ pub fn audit_list(
     session: Option<String>,
     action: Option<String>,
 ) -> Result<Vec<crate::store::AuditEntry>, String> {
-    state
+    let mut entries = state
         .store
-        .audit_list(limit.unwrap_or(200), source.as_deref(), session.as_deref(), action.as_deref())
+        .audit_list(limit.unwrap_or(200), source.as_deref(), session.as_deref(), action.as_deref())?;
+    sanitize_audit_entries(&state, &mut entries);
+    Ok(entries)
+}
+
+/// 旧版本审计记录可能带有自由文本，把同一套展示脱敏也用于历史查询。
+fn sanitize_audit_entries(state: &AppState, entries: &mut [crate::store::AuditEntry]) {
+    crate::review::with_display_redactor(state, |redact| {
+        for entry in entries {
+            if let Some(id) = &mut entry.server_id {
+                *id = redact(id);
+            }
+            entry.server_name = redact(&entry.server_name);
+            entry.detail = redact(&entry.detail);
+            entry.outcome = redact(&entry.outcome);
+        }
+    });
 }
 
 /// 审计页服务端分页：SQL 层 LIMIT/OFFSET，几百上千条不再一次拉全。
@@ -849,13 +894,15 @@ pub fn audit_page(
     session: Option<String>,
     action: Option<String>,
 ) -> Result<crate::store::AuditPage, String> {
-    state.store.audit_page(
+    let mut result = state.store.audit_page(
         page.unwrap_or(1),
         page_size.unwrap_or(50),
         source.as_deref(),
         session.as_deref(),
         action.as_deref(),
-    )
+    )?;
+    sanitize_audit_entries(&state, &mut result.entries);
+    Ok(result)
 }
 
 /// 审计页「会话」筛选的下拉数据（按最近活动倒序）。
@@ -1027,9 +1074,9 @@ pub async fn file_backup_restore(
         .await;
     match &res {
         Ok(n) => ops::audit(&state, "user", Some(&server_id), "file_backup_restore", &meta.path, &format!("backup={backup_id} bytes={n}")),
-        Err(e) => ops::audit(&state, "user", Some(&server_id), "file_backup_restore", &meta.path, &truncate(e, 200)),
+        Err(e) => ops::audit(&state, "user", Some(&server_id), "file_backup_restore", &meta.path, &truncate(e.message(), 200)),
     }
-    res
+    res.map_err(Into::into)
 }
 
 // ---------- 备份与恢复 ----------

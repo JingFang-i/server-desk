@@ -4,7 +4,7 @@
 //! 全部安全策略（高危拦截/审批/审计/脱敏/凭据保密）由主应用执行。
 //! sidecar 不读取数据库、不持有凭据；应用未运行或保险库锁定时工具调用返回明确错误。
 //!
-//! 工具：共 16 个（清单见 `tools_json()`，与 `shared::MCP_TOOL_NAMES` 保持一致）
+//! 工具：共 17 个（清单见 `tools_json()`，与 `shared::MCP_TOOL_NAMES` 保持一致）
 //!
 //! 接入示例（Claude Desktop / Cursor 等客户端配置）：
 //! { "mcpServers": { "serverdesk": { "command": "/path/to/serverdesk-mcp", "args": [] } } }
@@ -16,7 +16,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::Duration;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(150); // 覆盖主应用 120s 审批窗口
+// 桌面先按共享截止时间停止操作，留出回传终态的时间。
+const RESPONSE_GRACE: Duration = Duration::from_secs(3);
 
 /// 进程级会话 id：同一次 MCP 客户端会话的调用在审计中聚合
 static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -69,7 +70,7 @@ async fn main() {
 
 /// MCP 工具清单。与 `shared::MCP_TOOL_NAMES` 必须一致（单测守护）。
 fn tools_json() -> Value {
-    json!(
+    let mut tools = json!(
 [
                 {
                     "name": "list_servers",
@@ -84,7 +85,7 @@ fn tools_json() -> Value {
                         "properties": {
                             "server": { "type": "string", "description": "服务器 id 或精确名称" },
                             "command": { "type": "string", "description": "要执行的命令" },
-                            "timeout_secs": { "type": "number", "description": "超时秒数（1-300，默认 30）" }
+                            "timeout_secs": { "type":"integer", "minimum":1, "maximum":300, "description": "超时秒数（1-300，默认 30）" }
                         },
                         "required": ["server", "command"]
                     }
@@ -120,7 +121,7 @@ fn tools_json() -> Value {
                         "properties": {
                             "server": { "type": "string", "description": "服务器 id 或精确名称" },
                             "path": { "type": "string", "description": "远程日志文件绝对路径" },
-                            "lines": { "type": "number", "description": "尾部行数（默认 200，上限 2000）" }
+                            "lines": { "type":"integer", "minimum":1, "maximum":2000, "description": "尾部行数（默认 200，上限 2000）" }
                         },
                         "required": ["server", "path"]
                     }
@@ -135,8 +136,8 @@ fn tools_json() -> Value {
                             "path": { "type": "string", "description": "远程日志文件绝对路径" },
                             "pattern": { "type": "string", "description": "检索文本（字面量，非正则）" },
                             "ignore_case": { "type": "boolean", "description": "忽略大小写（默认 false）" },
-                            "max_matches": { "type": "number", "description": "最大匹配数（默认 50，上限 200）" },
-                            "context": { "type": "number", "description": "上下文行数（默认 0，上限 5）" }
+                            "max_matches": { "type":"integer", "minimum":1, "maximum":200, "description": "最大匹配数（默认 50，上限 200）" },
+                            "context": { "type":"integer", "minimum":0, "maximum":5, "description": "上下文行数（默认 0，上限 5）" }
                         },
                         "required": ["server", "path", "pattern"]
                     }
@@ -159,7 +160,7 @@ fn tools_json() -> Value {
                         "type": "object",
                         "properties": {
                             "server": { "type": "string", "description": "服务器 id 或精确名称" },
-                            "port": { "type": "number", "description": "端口号（1-65535）" }
+                            "port": { "type":"integer", "minimum":1, "maximum":65535, "description": "端口号（1-65535）" }
                         },
                         "required": ["server", "port"]
                     }
@@ -232,9 +233,9 @@ fn tools_json() -> Value {
                         "type": "object",
                         "properties": {
                             "group": { "type": "string", "description": "按分组选目标（如 prod）" },
-                            "servers": { "type": "array", "items": { "type": "string" }, "description": "或按服务器 id/名称列表选目标" },
+                            "servers": { "type": "array", "maxItems":20, "items": { "type": "string" }, "description": "或按服务器 id/名称列表选目标" },
                             "command": { "type": "string", "description": "要在每台服务器执行的命令" },
-                            "timeout_secs": { "type": "number", "description": "单台超时秒数（默认 30）" }
+                            "timeout_secs": { "type":"integer", "minimum":5, "maximum":120, "description": "单台超时秒数（5-120，默认 30）" }
                         },
                         "required": ["command"]
                     }
@@ -265,7 +266,22 @@ fn tools_json() -> Value {
                     }
                 }
             ]
-    )
+    );
+    let entries = tools.as_array_mut().unwrap();
+    for entry in entries.iter_mut() {
+        entry["inputSchema"]["properties"]["request_id"] = json!({
+            "type": "string", "format": "uuid",
+            "description": "可选。调用前生成并保存唯一 UUID，七天内同一编号只执行一次。断线后用 get_call_status 查询。"
+        });
+    }
+    entries.push(json!({
+        "name": "get_call_status",
+        "description": "用调用编号查询最近七天的执行状态。结果仅含状态和工具名。未找到回执时应人工核对。查询不会重新执行原操作。",
+        "inputSchema": { "type": "object", "properties": {
+            "request_id": {"type":"string","format":"uuid","description":"待查询的原始调用编号"}
+        }, "required":["request_id"] }
+    }));
+    tools
 }
 
 /// 处理一条 MCP 消息；返回需要回发的 JSON-RPC 应答（通知类返回 None）。
@@ -306,17 +322,40 @@ async fn handle_msg(dir: &PathBuf, msg: Value) -> Option<Value> {
                 return None;
             }
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-            let text = match call_app(dir, name, &args).await {
-                Ok(data) => {
-                    let pretty = serde_json::to_string_pretty(&data).unwrap_or_default();
-                    json!({ "content": [ { "type": "text", "text": pretty } ] })
-                }
-                Err(e) => json!({
-                    "content": [ { "type": "text", "text": e } ],
-                    "isError": true
-                }),
+            let mut args = params.get("arguments").cloned().unwrap_or(Value::Null);
+            // 查询工具的 request_id 指向被查的调用，与本次查询的编号不同。
+            let supplied = if name == "get_call_status" { None } else {
+                args.as_object_mut().and_then(|obj| obj.remove("request_id"))
             };
+            let tracked = supplied.is_some();
+            let request_id = match supplied {
+                Some(raw) => match raw.as_str().and_then(|s| uuid::Uuid::parse_str(s).ok()) {
+                    Some(id) => id,
+                    None => return reply(Err((-32602, "request_id 必须是 UUID".into()))),
+                },
+                None => uuid::Uuid::new_v4(),
+            }.to_string();
+            let resp = call_app(dir, name, &args, &request_id, tracked).await;
+            let status = resp.status.as_deref().unwrap_or("untracked");
+            let is_error = !resp.ok || !matches!(status, "success" | "untracked");
+            let message = if resp.ok {
+                serde_json::to_string_pretty(&resp.data).unwrap_or_default()
+            } else {
+                let error = resp.error.as_deref().unwrap_or("主应用未返回错误说明");
+                format!("{error}（调用编号 {request_id}，状态 {status}）")
+            };
+            let mut text = json!({
+                "content": [{ "type": "text", "text": message }],
+                "_meta": {"requestId": request_id, "status": status}
+            });
+            if is_error {
+                text["isError"] = json!(true);
+                if resp.ok {
+                    text["content"].as_array_mut().unwrap().push(json!({
+                        "type":"text", "text": format!("调用编号 {request_id}，状态 {status}。可用 get_call_status 查询回执")
+                    }));
+                }
+            }
             reply(Ok(text))
         }
         "ping" => reply(Ok(json!({}))),
@@ -325,60 +364,80 @@ async fn handle_msg(dir: &PathBuf, msg: Value) -> Option<Value> {
 }
 
 /// 读取端口/token 并调用主应用 IPC（每次调用都重读，兼容应用重启换端口）。
-async fn call_app(dir: &PathBuf, tool: &str, args: &Value) -> Result<Value, String> {
-    let port_path = dir.join("ipc-port");
-    let token_path = dir.join("ipc-token");
-    let port: u16 = std::fs::read_to_string(&port_path)
-        .map_err(|_| "ServerDesk 应用未运行（无法读取 ipc-port）；请先启动 ServerDesk".to_string())?
-        .trim()
-        .parse()
-        .map_err(|_| "ipc-port 内容损坏".to_string())?;
-    let token = std::fs::read_to_string(&token_path)
-        .map_err(|_| "无法读取 ipc-token（请确认由同一用户运行）".to_string())?
-        .trim()
-        .to_string();
+async fn call_app(dir: &PathBuf, tool: &str, args: &Value, id: &str, tracked: bool) -> IpcResponse {
+    let mut sent = false;
+    let budget = shared::call_budget(tool, args);
+    let deadline = tokio::time::Instant::now() + budget;
+    let deadline_ms = shared::unix_ms().saturating_add(budget.as_millis() as u64);
+    let exchange = async {
+        let port_path = dir.join("ipc-port");
+        let token_path = dir.join("ipc-token");
+        let port: u16 = std::fs::read_to_string(&port_path)
+            .map_err(|_| "ServerDesk 应用未运行（无法读取 ipc-port）；请先启动 ServerDesk".to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "ipc-port 内容损坏".to_string())?;
+        let token = std::fs::read_to_string(&token_path)
+            .map_err(|_| "无法读取 ipc-token（请确认由同一用户运行）".to_string())?
+            .trim()
+            .to_string();
 
-    let body = serde_json::to_vec(&IpcRequest {
-        tool: tool.to_string(),
-        args: args.clone(),
-        session: session_id(),
-    })
-    .map_err(|e| e.to_string())?;
-
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(("127.0.0.1", port)))
-            .await
-            .map_err(|_| "连接主应用超时".to_string())?
-            .map_err(|e| format!("连接主应用失败（请确认 ServerDesk 正在运行）：{e}"))?;
-
-    let req = format!(
-        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
+        let body = serde_json::to_vec(&IpcRequest {
+            // 显式请求去重的客户端需要主程序支持。旧版遇到此工具名会安全拒绝。
+            tool: if tracked { format!("tracked/{tool}") } else { tool.to_string() },
+            request_id: Some(id.to_owned()),
+            deadline_ms: Some(deadline_ms),
+            args: args.clone(),
+            session: session_id(),
+        })
         .map_err(|e| e.to_string())?;
-    stream.write_all(&body).await.map_err(|e| e.to_string())?;
 
-    let mut raw = Vec::new();
-    tokio::time::timeout(CALL_TIMEOUT, stream.read_to_end(&mut raw))
-        .await
-        .map_err(|_| "调用超时（可能审批流程仍在进行）".to_string())?
-        .map_err(|e| format!("读取响应失败: {e}"))?;
+        let mut stream =
+            tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(("127.0.0.1", port)))
+                .await
+                .map_err(|_| "连接主应用超时".to_string())?
+                .map_err(|e| format!("连接主应用失败（请确认 ServerDesk 正在运行）：{e}"))?;
 
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("响应格式错误")?;
-    let body = &raw[split + 4..];
-    let resp: IpcResponse = serde_json::from_slice(body).map_err(|e| format!("响应解析失败: {e}"))?;
-    if resp.ok {
-        Ok(resp.data)
-    } else {
-        Err(resp
-            .error
-            .unwrap_or_else(|| "未知错误（主应用未返回错误信息）".into()))
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        // 发送完整请求体之前的 I/O 错误也可能发生在对端已收到时，保守报告未知。
+        sent = true;
+        stream.write_all(&body).await.map_err(|e| e.to_string())?;
+
+        let mut raw = Vec::new();
+        stream.take(8 * 1024 * 1024).read_to_end(&mut raw).await
+            .map_err(|e| format!("读取响应失败: {e}"))?;
+
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("响应格式错误")?;
+        let body = &raw[split + 4..];
+        let resp: IpcResponse = serde_json::from_slice(body).map_err(|e| format!("响应解析失败: {e}"))?;
+        if tracked && resp.status.is_none() {
+            return Ok(IpcResponse { status: Some("not_dispatched".into()),
+                ..IpcResponse::err("当前桌面版本不支持带编号的调用，请升级 ServerDesk") });
+        }
+        Ok::<_, String>(resp)
+    };
+    match tokio::time::timeout_at(deadline + RESPONSE_GRACE, exchange).await {
+        Ok(Ok(resp)) => resp,
+        failed => {
+            let message = match failed {
+                Ok(Err(e)) => e,
+                _ => "等待桌面应用回执超时".into(),
+            };
+            let (status, message) = if sent {
+                ("unknown", format!("{message}。请用 get_call_status 查询原编号；避免重复执行"))
+            } else { ("not_dispatched", message) };
+            IpcResponse { status: Some(status.into()), ..IpcResponse::err(message) }
+        }
     }
 }
 
@@ -397,6 +456,26 @@ mod tests {
             .collect();
         let expected: Vec<String> = shared::MCP_TOOL_NAMES.iter().map(|s| s.to_string()).collect();
         assert_eq!(listed, expected, "sidecar 工具清单与 shared::MCP_TOOL_NAMES 不一致");
-        assert_eq!(listed.len(), 16, "README/AGENTS 承诺 16 个工具");
+        assert_eq!(listed.len(), 17, "README/AGENTS 承诺 17 个工具");
     }
+    #[tokio::test]
+    async fn unavailable_app_returns_stable_id_and_undispatched_status() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let id = uuid::Uuid::new_v4().to_string();
+        let call = json!({"id":"rpc-1","method":"tools/call","params":{
+            "name":"exec_command","arguments":{"request_id":id,"command":"uptime","server":"test"}
+        }});
+        let result = handle_msg(&dir,call).await.unwrap()["result"].clone();
+        assert_eq!(result["_meta"],json!({"requestId":id,"status":"not_dispatched"}));
+        assert_eq!(result["isError"],true);
+        assert!(result["content"][0]["text"].as_str().unwrap().contains(&id));
+    }
+
+    #[test]
+    fn call_budgets_include_approval_and_maximum_execution() {
+        assert!(shared::call_budget("exec_command", &json!({"timeout_secs":300})).as_secs() >= 420);
+        assert!(shared::call_budget("exec_batch", &json!({"timeout_secs":120})).as_secs() >= 600);
+        assert_eq!(shared::call_budget("get_call_status", &Value::Null).as_secs(),15);
+    }
+
 }

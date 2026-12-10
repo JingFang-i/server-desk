@@ -15,6 +15,7 @@ import {
 } from "naive-ui";
 import SettingHelp from "../components/SettingHelp.vue";
 import { api, type AuditEntry } from "../api";
+import { callOutcome } from "../api/callOutcome";
 
 const message = useMessage();
 const rows = ref<AuditEntry[]>([]);
@@ -37,6 +38,8 @@ const actionOptions = [
   { label: "AI 审查", value: "ai_review" },
   { label: "AI 命令执行", value: "mcp_exec_command" },
   { label: "AI 批量执行", value: "mcp_exec_batch" },
+  { label: "MCP 调用回执", value: "mcp_call_finished" },
+  { label: "MCP 状态查询", value: "mcp_get_call_status" },
   { label: "AI 文件写入", value: "mcp_write_file" },
   { label: "AI 审批请求", value: "mcp_approval_requested" },
   { label: "系统通知授权", value: "notify_permission" },
@@ -87,6 +90,8 @@ function displayOutcome(row: AuditEntry) {
     const match = /^(?:ok:)?ai_review:(?:cached:)?(allow|review|deny|skipped|degraded)(?:$|:)/.exec(lower);
     if (match) return reviewOutcomes[match[1] as keyof typeof reviewOutcomes];
   }
+  const call = callOutcome(lower.replace(/^ok:/, ""));
+  if (call) return call;
   const type = row.ok
     ? "success"
     : lower.includes("block") || lower.includes("denied") || lower.includes("timed_out")
@@ -129,6 +134,7 @@ async function copyDetail() {
     `操作: ${e.action}`,
     `服务器: ${serverLabel}${serverExtra}`,
     `结果: ${e.outcome}`,
+    ...(e.requestId ? [`请求 ID: ${e.requestId}`] : []),
     `内容:\n${e.detail || "—"}`,
   ].join("\n");
   try {
@@ -379,6 +385,9 @@ onDeactivated(() => {
               </span>
             </template>
             <span class="k">结果</span><span>{{ displayOutcome(detailEntry).label }}</span>
+            <template v-if="detailEntry.requestId">
+              <span class="k">请求 ID</span><code>{{ detailEntry.requestId }}</code>
+            </template>
             <template v-if="detailEntry.session">
               <span class="k">会话</span>
               <span style="font-family: ui-monospace, Menlo, monospace; font-size: 12px">{{ detailEntry.session }}</span>

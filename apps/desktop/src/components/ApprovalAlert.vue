@@ -84,7 +84,7 @@ function alertOnce(item: PendingApproval) {
         h(
           "div",
           { style: "font-size:12px;opacity:.6" },
-          "120 秒内未处理将自动拒绝"
+          "到期后自动拒绝"
         ),
         h(
           NButton,

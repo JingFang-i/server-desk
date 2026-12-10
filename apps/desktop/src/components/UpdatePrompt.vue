@@ -172,7 +172,7 @@ function prompt(update: Update) {
 
 onMounted(async () => {
   version.value = await getVersion().catch(() => "");
-  // 原生菜单「检查更新…」（mac 应用菜单 / win 菜单栏，快捷键 Cmd/Ctrl+U）
+  // macOS 和 Linux 的原生菜单通过事件检查更新；Windows 工作区菜单直接调用 check
   // 只由全局实例（autoCheck=true）监听：设置页实例也监听会双弹窗
   if (props.autoCheck) {
     try {

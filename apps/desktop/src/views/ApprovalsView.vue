@@ -121,11 +121,20 @@ onUnmounted(() => {
       <div class="expiry-track" aria-hidden="true"><i :style="{ width: Math.min(100, secondsLeft(it.expiresAt) / 120 * 100) + '%' }"
         :class="{ urgent: secondsLeft(it.expiresAt) <= 20 }" /></div>
       <pre class="approval-command">{{ it.command }}</pre>
+      <p v-if="it.preview?.truncated" class="preview-note">预览已截断，请核对可见内容和目标后再决定。</p>
+      <details v-if="it.preview?.targets.length" class="approval-preview">
+        <summary>目标服务器（{{ it.preview.targets.length }}）</summary>
+        <ul><li v-for="(target, index) in it.preview.targets" :key="index">{{ target }}</li></ul>
+      </details>
+      <details v-if="it.preview?.changes" class="approval-preview">
+        <summary>查看文件变更预览</summary>
+        <pre class="approval-command">{{ it.preview.changes }}</pre>
+      </details>
       <ApprovalReviewNote v-if="it.aiNote" :note="it.aiNote" />
       <n-alert v-if="errors.has(it.id)" type="error" class="approval-error">{{ errors.get(it.id) }}</n-alert>
       <template #footer>
         <div class="approval-actions">
-          <span class="hint">120 秒未处理将自动拒绝</span>
+          <span class="hint">倒计时结束后自动拒绝</span>
           <n-button size="small" :disabled="deciding.has(it.id) || !secondsLeft(it.expiresAt)"
             :loading="deciding.get(it.id) === false" @click="decide(it, false)">拒绝</n-button>
           <n-button size="small" type="warning" secondary :disabled="deciding.has(it.id) || !secondsLeft(it.expiresAt)"
@@ -154,6 +163,10 @@ onUnmounted(() => {
   margin: 0 0 12px; padding: 12px; border-radius: var(--radius-control); background: var(--canvas);
   font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 28vh; overflow: auto;
 }
+.preview-note { margin: 6px 0; color: var(--warning); }
+.approval-preview { margin: 8px 0; overflow-wrap: anywhere; }
+.approval-preview summary { cursor: pointer; width: fit-content; }
+.approval-preview pre { margin-top: 8px; }
 .approval-actions .hint { margin: 0 auto 0 0; }
 .approval-error { margin-top: 10px; }
 .approval-empty { text-align: center; padding: 25px; }

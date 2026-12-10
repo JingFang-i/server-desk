@@ -9,7 +9,7 @@ pub const SUMMARY_MAX: usize = 140;
 pub const AUDIT_DETAIL_MAX: usize = 500;
 /// 错误摘要上限（字符）。
 pub const ERROR_MAX: usize = 200;
-/// 观测工具命令摘要上限（字符）。
+/// AI 审查日志与审计行共用的命令摘要上限（字符）。
 pub const COMMAND_DIGEST_MAX: usize = 200;
 /// 审批卡保留的命令长度：够看清整条命令，又不会无限膨胀。
 pub const APPROVAL_DETAIL_MAX: usize = 2000;
