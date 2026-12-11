@@ -267,7 +267,7 @@ onUnmounted(() => {
               <circle r="17.6" stroke="#f2dfb6" stroke-width="2.8" />
               <path d="M-16 0H16 M0 -16V16 M-11.5 -11.5L11.5 11.5 M-11.5 11.5L11.5 -11.5"
                 stroke="#97a7a4" stroke-width="1.1" />
-              <path d="M11 -12 L14 -9" stroke="#f8b755" stroke-width="2.6" stroke-linecap="round" />
+              <path class="reflector" d="M11 -12 L14 -9" stroke="#f8b755" stroke-width="2.6" stroke-linecap="round" />
               <circle r="2.7" fill="#567573" stroke="#273e43" stroke-width="1.4" />
             </g>
           </g>
@@ -733,14 +733,23 @@ onUnmounted(() => {
 .bike-stage { min-height: 0; flex: 1; }
 .bike { width: 100%; height: 100%; }
 .history-open { width: 22px; height: 20px; top: 1px; font-size: 15px; line-height: 1; }
-.is-idle :is(.wheel,.crank,.pedal,.rider-bob,.streaks i),
+.is-idle :is(.wheel,.crank,.pedal,.streaks i),
 .is-answering :is(.wheel,.crank,.pedal) { animation: none; }
+/* 空闲不再完全静止：呼吸起伏复用骑行 bob 的位移，时长放慢约 4 倍 */
+.is-idle .rider-bob { animation-duration: 3.4s; }
 .is-idle .riding-leg { visibility: hidden; }
 .is-idle .road > span { animation: none; left: 50%; transform: translate(-50%,-50%); }
 .is-nodding .rider-bob { animation: nod .6s ease-in-out; transform-origin: 90px 48px; }
 @keyframes nod { 50% { transform: rotate(4deg); } }
-.is-idle .wing { transform-origin: 82px 40px; animation: preen 12s ease-in-out infinite; }
-@keyframes preen { 0%, 88%, 100% { transform: rotate(0); } 93% { transform: rotate(-12deg); } }
+.is-idle .wing { transform-origin: 82px 40px; animation: preen 7s ease-in-out infinite; }
+/* 7s 周期连摆两下，比原来 12s 一次的孤岛更连贯 */
+@keyframes preen {
+  0%, 38%, 53%, 66%, 100% { transform: rotate(0); }
+  45%, 59% { transform: rotate(-12deg); }
+}
+/* 空闲时车轮停转，反光片靠缓慢明暗脉动保留一点活着的光 */
+.is-idle .reflector { animation: reflect 2.8s ease-in-out infinite; }
+@keyframes reflect { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
 .is-urgent .road-approval { color: #ffabad; }
 .bell-hit, .receipt { position: absolute; pointer-events: auto; z-index: 2; cursor: pointer; }
 .bell-hit { left: 65%; top: 39%; width: 13%; height: 19%; background: transparent; border: 0; border-radius: 50%; }
@@ -762,7 +771,9 @@ onUnmounted(() => {
   .pedal,
   .rider-bob,
   .phone-pose,
+  .is-idle .rider-bob,
   .is-idle .wing,
+  .is-idle .reflector,
   .bell-drawing.ringing,
   .is-nodding .rider-bob,
   .road > span,

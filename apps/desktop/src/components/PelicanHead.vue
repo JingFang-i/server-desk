@@ -13,8 +13,9 @@ defineProps<{ resting?: boolean; calling?: boolean }>();
     </g>
     <path d="M10 -3 C20 -5 34 -1 46 2 Q52 3 50 7 L48 10 46 6 Q27 6 10 2Z" fill="#ffca69" />
     <path d="M17 -1 Q32 -1 41 2" fill="none" stroke="#ffe7a0" stroke-width="1.6" />
+    <!-- 打盹时眼缝与眼睛并存：眼睛压扁成缝（scaleY），偶尔睁开扫一眼 -->
     <path v-if="resting && !calling" d="M1 -3 Q4 0 7 -3" fill="none" stroke-width="1.8" />
-    <g v-else>
+    <g class="eye-open" :class="{ drowsing: resting && !calling }">
       <ellipse cx="4" cy="-3" rx="2.3" ry="3" fill="#26383b" stroke="none" />
       <circle cx="4.7" cy="-4" r=".8" fill="white" stroke="none" />
     </g>
@@ -29,5 +30,12 @@ defineProps<{ resting?: boolean; calling?: boolean }>();
 <style scoped>
 .pouch { transform-box: fill-box; transform-origin: left top; transition: transform .11s ease-out; }
 .pouch.open { transform: rotate(12deg); }
-@media (prefers-reduced-motion: reduce) { .pouch { transition: none; } }
+/* 打盹：大部分时间闭眼成缝，每 7s 睁眼扫一下再闭上 */
+.eye-open { transform-box: fill-box; transform-origin: center; }
+.eye-open.drowsing { animation: drowse 7s ease-in-out infinite; }
+@keyframes drowse { 0%, 80%, 100% { transform: scaleY(.12); } 86%, 92% { transform: scaleY(1); } }
+@media (prefers-reduced-motion: reduce) {
+  .pouch { transition: none; }
+  .eye-open.drowsing { animation: none; transform: scaleY(.12); }
+}
 </style>
