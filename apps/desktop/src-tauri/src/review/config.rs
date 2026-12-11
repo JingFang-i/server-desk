@@ -172,7 +172,9 @@ impl ReviewConfig {
     pub fn normalized(mut self) -> Self {
         self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
         self.model = self.model.trim().to_string();
-        self.timeout_ms = self.timeout_ms.clamp(1000, 15000);
+        // 上限 30s：本地小模型（Ollama/LM Studio）首 token 前要评估 2K+ token 的提示词，
+        // 且模型不收尾时输出预算远大于云端，4~15s 会在模型还在生成时被判超时。
+        self.timeout_ms = self.timeout_ms.clamp(1000, 30000);
         self.max_input_bytes = self.max_input_bytes.clamp(1024, 65536);
         self.max_tokens = self.max_tokens.clamp(64, 4096);
         self.cache_ttl_secs = self.cache_ttl_secs.min(86400);
@@ -361,7 +363,7 @@ impl ReviewInfo {
             Err(_) => "••••".to_string(),
         };
         let public_text = |text: &str| match &key {
-            Ok(Some(key)) if !key.is_empty() => text.replace(key.as_str(), "[REDACTED]"),
+            Ok(Some(key)) if !key.is_empty() => super::client::replace_key(text, key),
             Err(_) => String::new(),
             _ => text.to_string(),
         };
@@ -457,6 +459,14 @@ mod tests {
         assert!(back.enabled);
         assert_eq!(back.timeout_ms, 4000);
         assert_eq!(back.deny_mode, DenyMode::Escalate);
+    }
+
+    #[test]
+    fn normalized_allows_long_timeout_for_local_models() {
+        // 本地小模型首 token 前要评估长提示词，超时上限放宽到 30s。
+        let mut c = ReviewConfig::default();
+        c.timeout_ms = 999_999;
+        assert_eq!(c.normalized().timeout_ms, 30000);
     }
 
     #[test]

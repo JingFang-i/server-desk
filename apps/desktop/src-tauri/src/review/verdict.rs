@@ -115,16 +115,20 @@ fn parse_categories(v: &serde_json::Value, redact: &impl Fn(&str) -> String) -> 
 ///   合并为最严格的结论。只有格式完整的放行结论才能放行。
 #[cfg(test)]
 pub fn parse(content: &str) -> Result<AiReview, String> {
-    parse_redacted(content, str::to_string)
+    parse_redacted(content, str::to_string, false)
 }
 
+/// `truncated=true` 表示模型输出被 `max_tokens` 截断。
+/// 即便 JSON 恰好完整，判定也一律降级为需人工确认（只收紧、不放宽）；
+/// 解析不出判定对象时给出可操作的截断提示，而不是含糊的「响应不是合法 JSON」。
 pub(super) fn parse_redacted(
     content: &str,
     redact: impl Fn(&str) -> String,
+    truncated: bool,
 ) -> Result<AiReview, String> {
     let objects = extract_json_objects(content);
     if objects.is_empty() {
-        return Err("模型未返回 JSON 对象".to_string());
+        return Err(truncated_error(truncated));
     }
     let mut selected: Option<AiReview> = None;
     let mut any_format_issue = false;
@@ -157,11 +161,15 @@ pub(super) fn parse_redacted(
             )))
         });
         let conflict = verdict == Some(AiVerdict::Allow) && matches!(risk, Some(Risk::High | Risk::Critical));
-        let format_issue = conflict || verdict.is_none() || risk.is_none() || reason.is_empty() || !categories_valid;
+        // 截断的输出即便字段齐全也要标格式问题：放行结论一律降级为需人工确认。
+        let format_issue = truncated || conflict || verdict.is_none() || risk.is_none() || reason.is_empty() || !categories_valid;
         any_format_issue |= format_issue;
         let (verdict, reason) = match verdict {
             Some(AiVerdict::Allow) if conflict => {
                 (AiVerdict::Review, "模型给出放行结论，但标记了高风险或严重风险，需人工确认".into())
+            }
+            Some(AiVerdict::Allow) if truncated => {
+                (AiVerdict::Review, "模型输出被截断，放行结论需人工确认".into())
             }
             Some(AiVerdict::Allow) if format_issue => {
                 (AiVerdict::Review, "模型放行结论缺少必填字段或字段无效，需人工确认".into())
@@ -205,7 +213,17 @@ pub(super) fn parse_redacted(
         review.format_issue = true;
         return Ok(review);
     }
-    Err("响应中未找到可解析的 JSON 对象".to_string())
+    Err(truncated_error(truncated))
+}
+
+/// 截断导致的解析失败：给出可操作提示，而不是含糊的「响应不是合法 JSON」。
+fn truncated_error(truncated: bool) -> String {
+    if truncated {
+        "模型输出被最大生成长度截断，未能解析出完整判定；请调大最大生成长度或改用更简洁的提示词"
+            .to_string()
+    } else {
+        "响应中未找到可解析的 JSON 对象".to_string()
+    }
 }
 
 /// 提取文本中所有平衡的 `{...}`（字符串感知：忽略引号内的花括号与转义）。
@@ -348,7 +366,7 @@ mod tests {
         let output = serde_json::json!({
             "verdict": "review", "reason": reason, "categories": [category],
         });
-        let result = parse_redacted(&output.to_string(), |text| text.replace(key, "*")).unwrap();
+        let result = parse_redacted(&output.to_string(), |text| text.replace(key, "*"), false).unwrap();
         assert!(result.reason.ends_with('*'));
         assert!(result.categories[0].ends_with('*'));
     }
@@ -420,6 +438,29 @@ mod tests {
             merge(&s, &ai(AiVerdict::Allow), &ReviewConfig::default()),
             Decision::NeedsApproval(_)
         ));
+    }
+
+    #[test]
+    fn truncated_output_degrades_allow_to_review() {
+        // 截断的输出即便字段齐全，放行结论也要降级为需人工确认（只收紧不放宽）。
+        let content = r#"{"verdict":"allow","risk":"low","reason":"只读","categories":[]}"#;
+        let review = parse_redacted(content, |t| t.to_string(), true).unwrap();
+        assert_eq!(review.verdict, AiVerdict::Review);
+        assert!(review.format_issue);
+    }
+
+    #[test]
+    fn truncated_output_keeps_deny_and_never_widens() {
+        let content = r#"{"verdict":"deny","risk":"high","reason":"危险","categories":[]}"#;
+        let review = parse_redacted(content, |t| t.to_string(), true).unwrap();
+        assert_eq!(review.verdict, AiVerdict::Deny);
+        assert!(review.format_issue);
+    }
+
+    #[test]
+    fn truncated_broken_json_reports_actionable_error() {
+        let err = parse_redacted(r#"{"verdict":"de"#, |t| t.to_string(), true).unwrap_err();
+        assert!(err.contains("截断"), "{err}");
     }
 
     #[test]

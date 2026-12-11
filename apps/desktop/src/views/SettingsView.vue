@@ -173,7 +173,7 @@ let rvDraftVersion = 0;
 const providerPresets: {
   label: string; baseUrl: string; model: string; protocol?: ReviewProtocol; timeoutMs?: number; maxTokens?: number;
 }[] = [
-  { label: "本地 Ollama（零出网）", baseUrl: "http://127.0.0.1:11434/v1", model: "openbmb/minicpm5-2b:latest", timeoutMs: 15000, maxTokens: 1024 },
+  { label: "本地 Ollama（零出网）", baseUrl: "http://127.0.0.1:11434/v1", model: "openbmb/minicpm5-2b:latest", timeoutMs: 30000, maxTokens: 512 },
   { label: "LM Studio（零出网）", baseUrl: "http://127.0.0.1:1234/v1", model: "" },
   { label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
   { label: "月之暗面 Kimi", baseUrl: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },

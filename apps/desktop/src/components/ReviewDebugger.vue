@@ -85,12 +85,16 @@ async function run() {
         <summary>调整草稿参数</summary>
         <div class="fields">
           <label>超时（ms）
-            <n-input-number :value="timeoutMs" :min="1000" :max="15000" :step="500" @update:value="v => { if (v !== null) timeoutMs = v; }" />
+            <n-input-number :value="timeoutMs" :min="1000" :max="30000" :step="500" @update:value="v => { if (v !== null) timeoutMs = v; }" />
           </label>
           <label>输出 token 预算
             <n-input-number :value="maxTokens" :min="64" :max="4096" :step="64" @update:value="v => { if (v !== null) maxTokens = v; }" />
           </label>
         </div>
+        <p class="hint">
+          本地模型（Ollama / LM Studio）建议超时 20000–30000ms、输出预算 512 左右：模型不收尾时会写满预算，
+          预算越大越容易先撞超时。自定义提示词若缺少 JSON 示例，小模型容易一路写下去不收尾。
+        </p>
         <label>系统提示词
           <n-input v-model:value="prompt" type="textarea" :rows="4" :input-props="{ 'aria-label': '调试系统提示词' }" />
         </label>

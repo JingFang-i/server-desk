@@ -73,7 +73,7 @@ pub(super) fn with_redactor<R>(
         keys.sort_by_key(|k| std::cmp::Reverse(k.map_or(0, str::len)));
         match keys {
             [Some(first), Some(second)] if !second.is_empty() && first != second => {
-                client::redact(guard, Some(second), &text.replace(first, "[REDACTED]"))
+                client::redact(guard, Some(second), &client::replace_key(text, first))
             }
             [key, _] => client::redact(guard, key, text),
         }

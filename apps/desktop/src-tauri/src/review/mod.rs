@@ -89,10 +89,18 @@ pub(crate) enum KeyUpdate<'a> {
     Replace(&'a str),
 }
 
+/// API Key 最短长度（字符数）：真实供应商的 Key 都远长于此。过短值若被用于
+/// 展示层的全局子串替换，会把普通文本里的同名字符全部打码（如 Key 为 "1" 时
+/// 时间 "10:02" → "[REDACTED]0:02"）；与 `config::mask_key` 的全打码阈值一致。
+pub(crate) const MIN_API_KEY_LEN: usize = 8;
+
 impl<'a> KeyUpdate<'a> {
     pub fn from_input(input: Option<&'a str>, clear: bool) -> Result<Self, String> {
         match (input.map(str::trim).filter(|key| !key.is_empty()), clear) {
             (Some(_), true) => Err("不能同时替换和清除 API Key".into()),
+            (Some(key), false) if key.chars().count() < MIN_API_KEY_LEN => {
+                Err(format!("API Key 过短（至少 {MIN_API_KEY_LEN} 个字符）"))
+            }
             (Some(key), false) => Ok(Self::Replace(key)),
             (None, true) => Ok(Self::Clear),
             (None, false) => Ok(Self::Keep),
@@ -349,7 +357,7 @@ impl Reviewer {
             .await
             .map_err(|reason| (crate::text::summary(&reason, 120), "call_failed"))?;
         display::with_redactor(store, vault, guard, key, |redact| {
-            let mut review = verdict::parse_redacted(&out.content, redact)
+            let mut review = verdict::parse_redacted(&out.content, redact, out.truncated)
                 .map_err(|reason| (reason, "parse"))?;
             review.latency_ms = out.latency_ms;
             review.model = crate::text::summary(&redact(&out.model), 120);
@@ -483,6 +491,22 @@ pub struct ReviewTestResult {
     pub final_verdict: &'static str,
     pub reason: String,
     pub error: String,
+}
+
+#[cfg(test)]
+#[test]
+fn from_input_rejects_short_keys() {
+    // 单字符 Key 曾把展示文本里的所有 "1" 全局打码（"10:02" → "[REDACTED]0:02"）。
+    assert!(KeyUpdate::from_input(Some("1"), false).is_err());
+    assert!(KeyUpdate::from_input(Some("  1234567  "), false).is_err());
+    assert!(matches!(
+        KeyUpdate::from_input(Some("12345678"), false),
+        Ok(KeyUpdate::Replace("12345678"))
+    ));
+    // 非空输入 + 清除仍然互斥；空白输入视同未填。
+    assert!(KeyUpdate::from_input(Some("1"), true).is_err());
+    assert!(matches!(KeyUpdate::from_input(Some("  "), false), Ok(KeyUpdate::Keep)));
+    assert!(matches!(KeyUpdate::from_input(None, true), Ok(KeyUpdate::Clear)));
 }
 
 #[cfg(test)]

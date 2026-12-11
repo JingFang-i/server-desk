@@ -23,6 +23,8 @@ pub struct ChatOutcome {
     pub latency_ms: u64,
     pub tokens_in: u32,
     pub tokens_out: u32,
+    /// 输出被 `max_tokens` 截断：内容可能残缺，交由判定层降级或报明确错误。
+    pub truncated: bool,
 }
 
 /// 单轮 chat 调用，要求 JSON 输出。按配置的协议分发；错误仅返回状态或
@@ -140,19 +142,35 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 async fn send(req: reqwest::RequestBuilder, cfg: &ReviewConfig) -> Result<reqwest::Response, String> {
     req.send().await.map_err(|e| {
-        // 网络/超时：协议与请求体调整都救不了，直接失败
+        // 网络/超时：协议与请求体调整都救不了，直接失败。
+        // 超时多半是「模型没在输出预算内收尾」而非网络故障，给出可操作提示。
         format!(
             "请求失败（timeout={}ms）：{}",
             cfg.timeout_ms,
-            if e.is_timeout() { "超时" } else { "无法连接审查服务或发送请求" }
+            if e.is_timeout() {
+                "审查超时——模型可能未在输出预算内收尾，请调大超时或调小最大生成长度"
+            } else {
+                "无法连接审查服务或发送请求"
+            }
         )
     })
+}
+
+/// 遮盖已知凭据的统一替换入口：短于 `MIN_API_KEY_LEN` 的 Key 跳过裸替换、原样返回。
+/// 单字符 Key 做全局子串替换会把普通文本（时间戳、端口号等）里的同名字符全部打码
+/// （"10:02" → "[REDACTED]0:02"），反而破坏可读性；凭据兜底仍由 `guard.sanitize` 负责。
+pub(crate) fn replace_key(text: &str, key: &str) -> String {
+    if key.chars().count() >= super::MIN_API_KEY_LEN {
+        text.replace(key, "[REDACTED]")
+    } else {
+        text.to_string()
+    }
 }
 
 /// 先遮盖本次请求的已知凭据，再复用通用脱敏。
 pub(crate) fn redact(guard: &crate::guard::Guard, key: Option<&str>, text: &str) -> String {
     match key.filter(|key| !key.is_empty()) {
-        Some(key) => guard.sanitize(&text.replace(key, "[REDACTED]")),
+        Some(key) => guard.sanitize(&replace_key(text, key)),
         None => guard.sanitize(text),
     }
 }
@@ -179,10 +197,17 @@ fn append_response_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), String
 }
 
 /// 只采纳正常结束的助手正文，推理过程可能包含尚未决定的候选判定。
+/// `finish_reason=length` 表示输出被 `max_tokens` 截断：内容可能残缺，
+/// 但只要还能解析出判定就照常判定（判定层会把它降级为需人工确认），不整条丢弃。
 fn parse_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String> {
     let v: Value =
         serde_json::from_str(text).map_err(|_| "响应不是合法 JSON".to_string())?;
-    if v.pointer("/choices/0/finish_reason").and_then(Value::as_str) != Some("stop") {
+    let finish = v
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let truncated = finish == "length";
+    if finish != "stop" && !truncated {
         return Err("审查响应未正常结束，请检查输出预算与模型兼容性".into());
     }
     let content = v.pointer("/choices/0/message/content")
@@ -207,6 +232,7 @@ fn parse_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String> {
         latency_ms,
         tokens_in: tokens("/usage/prompt_tokens"),
         tokens_out: tokens("/usage/completion_tokens"),
+        truncated,
     })
 }
 
@@ -218,7 +244,10 @@ fn parse_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String> {
 fn parse_anthropic_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String> {
     let v: Value =
         serde_json::from_str(text).map_err(|_| "响应不是合法 JSON".to_string())?;
-    if !matches!(v.get("stop_reason").and_then(Value::as_str), Some("end_turn" | "stop_sequence")) {
+    let stop = v.get("stop_reason").and_then(Value::as_str).unwrap_or_default();
+    // max_tokens：输出被截断，与 OpenAI 兼容分支同样交给判定层降级处理。
+    let truncated = stop == "max_tokens";
+    if !matches!(stop, "end_turn" | "stop_sequence") && !truncated {
         return Err("审查响应未正常结束，请检查输出预算与模型兼容性".into());
     }
     let content = match v.get("content") {
@@ -254,12 +283,53 @@ fn parse_anthropic_ok(text: &str, latency_ms: u64) -> Result<ChatOutcome, String
         latency_ms,
         tokens_in: tokens("/usage/input_tokens"),
         tokens_out: tokens("/usage/output_tokens"),
+        truncated,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_keys_skip_literal_replacement() {
+        // 单字符 Key 曾把 "10:02" 全局替换成 "[REDACTED]0:02"；短 Key 必须跳过裸替换。
+        assert_eq!(replace_key("10:02 执行 uptime", "1"), "10:02 执行 uptime");
+        assert_eq!(replace_key("端口 6379", "1234567"), "端口 6379");
+        let long = "sk-abcdef123456";
+        assert_eq!(replace_key(&format!("key={long}"), long), "key=[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn redact_keeps_text_for_short_key_but_still_sanitizes() {
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let guard = crate::guard::Guard::load(&store);
+        let out = redact(&guard, Some("1"), "10:02 password=hunter2");
+        assert!(out.contains("10:02"), "{out}");
+        assert!(out.contains("[REDACTED"), "{out}");
+        assert!(!out.contains("hunter2"), "{out}");
+    }
+
+    #[test]
+    fn truncated_openai_response_is_kept_for_the_verdict_layer() {
+        // finish_reason=length：内容可能残缺，但不该整条丢弃，交判定层降级处理。
+        let raw = r#"{"model":"m","choices":[{"finish_reason":"length","message":{"role":"assistant","content":"{\"verdict\":\"deny\",\"risk\":\"high\"}"}}]}"#;
+        let out = parse_ok(raw, 12).unwrap();
+        assert!(out.truncated);
+        assert!(out.content.contains("deny"));
+    }
+
+    #[test]
+    fn finished_openai_response_is_not_marked_truncated() {
+        let raw = r#"{"model":"m","choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}"#;
+        assert!(!parse_ok(raw, 1).unwrap().truncated);
+    }
+
+    #[test]
+    fn anthropic_max_tokens_is_marked_truncated() {
+        let raw = r#"{"model":"m","stop_reason":"max_tokens","content":[{"type":"text","text":"{\"verdict\":\"allow\"}"}]}"#;
+        assert!(parse_anthropic_ok(raw, 1).unwrap().truncated);
+    }
 
     #[test]
     fn response_limit_applies_to_accumulated_chunks() {
@@ -293,20 +363,27 @@ mod tests {
     }
 
     #[test]
-    fn only_completed_final_answers_are_accepted() {
+    fn only_completed_or_truncated_answers_are_accepted() {
         let answer = r#"{"verdict":"allow","risk":"low","reason":"只读","categories":[]}"#;
-        for reason in [Value::Null, json!("length"), json!("tool_calls")] {
+        // 未结束且不是截断（空 / 工具调用）依旧整体拒绝。
+        for reason in [Value::Null, json!("tool_calls")] {
             let body = json!({"choices":[{"finish_reason":reason,"message":{"content":answer}}]});
             assert!(parse_ok(&body.to_string(), 1).is_err());
         }
+        // 被 max_tokens 截断：内容可被采纳，但必须打上截断标记，判定层据此
+        // 把放行结论降级为需人工确认——收紧，不放宽。
+        let body = json!({"choices":[{"finish_reason":"length","message":{"content":answer}}]});
+        assert!(parse_ok(&body.to_string(), 1).unwrap().truncated);
         let body = json!({"choices":[{"finish_reason":"stop","message":{
             "content":" ", "reasoning_content":answer, "reasoning":answer
         }}]});
         assert!(parse_ok(&body.to_string(), 1).is_err());
-        for reason in [Value::Null, json!("max_tokens"), json!("tool_use")] {
+        for reason in [Value::Null, json!("tool_use")] {
             let body = json!({"stop_reason":reason, "content":[{"type":"text","text":answer}]});
             assert!(parse_anthropic_ok(&body.to_string(), 1).is_err());
         }
+        let body = json!({"stop_reason":"max_tokens", "content":[{"type":"text","text":answer}]});
+        assert!(parse_anthropic_ok(&body.to_string(), 1).unwrap().truncated);
     }
 
     #[test]
