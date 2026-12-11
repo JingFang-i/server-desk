@@ -460,6 +460,13 @@ fn check_config_key(cfg: &ReviewConfig, key: &str) -> Result<(), &'static str> {
     if key.is_empty() {
         return Ok(());
     }
+    // 过短的 Key 不做子串重合检查：单字符 Key 与任意地址、模型名几乎必然重合
+    // （如 Key="1" 与 "http://127.0.0.1:11434/v1"），检查只会误报并挡住保存，
+    // 连「清除密钥」都绕不过去。真正要防的是把长凭据误填进 BaseUrl 等字段，
+    // 那类 Key 长度足够，检查照常生效。
+    if key.chars().count() < MIN_API_KEY_LEN {
+        return Ok(());
+    }
     if cfg.base_url.contains(key) {
         return Err("BaseUrl 中包含与 API Key 相同的文本。请检查服务根地址，仅在 API Key 输入框填写密钥。");
     }
@@ -495,6 +502,31 @@ pub struct ReviewTestResult {
 
 #[cfg(test)]
 #[test]
+fn short_saved_key_does_not_block_saving_config() {
+    // 存量 Key="1" 时，BaseUrl 里的 "127.0.0.1" 与它重合；
+    // 早期实现用裸子串判定，把保存挡死，连「清除密钥」都绕不过去。
+    let cfg = ReviewConfig {
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        model: "openbmb/minicpm5-2b:latest".into(),
+        ..ReviewConfig::default()
+    };
+    assert!(check_config_key(&cfg, "1").is_ok());
+    // 长凭据误填进 BaseUrl 仍要拦截。
+    assert!(check_config_key(&cfg, "sk-abcdef123456").is_ok());
+    let leaked = ReviewConfig {
+        base_url: "https://api.example.com/v1/sk-abcdef123456".into(),
+        ..cfg.clone()
+    };
+    assert!(check_config_key(&leaked, "sk-abcdef123456").is_err());
+    let model_leak = ReviewConfig {
+        model: "sk-abcdef123456".into(),
+        ..cfg
+    };
+    assert!(check_config_key(&model_leak, "sk-abcdef123456").is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn from_input_rejects_short_keys() {
     // 单字符 Key 曾把展示文本里的所有 "1" 全局打码（"10:02" → "[REDACTED]0:02"）。
     assert!(KeyUpdate::from_input(Some("1"), false).is_err());
@@ -507,6 +539,31 @@ fn from_input_rejects_short_keys() {
     assert!(KeyUpdate::from_input(Some("1"), true).is_err());
     assert!(matches!(KeyUpdate::from_input(Some("  "), false), Ok(KeyUpdate::Keep)));
     assert!(matches!(KeyUpdate::from_input(None, true), Ok(KeyUpdate::Clear)));
+}
+
+#[cfg(test)]
+#[test]
+fn saving_config_survives_legacy_short_key() {
+    // 旧版本曾允许把单字符 Key 存进库里；它与 "127.0.0.1" 重合，
+    // 早期实现用裸子串判定，把保存挡死，连「清除密钥」都绕不过去。
+    let path = std::path::Path::new(":memory:");
+    let store = Store::open(path).unwrap();
+    let vault = crate::vault::Vault::open(std::path::Path::new("."), path).unwrap();
+    let dek = [9; 32];
+    let blob = config::encode_key_blob(&dek, "1").unwrap();
+    store.set_meta(config::META_KEY_BLOB, &blob).unwrap();
+    let cfg = ReviewConfig {
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        model: "openbmb/minicpm5-2b:latest".into(),
+        ..ReviewConfig::default()
+    };
+    let reviewer = Reviewer::load(&store);
+    // 保留旧 Key 也能保存成功。
+    reviewer.set_config(&store, &vault, cfg.clone(), KeyUpdate::Keep).unwrap();
+    // 显式清除旧 Key 同样能保存成功。
+    reviewer.set_config(&store, &vault, cfg.clone(), KeyUpdate::Clear).unwrap();
+    assert!(!config::has_key(&store));
+    assert_eq!(config::load_config(&store).unwrap(), cfg);
 }
 
 #[cfg(test)]

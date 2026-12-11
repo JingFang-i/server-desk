@@ -296,7 +296,13 @@ pub fn load_api_key(store: &Store, vault: &Vault) -> Result<Option<zeroize::Zero
         return Ok(None);
     };
     let dek = vault.dek().map_err(|e| e.to_string())?;
-    decode_key_blob(&dek, &blob).map(zeroize::Zeroizing::new).map(Some)
+    let key = decode_key_blob(&dek, &blob)?;
+    // 存量过短 Key（如历史遗留的 "1"）不是合法凭据，按未配置处理：
+    // 否则它会参与字段重合检查与脱敏替换，造成误报（Key="1" 与 "127.0.0.1" 重合）。
+    if key.trim().chars().count() < crate::review::MIN_API_KEY_LEN {
+        return Ok(None);
+    }
+    Ok(Some(zeroize::Zeroizing::new(key)))
 }
 
 /// 是否已配置 Key（不读取内容）。
@@ -565,6 +571,20 @@ mod tests {
         assert!(c.endpoint().is_ok());
         c.base_url = "http://proxy.example.com".into();
         assert!(c.endpoint().is_err());
+    }
+
+    #[test]
+    fn short_saved_key_reads_as_unconfigured() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let vault = crate::vault::Vault::unlocked_for_test([3; 32]);
+        let dek = [3; 32];
+        // 存量短 Key（如历史遗留的 "1"）读取时按未配置处理。
+        store.set_meta(META_KEY_BLOB, &encode_key_blob(&dek, "1").unwrap()).unwrap();
+        assert!(load_api_key(&store, &vault).unwrap().is_none());
+        // 正常长 Key 照常读取。
+        store.set_meta(META_KEY_BLOB, &encode_key_blob(&dek, "sk-abcdef123456").unwrap()).unwrap();
+        let key = load_api_key(&store, &vault).unwrap().expect("长 Key 应可读");
+        assert_eq!(key.as_str(), "sk-abcdef123456");
     }
 
     #[test]

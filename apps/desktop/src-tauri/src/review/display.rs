@@ -92,10 +92,12 @@ pub(super) fn display_key(store: &Store, vault: &Vault) -> Result<Option<Zeroizi
         return Ok(None);
     };
     let dek = vault.dek_for_display().map_err(|_| ())?;
-    config::decode_key_blob(&dek, &blob)
-        .map(Zeroizing::new)
-        .map(Some)
-        .map_err(|_| ())
+    let key = config::decode_key_blob(&dek, &blob).map_err(|_| ())?;
+    // 存量过短 Key 按未配置处理（与 load_api_key 同一规则）。
+    if key.trim().chars().count() < crate::review::MIN_API_KEY_LEN {
+        return Ok(None);
+    }
+    Ok(Some(Zeroizing::new(key)))
 }
 
 #[cfg(test)]

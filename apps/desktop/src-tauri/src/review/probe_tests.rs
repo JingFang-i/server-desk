@@ -78,7 +78,7 @@ fn key_conflict_identifies_the_field_without_echoing_its_value() {
         ("fixture.example", "BaseUrl"),
         ("fixture-model", "模型名称"),
         ("fixture-version", "提示词版本"),
-        ("uptime", "内置系统提示词"),
+        ("categories", "内置系统提示词"),
     ] {
         let error = check_config_key(&cfg, key).unwrap_err();
         assert!(error.contains(field));
