@@ -130,6 +130,7 @@ impl russh_sftp::server::Handler for RevokeDuringRead {
 
 struct CommandServer {
     channel: Option<russh::Channel<server::Msg>>,
+    files: Option<TransferFiles>,
     revoke_on_open: bool,
     allowed: Arc<AtomicBool>,
     executed: Arc<AtomicUsize>,
@@ -173,6 +174,10 @@ impl server::Handler for CommandServer {
         assert_eq!(name, "sftp");
         session.channel_success(id)?;
         let stream = self.channel.take().unwrap().into_stream();
+        if let Some(files) = self.files.clone() {
+            tokio::spawn(russh_sftp::server::run(stream, files));
+            return Ok(());
+        }
         tokio::spawn(russh_sftp::server::run(
             stream,
             RevokeDuringRead(self.allowed.clone()),
@@ -226,6 +231,7 @@ async fn local_session(server: CommandServer) -> (Arc<Store>, Handle<HostKeyVeri
 async fn wrong_password_reaches_remote_auth_rejection() {
     let server = CommandServer {
         channel: None,
+        files: None,
         revoke_on_open: false,
         allowed: Arc::new(AtomicBool::new(true)),
         executed: Arc::new(AtomicUsize::new(0)),
@@ -253,6 +259,7 @@ async fn ssh_checks_revocation_after_open_and_reports_missing_exit_once() {
         let executed = Arc::new(AtomicUsize::new(0));
         let server = CommandServer {
             channel: None,
+            files: None,
             revoke_on_open: revoke,
             allowed: allowed.clone(),
             executed: executed.clone(),
@@ -287,12 +294,19 @@ async fn ssh_checks_revocation_after_open_and_reports_missing_exit_once() {
                 },
             );
         }
+        // 借出期间空闲池为空，界面仍应保持在线。
+        let borrowed = ssh.acquire_session(&store, "fixture", &p).await.unwrap();
+        assert!(ssh.pool.lock().await.sessions.is_empty());
+        assert_eq!(ssh.status().await[0].server_id, "fixture");
+        ssh.release_session("fixture", borrowed).await;
+        assert_eq!(ssh.status().await.len(), 1);
         let result = ssh
             .exec(&store, "fixture", &p, "fixture", Duration::from_secs(2))
             .await;
         if revoke {
             assert_eq!(result.unwrap_err().status(false), "rejected");
             assert_eq!(executed.load(Ordering::SeqCst), 0);
+            assert!(ssh.status().await.is_empty());
         } else {
             assert_eq!(
                 result.unwrap().status,
@@ -326,4 +340,159 @@ fn incomplete_download_is_removed_on_drop() {
     std::fs::write(&path, b"fixture").unwrap();
     drop(PartialDownload(path.clone()));
     assert!(!path.exists());
+}
+
+/// 进程内 SFTP 对端，专门验证覆盖上传在发布前不会触碰目标。
+#[derive(Clone, Default)]
+struct TransferFiles(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+
+use russh_sftp::protocol::{Packet, Status, Version};
+
+impl russh_sftp::server::Handler for TransferFiles {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, StatusCode> {
+        let mut version = Version::new();
+        version.extensions.insert("posix-rename@openssh.com".into(), "1".into());
+        Ok(version)
+    }
+
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        let files = self.0.lock().unwrap();
+        let data = files.get(&path).ok_or(StatusCode::NoSuchFile)?;
+        let mut attrs = FileAttributes::default();
+        attrs.set_regular(true);
+        attrs.size = Some(data.len() as u64 + u64::from(path == "/short"));
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn fstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        self.lstat(id, path).await
+    }
+
+    async fn open(&mut self, id: u32, path: String, flags: OpenFlags, attrs: FileAttributes)
+        -> Result<FileHandle, StatusCode>
+    {
+        if flags.contains(OpenFlags::WRITE) {
+            assert!(path.ends_with(".part") && flags.contains(OpenFlags::EXCLUDE));
+            assert_eq!(attrs.permissions, Some(0o600));
+            assert!(self.0.lock().unwrap().insert(path.clone(), vec![]).is_none());
+        }
+        Ok(FileHandle { id, handle: path })
+    }
+
+    async fn write(&mut self, _: u32, path: String, offset: u64, data: Vec<u8>) -> Result<Status, StatusCode> {
+        let mut files = self.0.lock().unwrap();
+        let bytes = files.get_mut(&path).unwrap();
+        assert_eq!(offset, bytes.len() as u64);
+        bytes.extend(data);
+        Err(StatusCode::Ok)
+    }
+
+    async fn read(&mut self, id: u32, path: String, offset: u64, len: u32) -> Result<Data, StatusCode> {
+        let files = self.0.lock().unwrap();
+        let bytes = &files[&path][offset as usize..];
+        if bytes.is_empty() { return Err(StatusCode::Eof); }
+        Ok(Data { id, data: bytes[..bytes.len().min(len as usize)].to_vec() })
+    }
+
+    async fn fsetstat(&mut self, _: u32, _: String, _: FileAttributes) -> Result<Status, StatusCode> {
+        Err(StatusCode::Ok)
+    }
+
+    async fn close(&mut self, _: u32, _: String) -> Result<Status, StatusCode> {
+        Err(StatusCode::Ok)
+    }
+
+    async fn remove(&mut self, _: u32, path: String) -> Result<Status, StatusCode> {
+        assert!(path.ends_with(".part"));
+        self.0.lock().unwrap().remove(&path);
+        Err(StatusCode::Ok)
+    }
+
+    async fn extended(&mut self, _: u32, request: String, data: Vec<u8>) -> Result<Packet, StatusCode> {
+        assert_eq!(request, "posix-rename@openssh.com");
+        let mut files = self.0.lock().unwrap();
+        let temp = files.keys().find(|s| s.ends_with(".part")).unwrap().clone();
+        let mut payload = data.as_slice();
+        for path in [temp.as_str(), "/目标"] {
+            assert_eq!(&payload[..4], &(path.len() as u32).to_be_bytes());
+            assert_eq!(&payload[4..4 + path.len()], path.as_bytes());
+            payload = &payload[4 + path.len()..];
+        }
+        assert!(payload.is_empty());
+        let data = files.remove(&temp).unwrap();
+        assert_eq!(files.insert("/目标".into(), data).unwrap(), b"old");
+        Err(StatusCode::Ok)
+    }
+}
+
+async fn transfer_fixture(files: &TransferFiles) -> (Arc<Store>, SshPool, ConnParams) {
+    let (store, mut session) = local_session(CommandServer {
+        channel: None,
+        files: Some(files.clone()),
+        revoke_on_open: false,
+        allowed: Arc::new(AtomicBool::new(true)),
+        executed: Arc::new(AtomicUsize::new(0)),
+    }).await;
+    let p = ConnParams {
+        host: String::new(),
+        port: 0,
+        username: "fixture".into(),
+        auth: AuthMethod::Password { password: "fixture".into() },
+        revision: "v1".into(),
+        target: None,
+        check: None,
+    };
+    authenticate_session(&mut session, &p).await.unwrap();
+    let ssh = SshPool::new();
+    let generation = ssh.pool.lock().await.bind("fixture", &p.revision);
+    ssh.pool.lock().await.sessions.insert("fixture".into(), Lease { session, generation });
+    (store, ssh, p)
+}
+
+#[tokio::test]
+async fn upload_replaces_only_after_confirmation_and_cleans_cancelled_temp() {
+    let source = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let bytes = vec![42u8; 160_000];
+    std::fs::write(&source, &bytes).unwrap();
+    for cancel in [true, false] {
+        let files = TransferFiles::default();
+        files.0.lock().unwrap().insert("/目标".into(), b"old".to_vec());
+        let (store, ssh, p) = transfer_fixture(&files).await;
+        let pool = ssh.clone();
+        let task = ssh.begin_transfer("upload".into(), move |id, n, _| {
+            if cancel && n == 0 { assert!(pool.cancel_transfer(id)); }
+        }).unwrap();
+        let result = ssh.sftp_upload(&store, "fixture", &p, source.to_str().unwrap(), "/目标", &task).await;
+        let files = files.0.lock().unwrap();
+        assert_eq!(files.len(), 1);
+        if cancel {
+            assert_eq!(result.unwrap_err().message(), "传输已取消");
+            assert_eq!(files["/目标"], b"old");
+        } else {
+            assert_eq!(result.unwrap(), bytes.len() as u64);
+            assert_eq!(files["/目标"], bytes);
+        }
+    }
+    std::fs::remove_file(source).unwrap();
+}
+
+#[tokio::test]
+async fn backup_refuses_short_or_clipped_reads() {
+    for (path, cap) in [("/short", 16), ("/normal", 2), ("/normal", 3)] {
+        let files = TransferFiles::default();
+        files.0.lock().unwrap().insert(path.into(), b"old".to_vec());
+        let (store, ssh, p) = transfer_fixture(&files).await;
+        let result = ssh.sftp_read_backup(&store, "fixture", &p, path, cap).await;
+        if cap == 3 {
+            assert_eq!(result.unwrap(), b"old");
+        } else {
+            assert!(result.is_err());
+        }
+    }
 }

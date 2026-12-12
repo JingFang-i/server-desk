@@ -5,23 +5,40 @@ import {
   NButton,
   NCard,
   NDataTable,
+  NDatePicker,
+  NInput,
   NDrawer,
   NDrawerContent,
   NEmpty,
+  NIcon,
   NSelect,
   NTag,
   useMessage,
   type DataTableColumns,
 } from "naive-ui";
+import { CopyOutline, DocumentTextOutline, RefreshOutline } from "@vicons/ionicons5";
 import SettingHelp from "../components/SettingHelp.vue";
 import { api, type AuditEntry } from "../api";
+import { useServersStore } from "../stores/servers";
+import { auditDates } from "../api/auditDates";
 import { callOutcome } from "../api/callOutcome";
 
+const emit = defineEmits<{ task: [id: string] }>();
 const message = useMessage();
 const rows = ref<AuditEntry[]>([]);
 const loading = ref(false);
 const loadError = ref(false);
 let refreshVersion = 0;
+const expanded = ref(false);
+const dateRange = ref<[number, number] | null>(null);
+const serverFilter = ref<string | null>(null);
+const requestFilter = ref("");
+const assets = useServersStore();
+const serverOptions = computed(() => assets.servers.map(({ id, name }) => ({ label: name, value: id })));
+function toggleFilters() {
+  expanded.value = !expanded.value;
+  if (expanded.value && !assets.servers.length) void assets.load();
+}
 const sourceFilter = ref<string>("all");
 
 const sourceOptions = [
@@ -92,17 +109,20 @@ function displayOutcome(row: AuditEntry) {
   }
   const call = callOutcome(lower.replace(/^ok:/, ""));
   if (call) return call;
-  const type = row.ok
+  if (row.resultStatus === "pending") return { label: "已发起审批", type: "warning" } as const;
+  if (row.resultStatus === "cancelled") return { label: "已取消", type: "default" } as const;
+  const type = callOutcome(row.resultStatus)?.type ?? (row.ok
     ? "success"
     : lower.includes("block") || lower.includes("denied") || lower.includes("timed_out")
       ? "error"
-      : "default";
+      : "default");
   return { label: row.outcome, type } as const;
 }
 
 function outcomeTag(row: AuditEntry) {
   const { label, type } = displayOutcome(row);
-  return h(NTag, { size: "small", type, bordered: false, title: row.outcome }, { default: () => label });
+  return h(NTag, { size: "small", type, bordered: false, title: row.outcome },
+    { default: () => h("span", { class: "audit-ellipsis" }, label) });
 }
 
 // ---------- 详情弹窗 ----------
@@ -146,81 +166,47 @@ async function copyDetail() {
 }
 
 const columns = computed<DataTableColumns<AuditEntry>>(() => [
-  { title: "时间", key: "ts", width: 160, render: (r) => fmtTs(r.ts) },
+  { title: "时间", key: "ts", width: 106, className: "audit-time", render: (r) => fmtTs(r.ts) },
   {
-    title: "来源",
+    title: "来源 / 会话",
     key: "source",
-    width: 88,
-    render: (r) =>
-      h(
-        NTag,
-        {
-          size: "small",
-          bordered: false,
-          type: r.source === "ai" ? "warning" : r.source === "user" ? "info" : "default",
-        },
-        { default: () => r.source }
-      ),
+    width: 100,
+    render: (r) => [
+      h(NTag, {
+        size: "small", bordered: false,
+        type: r.source === "ai" ? "warning" : r.source === "user" ? "info" : "default",
+      }, { default: () => r.source }),
+      r.session && h("code", { class: "audit-secondary", title: r.session }, r.session),
+    ],
   },
-  { title: "操作", key: "action", width: 170 },
   {
     title: "服务器",
     key: "serverName",
-    width: 200,
-    render: (r) => {
-      if (!r.serverName && !r.serverId) return "—";
-      const lines = [];
-      if (r.serverName) {
-        lines.push(h("div", { style: "font-size:13px;font-weight:600" }, r.serverName));
-      }
-      if (r.serverId) {
-        lines.push(
-          h(
-            "div",
-            {
-              style:
-                "font-size:11px;opacity:.5;font-family:ui-monospace,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap",
-            },
-            r.serverId
-          )
-        );
-      }
-      return h("div", {}, lines);
-    },
+    width: 132,
+    render: (r) => [
+      h("strong", { class: "audit-ellipsis", title: r.serverName }, r.serverName || "—"),
+      r.serverId && h("code", { class: "audit-secondary", title: r.serverId }, r.serverId),
+    ],
   },
   {
-    title: "内容",
-    key: "detail",
-    minWidth: 240,
-    render: (r) =>
-      h(
-        "span",
-        {
-          style:
-            "font-size:12px;opacity:.85;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block",
-        },
-        preview(r.detail)
-      ),
+    title: "操作 / 内容",
+    key: "action",
+    minWidth: 188,
+    render: (r) => [
+      h("code", { class: "audit-ellipsis", title: r.action }, r.action),
+      h("span", { class: "audit-secondary" }, preview(r.detail)),
+    ],
   },
-  { title: "结果", key: "outcome", width: 170, render: (r) => outcomeTag(r) },
-  {
-    title: "会话",
-    key: "session",
-    width: 110,
-    render: (r) =>
-      r.session
-        ? h("span", { style: "font-size:11px;font-family:ui-monospace,Menlo,monospace;opacity:.7" }, r.session)
-        : "—",
-  },
+  { title: "结果", key: "outcome", width: 152, render: outcomeTag },
   {
     title: "",
     key: "actions",
-    width: 76,
+    width: 72,
     fixed: "right",
     render: (r) =>
       h(
         NButton,
-        { size: "tiny", onClick: (event: MouseEvent) => openDetail(r, event) },
+        { size: "small", type: "primary", quaternary: true, onClick: (event: MouseEvent) => openDetail(r, event) },
         { default: () => "详情" }
       ),
   },
@@ -233,7 +219,6 @@ const pagination = reactive({
   itemCount: 0,
   showSizePicker: true,
   pageSizes: [20, 50, 100, 200],
-  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 条`,
   onChange: (p: number) => {
     pagination.page = p;
     void refresh();
@@ -251,9 +236,11 @@ function onFilterChange() {
   void refresh();
 }
 
-const hasFilters = computed(() => [sourceFilter.value, sessionFilter.value, actionFilter.value].some(value => value !== "all"));
+const hasFilters = computed(() => !!(serverFilter.value || requestFilter.value || dateRange.value) || [sourceFilter.value, sessionFilter.value, actionFilter.value].some(value => value !== "all"));
 
 function clearFilters() {
+  serverFilter.value = dateRange.value = null;
+  requestFilter.value = "";
   sourceFilter.value = sessionFilter.value = actionFilter.value = "all";
   onFilterChange();
 }
@@ -262,13 +249,17 @@ async function refresh() {
   const version = ++refreshVersion;
   loading.value = true;
   loadError.value = false;
+  void api.auditFailures().then(count => {
+    if (version === refreshVersion) auditFailures.value = count;
+  }).catch(() => {});
   try {
     const res = await api.auditPage(
       pagination.page,
       pagination.pageSize,
       sourceFilter.value,
       sessionFilter.value,
-      actionFilter.value
+      actionFilter.value,
+      { serverId: serverFilter.value ?? undefined, requestId: requestFilter.value.trim() || undefined, ...auditDates(dateRange.value) }
     );
     if (version !== refreshVersion) return;
     const lastPage = Math.max(1, Math.ceil(res.total / pagination.pageSize));
@@ -279,9 +270,8 @@ async function refresh() {
     }
     rows.value = res.entries;
     pagination.itemCount = res.total;
-    const [failures, sessions] = await Promise.all([api.auditFailures(), api.auditSessions()]);
+    const sessions = await api.auditSessions();
     if (version !== refreshVersion) return;
-    auditFailures.value = failures;
     sessionList.value = sessions;
   } catch {
     if (version === refreshVersion) loadError.value = true;
@@ -299,46 +289,60 @@ onDeactivated(() => {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page audit-page">
     <div class="toolbar audit-toolbar">
       <n-select
         v-model:value="sourceFilter"
         :options="sourceOptions"
         class="audit-filter" aria-label="按来源筛选"
-        size="small"
         @update:value="onFilterChange"
       />
       <n-select
         v-model:value="actionFilter"
         :options="actionOptions"
         class="audit-filter" aria-label="按动作筛选"
-        size="small"
         @update:value="onFilterChange"
       />
       <n-select
         v-model:value="sessionFilter"
         :options="sessionOptions"
-        size="small"
         class="audit-filter" aria-label="按会话筛选"
         placeholder="按会话筛选"
         @update:value="onFilterChange"
       />
+      <n-button size="small" :type="expanded ? 'primary' : 'default'" secondary @click="toggleFilters">更多筛选</n-button>
       <n-button v-if="hasFilters" size="small" quaternary @click="clearFilters">清除筛选</n-button>
-      <n-button size="small" class="audit-refresh" :loading="loading" @click="refresh">刷新</n-button>
+      <div class="audit-summary">
+        <span>{{ loadError ? "读取失败" : loading ? "正在读取…" : `共 ${pagination.itemCount} 条记录` }}</span>
+        <SettingHelp label="审计记录">记录包含 AI 操作、人工命令和安全事件。点击详情查看脱敏内容。服务器名取操作发生时的名称。</SettingHelp>
+      </div>
+      <n-button :loading="loading" @click="refresh">
+        <template #icon><n-icon :component="RefreshOutline" /></template>
+        刷新
+      </n-button>
     </div>
-    <n-card size="small">
+    <div v-if="expanded" class="toolbar audit-toolbar">
+      <n-select v-model:value="serverFilter" clearable filterable :options="serverOptions" class="audit-filter"
+        placeholder="全部服务器" aria-label="按服务器筛选" @update:value="onFilterChange" />
+      <n-date-picker v-model:value="dateRange" type="daterange" clearable style="max-width:280px" @update:value="onFilterChange" />
+      <n-input v-model:value="requestFilter" style="flex:1;min-width:130px" clearable placeholder="请求 ID"
+        :input-props="{ 'aria-label': '按请求编号筛选' }" @keyup.enter="onFilterChange" @clear="requestFilter = ''; onFilterChange()" />
+      <n-button type="primary" secondary @click="onFilterChange">查询</n-button>
+    </div>
+    <n-card size="small" class="audit-panel" content-style="display: flex; flex-direction: column">
       <n-alert v-if="loadError" type="error" title="暂时无法加载审计记录" class="audit-error">请点击刷新重试。</n-alert>
       <n-alert
         v-if="auditFailures > 0"
         type="error"
         :bordered="false"
-        style="margin-bottom: 10px"
+        class="audit-error"
         title="审计写入失败"
       >
         有 {{ auditFailures }} 条操作未能写入审计表（数据库异常或磁盘问题）。这些操作本身可能已经执行，
         请检查数据目录权限与剩余空间。
       </n-alert>
       <n-data-table
+        class="audit-table"
         remote
         :columns="columns"
         :data="rows"
@@ -346,25 +350,23 @@ onDeactivated(() => {
         :bordered="false"
         size="small"
         :row-key="rowKey"
-        :max-height="'max(180px, calc(100vh - 290px))'"
-        :scroll-x="1080"
+        flex-height
+        :scroll-x="750"
         :pagination="pagination"
       >
         <template #empty>
-          <n-empty :description="loadError ? '审计记录读取失败' : loading ? '正在读取审计记录…' : '没有匹配的审计记录'" />
+          <n-empty class="audit-empty" :description="loadError ? '审计记录读取失败' : loading ? '正在读取审计记录…' : '没有匹配的审计记录'">
+            <template #icon><n-icon :component="DocumentTextOutline" color="var(--muted)" /></template>
+          </n-empty>
         </template>
       </n-data-table>
-      <div class="audit-summary">
-        <span>{{ loadError ? "读取失败" : loading ? "正在读取…" : `共 ${pagination.itemCount} 条记录` }}</span>
-        <SettingHelp label="审计记录">记录包含 AI 操作、人工命令和安全事件。点击详情查看脱敏内容。服务器名取操作发生时的名称。</SettingHelp>
-      </div>
     </n-card>
 
     <n-drawer v-model:show="detailModal" width="min(560px, calc(100vw - 48px))" @after-leave="closeDetail">
       <n-drawer-content title="审计详情" closable>
         <div v-if="detailEntry">
           <div class="detail-grid">
-            <span class="k">时间</span><span>{{ fmtTs(detailEntry.ts) }}</span>
+            <span class="k">时间</span><time>{{ fmtTs(detailEntry.ts) }}</time>
             <span class="k">来源</span>
             <span>
               <n-tag
@@ -375,29 +377,37 @@ onDeactivated(() => {
                 {{ detailEntry.source }}
               </n-tag>
             </span>
-            <span class="k">操作</span><span>{{ detailEntry.action }}</span>
+            <span class="k">操作</span><code>{{ detailEntry.action }}</code>
             <span class="k">服务器</span>
             <span>{{ detailEntry.serverName || detailEntry.serverId || "—" }}</span>
             <template v-if="detailEntry.serverName && detailEntry.serverId">
               <span class="k">服务器 ID</span>
-              <span style="font-family: ui-monospace, Menlo, monospace; font-size: 12px; opacity: 0.7">
-                {{ detailEntry.serverId }}
-              </span>
+              <code>{{ detailEntry.serverId }}</code>
             </template>
-            <span class="k">结果</span><span>{{ displayOutcome(detailEntry).label }}</span>
+            <span class="k">结果</span>
+            <span>
+              <n-tag size="small" :bordered="false" :type="displayOutcome(detailEntry).type" class="detail-outcome">
+                {{ displayOutcome(detailEntry).label }}
+              </n-tag>
+            </span>
             <template v-if="detailEntry.requestId">
-              <span class="k">请求 ID</span><code>{{ detailEntry.requestId }}</code>
+              <span class="k">请求 ID</span><div><code>{{ detailEntry.requestId }}</code>
+                <n-button text type="primary" size="small" style="margin-left:10px" @click="emit('task', detailEntry.requestId)">查看本次任务</n-button>
+              </div>
             </template>
             <template v-if="detailEntry.session">
               <span class="k">会话</span>
-              <span style="font-family: ui-monospace, Menlo, monospace; font-size: 12px">{{ detailEntry.session }}</span>
+              <code>{{ detailEntry.session }}</code>
             </template>
           </div>
-          <div class="k" style="margin: 14px 0 6px">内容</div>
+          <div class="k detail-label">内容</div>
           <pre class="audit-detail">{{ detailEntry.detail || "—" }}</pre>
         </div>
         <template #footer>
-          <n-button size="small" @click="copyDetail">复制详情</n-button>
+          <n-button @click="copyDetail">
+            <template #icon><n-icon :component="CopyOutline" /></template>
+            复制详情
+          </n-button>
         </template>
       </n-drawer-content>
     </n-drawer>
@@ -405,22 +415,35 @@ onDeactivated(() => {
 </template>
 
 <style scoped>
-.audit-toolbar { gap: 8px; }
-.audit-refresh { margin-inline-start: auto; }
-.audit-summary { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; margin-top: 10px; }
-.audit-filter { width: 154px; }
+.audit-page { height: 100%; }
+.audit-panel { flex: 1; }
+.audit-table { flex: 1; min-height: 200px; }
+.audit-toolbar { gap: 8px; flex-wrap: wrap; }
+.audit-summary { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 13px; margin-inline-start: auto; }
+.audit-filter { width: clamp(140px, 15vw, 184px); }
 .audit-error { margin-bottom: 10px; }
+.audit-empty { padding-block: 40px; }
+.audit-table :deep(td.audit-time), .detail-grid time { font: 12px/1.65 var(--mono); font-variant-numeric: tabular-nums; }
+.audit-table :deep(.audit-ellipsis), .audit-table :deep(.audit-secondary) {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.audit-table :deep(.audit-secondary) { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.audit-table :deep(.n-tag) { max-width: 100%; }
+.audit-table :deep(.n-tag__content) { min-width: 0; }
+.detail-label { margin: 20px 0 8px; }
 .audit-detail {
   white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; background: var(--canvas);
-  border-radius: var(--radius-control); font-size: 12px;
+  border-radius: var(--radius-control); font-size: 13px; margin: 0; line-height: 1.65;
 }
 .detail-grid {
   display: grid;
   grid-template-columns: 72px minmax(0, 1fr);
   overflow-wrap: anywhere;
-  row-gap: 10px;
-  font-size: 13px;
+  row-gap: 14px;
+  font-size: 14px;
 }
+.detail-grid code { font-size: 13px; }
+.detail-outcome { height: auto; min-height: 22px; line-height: 1.6; white-space: normal; max-width: 100%; }
 .k {
   color: var(--muted);
   font-size: 13px;

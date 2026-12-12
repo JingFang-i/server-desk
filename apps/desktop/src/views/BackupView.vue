@@ -4,6 +4,7 @@ import {
   NAlert,
   NButton,
   NCard,
+  NIcon,
   NInput,
   NInputNumber,
   NPopconfirm,
@@ -15,6 +16,7 @@ import {
   useDialog,
   useMessage,
 } from "naive-ui";
+import { FolderOpenOutline, SaveOutline, TimeOutline } from "@vicons/ionicons5";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { api, type BackupInfo } from "../api";
 
@@ -70,10 +72,15 @@ function fmtSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function localTime(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(+date) ? value : date.toLocaleString("zh-CN", { hour12: false });
+}
+
 onMounted(refresh);
 
 async function doExport() {
-  if (exportPassword.value.length < 8) {
+  if (Array.from(exportPassword.value).length < 8) {
     message.error("备份口令至少 8 位");
     return;
   }
@@ -198,15 +205,18 @@ async function deleteAuto(name: string) {
 
 <template>
   <div class="page backup-page">
-    <n-card title="导出加密备份" size="small">
+    <n-card size="small">
+      <template #header>
+        <h2 class="section-title"><n-icon :component="SaveOutline" aria-hidden="true" />导出加密备份</h2>
+      </template>
       <div class="row">
         <span class="lab">备份口令</span>
         <n-input
           v-model:value="exportPassword"
           type="password"
           show-password-on="click"
-          placeholder="至少 8 位，用于加密备份文件（忘记则无法恢复）"
-          style="flex: 1"
+          placeholder="设置至少 8 位的口令"
+          :input-props="{ 'aria-label': '导出备份口令', autocomplete: 'new-password' }"
         />
       </div>
       <div class="row">
@@ -216,23 +226,26 @@ async function deleteAuto(name: string) {
           type="password"
           show-password-on="click"
           placeholder="再次输入备份口令"
-          style="flex: 1"
+          :input-props="{ 'aria-label': '确认备份口令', autocomplete: 'new-password' }"
         />
       </div>
+      <div class="row">
+        <span class="lab">加密方式</span>
+        <n-tag size="small" :bordered="false">AES-256-GCM · v2</n-tag>
+      </div>
       <template #footer>
-        <n-button type="primary" :loading="exporting" @click="doExport">
-          选择位置并导出（AES-256-GCM）
-        </n-button>
-        <span class="hint" style="margin-left: 12px">
-          内容：全部服务器连接信息 + 加密凭据。文件本身为密文，无口令不可读
-        </span>
+        <p class="desc">新版备份可迁移到其他设备。先在新设备创建并解锁保险库，再用备份口令恢复服务器和凭据。请单独妥善保管口令。</p>
+        <n-button type="primary" :loading="exporting" @click="doExport">选择位置并导出</n-button>
       </template>
     </n-card>
 
-    <n-card title="从备份文件恢复" size="small">
+    <n-card size="small">
+      <template #header>
+        <h2 class="section-title"><n-icon :component="FolderOpenOutline" aria-hidden="true" />从备份文件恢复</h2>
+      </template>
       <div class="row">
         <span class="lab">备份文件</span>
-        <n-input v-model:value="restorePath" readonly placeholder="尚未选择" style="flex: 1" />
+        <n-input v-model:value="restorePath" readonly placeholder="尚未选择" :input-props="{ 'aria-label': '备份文件' }" />
         <n-button @click="pickFile">选择文件…</n-button>
       </div>
       <div class="row">
@@ -241,55 +254,55 @@ async function deleteAuto(name: string) {
           v-model:value="restorePassword"
           type="password"
           show-password-on="click"
-          style="flex: 1"
+          placeholder="输入导出时设置的口令"
+          :input-props="{ 'aria-label': '恢复备份口令', autocomplete: 'off' }"
         />
       </div>
       <div class="row">
         <span class="lab">恢复模式</span>
-        <n-radio-group v-model:value="restoreMode">
+        <n-radio-group v-model:value="restoreMode" aria-label="恢复模式">
           <n-radio-button value="merge">合并</n-radio-button>
           <n-radio-button value="overwrite">覆盖</n-radio-button>
         </n-radio-group>
       </div>
       <template #footer>
-        <div class="toolbar">
-          <n-button :type="restoreMode === 'overwrite' ? 'warning' : 'primary'" :loading="restoring" @click="requestRestore">
-            {{ restoreMode === "overwrite" ? "覆盖恢复…" : "合并恢复" }}
-          </n-button>
-          <span class="hint">{{ restoreMode === "overwrite"
-            ? "先清空现有服务器资产及其 SSH 指纹，再导入备份。"
-            : "同 ID 的服务器会更新，备份中的新服务器会添加，其余服务器仍保留。" }}</span>
-        </div>
+        <p class="desc">旧版 v1 文件只能在原保险库恢复。迁移前，请在原设备重新导出 v2 文件。</p>
+        <p class="desc" :class="{ warning: restoreMode === 'overwrite' }" aria-live="polite">{{ restoreMode === "overwrite"
+          ? "覆盖会先清空现有服务器资产和已保存的 SSH 主机指纹，再导入备份。"
+          : "合并会更新 ID 相同的服务器，添加备份中的新服务器，保留其余服务器。" }}</p>
+        <n-button :type="restoreMode === 'overwrite' ? 'warning' : 'primary'" :secondary="restoreMode === 'merge'"
+          :loading="restoring" @click="requestRestore">
+          {{ restoreMode === "overwrite" ? "覆盖恢复…" : "合并恢复" }}
+        </n-button>
       </template>
     </n-card>
 
-    <n-card title="本机自动备份" size="small">
-      <div class="row">
-        <div class="label">
-          <div>开启定时自动备份</div>
-          <div class="desc">
-            应用运行期间按周期自动备份到本机数据目录，防误删/数据库损坏。
-            用当前数据密钥加密，恢复时需保险库处于解锁状态
-          </div>
-        </div>
-        <n-switch v-model:value="autoEnabled" />
-      </div>
-      <div class="row">
-        <span class="lab">备份周期</span>
-        <n-select v-model:value="autoInterval" :options="intervalOptions" style="width: 140px" />
-        <span class="lab" style="margin-left: 16px">保留份数</span>
-        <n-input-number v-model:value="autoKeep" :min="1" :max="50" style="width: 110px" />
-      </div>
-      <div class="row" v-if="info?.settings.lastRun">
-        <span class="lab">上次自动备份</span>
-        <span class="desc">{{ info.settings.lastRun }}</span>
-      </div>
-      <template #footer>
-        <n-button type="primary" :loading="savingAuto" @click="saveAuto">保存自动备份设置</n-button>
-        <n-button style="margin-left: 10px" :loading="autoRunning" @click="runAutoNow">
-          立即备份一次
-        </n-button>
+    <n-card class="automatic" size="small">
+      <template #header>
+        <h2 class="section-title"><n-icon :component="TimeOutline" aria-hidden="true" />本机自动备份</h2>
       </template>
+      <template #header-extra>
+        <div class="schedule-toggle">
+          定时备份
+          <n-switch v-model:value="autoEnabled" aria-label="开启定时自动备份" />
+        </div>
+      </template>
+      <p class="desc">应用运行且保险库解锁时自动备份到本机。自动备份仅供原保险库恢复。换机或重置保险库前，请另行导出 v2 备份。</p>
+      <div class="schedule">
+        <div class="row">
+          <span class="lab">备份周期</span>
+          <n-select v-model:value="autoInterval" :options="intervalOptions" aria-label="备份周期" style="width: 140px" />
+        </div>
+        <div class="row">
+          <span class="lab">保留份数</span>
+          <n-input-number v-model:value="autoKeep" :min="1" :max="50" :input-props="{ 'aria-label': '保留份数' }" style="width: 110px" />
+        </div>
+      </div>
+      <div class="toolbar">
+        <n-button type="primary" :loading="savingAuto" @click="saveAuto">保存自动备份设置</n-button>
+        <n-button :loading="autoRunning" @click="runAutoNow">立即备份一次</n-button>
+        <span v-if="info?.settings.lastRun" class="last-run">上次自动备份 {{ localTime(info.settings.lastRun) }}</span>
+      </div>
 
       <n-alert v-if="loadError" type="error" title="暂时无法读取自动备份">
         <n-button size="tiny" secondary @click="refresh">重试</n-button>
@@ -300,66 +313,78 @@ async function deleteAuto(name: string) {
           <span class="fsize">{{ fmtSize(f.sizeBytes) }}</span>
           <n-popconfirm @positive-click="restoreAuto(f.name)">
             <template #trigger>
-              <n-button size="tiny" type="primary" ghost>恢复（合并）</n-button>
+              <n-button size="small" secondary>恢复（合并）</n-button>
             </template>
-            将备份内容按 ID 合并到当前数据？
+            将 auto-{{ f.createdAt }} 的备份内容按 ID 合并到当前数据？
           </n-popconfirm>
           <n-popconfirm @positive-click="deleteAuto(f.name)">
             <template #trigger>
-              <n-button size="tiny" type="error" ghost>删除</n-button>
+              <n-button size="small" type="error" quaternary>删除</n-button>
             </template>
-            确认删除该自动备份？
+            确认删除自动备份 auto-{{ f.createdAt }}？
           </n-popconfirm>
         </div>
       </div>
-      <p v-else class="hint" role="status">{{ loading ? "正在读取自动备份…" : "暂无自动备份文件" }}</p>
+      <p v-else class="empty-files" role="status">{{ loading ? "正在读取自动备份…" : "暂无自动备份文件" }}</p>
     </n-card>
   </div>
 </template>
 
 <style scoped>
-.backup-page { max-width: 850px; }
-.row {
+.backup-page {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  max-width: 1060px;
+  margin-inline: auto;
+}
+.backup-page > .n-card { min-width: 0; }
+.section-title, .row, .schedule-toggle, .filerow {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 8px 0;
+  gap: 10px;
 }
-.lab {
-  width: 88px;
-  flex-shrink: 0;
-  font-size: 13px;
-  opacity: 0.85;
-}
-.label > div:first-child {
+.section-title {
+  margin: 0;
+  font-size: 16px;
   font-weight: 600;
-  font-size: 13px;
 }
-.desc {
+.section-title .n-icon { color: var(--accent); font-size: 19px; }
+.row { min-height: 34px; }
+.row + .row { margin-top: 12px; }
+.row > .n-input { flex: 1; min-width: 0; }
+.lab, .schedule-toggle { font-size: 13px; color: var(--emphasis); }
+.lab { flex: none; }
+.desc, .last-run, .empty-files, .fsize {
+  margin: 0;
   font-size: 12px;
-  opacity: 0.6;
-  margin-top: 4px;
-  line-height: 1.6;
+  color: var(--muted);
+  line-height: 1.65;
 }
-.filelist {
-  margin-top: 14px;
-  border-top: 1px dashed rgba(255, 255, 255, 0.1);
-  padding-top: 6px;
+.desc { margin-bottom: 14px; }
+.desc.warning { color: var(--warning); }
+.automatic { grid-column: 1 / -1; }
+.schedule {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 28px;
+  margin-bottom: 16px;
+}
+.schedule .row { margin-top: 0; }
+.last-run { margin-inline-start: auto; overflow-wrap: anywhere; }
+.toolbar { margin-bottom: 16px; }
+.filelist, .empty-files {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
 }
 .filerow {
-  display: flex;
-  align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
   padding: 8px 0;
-  border-bottom: 1px dashed rgba(255, 255, 255, 0.06);
 }
+.filerow + .filerow { border-top: 1px solid var(--line-soft); }
 .fname {
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--mono);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
-.fsize {
-  font-size: 12px;
-  opacity: 0.6;
-  width: 70px;
-}
+.fsize { margin-right: auto; font-variant-numeric: tabular-nums; }
 </style>

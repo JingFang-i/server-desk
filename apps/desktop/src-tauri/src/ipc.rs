@@ -36,8 +36,19 @@ pub(crate) fn remaining_budget() -> Option<Duration> {
     current_call().map(|call| call.deadline.saturating_duration_since(Instant::now()))
 }
 
+// 手动任务与 MCP 的请求空间隔离，只用于关联审计，不继承 MCP 的调用权限。
+tokio::task_local! { static DESKTOP_TASK: String; }
+
+pub async fn with_desktop_task<F: std::future::Future>(id: Option<String>, fut: F) -> F::Output {
+    match id.filter(|s| s.starts_with("desktop-") && s.len() <= 128
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')) {
+        Some(id) => DESKTOP_TASK.scope(id, fut).await,
+        None => fut.await,
+    }
+}
+
 pub fn request_id() -> Option<String> {
-    current_call().map(|call| call.id)
+    current_call().map(|call| call.id).or_else(|| DESKTOP_TASK.try_with(Clone::clone).ok())
 }
 
 pub async fn with_call<F: std::future::Future>(call: Option<CallContext>, fut: F) -> F::Output {
@@ -275,13 +286,14 @@ async fn run_tracked_call(
             Err(_) => return error_response("not_dispatched", "登记调用回执失败，操作未下发"),
         }
     }
-    let (server, detail) = if gate.is_ok() {
-        (activity_server_label(state, tool, &args), activity_detail(state, tool, &args))
+    let ((server, server_id), detail) = if gate.is_ok() {
+        (activity_target(state, tool, &args), activity_detail(state, tool, &args))
     } else {
-        (String::new(), String::new())
+        ((String::new(), None), String::new())
     };
     let _ = state.handle.emit("tool-activity", serde_json::json!({
         "id": call.id, "phase": "start", "tool": tool, "server": server, "detail": detail,
+        "serverId": server_id,
     }));
     let mut resp = match gate {
         Err(e) => error_response("rejected", e),
@@ -292,13 +304,14 @@ async fn run_tracked_call(
         ops::audit(state, "ai", None, shared::action::MCP_GET_CALL_STATUS, &detail,
             if status == "success" { "ok" } else { status });
     } else if state.store.finish_call(&call.id, status).is_err() {
-        state.audit_failures.fetch_add(1, Ordering::Relaxed);
+        ops::note_audit_failure(state);
         resp = error_response("unknown", "调用终态未能落库，请核对审计和远端结果");
     }
     let (server, detail) = crate::review::with_display_redactor(state, |redact|
         (redact(&server), redact(&detail)));
     let _ = state.handle.emit("tool-activity", serde_json::json!({
         "id": call.id, "phase": "done", "tool": tool, "server": server, "detail": detail,
+        "serverId": server_id,
         "ok": resp.status.as_deref() == Some("success"), "status": resp.status,
     }));
     resp
@@ -357,44 +370,41 @@ fn sanitize_data(data: &mut serde_json::Value, redact: &dyn Fn(&str) -> String) 
 /// - 命中资产库（按 id 或名称）→ 回显**服务器名**
 /// - `exec_batch` 按 servers 列表 / group 汇总成人类可读的一行
 /// - 解析不到（服务器已删除等）→ 脱敏后原样回显，不留空
-/// 全程只读资产表、只用于展示，不参与任何安全判定。
-fn activity_server_label(state: &AppState, tool: &str, args: &serde_json::Value) -> String {
+/// 只有单机操作携带从资产库解析的 ID，用于悬浮窗定位，不参与安全判定或 MCP 返回。
+fn activity_target(state: &AppState, tool: &str, args: &serde_json::Value) -> (String, Option<String>) {
     let clean = |raw: &str| crate::text::summary(&crate::review::display_text(state, raw), 120);
-    let resolve = |raw: &str| -> String {
+    let resolve = |raw: &str| {
         let raw = raw.trim();
         if raw.is_empty() {
-            return String::new();
+            return (String::new(), None);
         }
-        match state.store.get(raw) {
-            Ok(Some(row)) => clean(&row.name),
-            _ => match state.store.find_by_name(raw) {
-                Ok(Some(row)) => clean(&row.name),
-                _ => clean(raw),
-            },
+        match state.store.get(raw).ok().flatten()
+            .or_else(|| state.store.find_by_name(raw).ok().flatten())
+        {
+            Some(row) => (clean(&row.name), Some(row.id)),
+            None => (clean(raw), None),
         }
     };
     match tool {
         // 唯一不针对具体服务器的工具：活动窗口显示「全局」
-        "list_servers" => String::new(),
+        "list_servers" => (String::new(), None),
         "exec_batch" => {
             if let Some(label) = args
                 .get("servers")
                 .and_then(|v| v.as_array())
-                .and_then(|list| batch_activity_label(list, resolve))
+                .and_then(|list| batch_activity_label(list, |raw| resolve(raw).0))
             {
-                return label;
+                return (label, None);
             }
-            match args.get("group").and_then(|v| v.as_str()) {
-                Some(group) => clean(&format!("分组「{group}」")),
-                None => String::new(),
-            }
+            let label = args.get("group").and_then(|v| v.as_str())
+                .map(|group| clean(&format!("分组「{group}」"))).unwrap_or_default();
+            (label, None)
         }
-        _ => args
-            .get("server")
-            .or_else(|| args.get("group"))
-            .and_then(|v| v.as_str())
-            .map(resolve)
-            .unwrap_or_default(),
+        _ => match args.get("server").and_then(|v| v.as_str()) {
+            Some(server) => resolve(server),
+            None => (args.get("group").and_then(|v| v.as_str())
+                .map(|group| resolve(group).0).unwrap_or_default(), None),
+        },
     }
 }
 
@@ -734,7 +744,7 @@ async fn handle_tool(
                 }
                 None => None,
             };
-            let items: Vec<_> = crate::fbackups::list(&state.dir, filter.as_deref())
+            let items: Vec<_> = crate::fbackups::list(&state.dir, filter.as_deref())?
                 .into_iter()
                 .filter(|m| allowed.contains(&m.server_id))
                 .collect();

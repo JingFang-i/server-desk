@@ -12,12 +12,16 @@
 use serde_json::{json, Value};
 use shared::{IpcRequest, IpcResponse};
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 use tokio::time::Duration;
 
 // 桌面先按共享截止时间停止操作，留出回传终态的时间。
 const RESPONSE_GRACE: Duration = Duration::from_secs(3);
+// 每个客户端单独限制在途调用。查询回执的名额独立，避免审批占满工作位。
+const MAX_CALLS: usize = 4;
+const MAX_QUERIES: usize = 2;
 
 /// 进程级会话 id：同一次 MCP 客户端会话的调用在审计中聚合
 static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -43,29 +47,68 @@ async fn main() {
         env!("CARGO_PKG_VERSION")
     );
 
-    let mut stdin = BufReader::new(tokio::io::stdin());
-    let mut line = String::new();
+    let input = BufReader::new(tokio::io::stdin());
+    let result = serve(input, tokio::io::stdout(), move |msg, available| {
+        let dir = dir.clone();
+        async move { handle_msg(&dir, msg, available).await }
+    }).await;
+    if result.is_err() {
+        eprintln!("MCP 标准输入输出已中断");
+    }
+}
+
+/// 按 JSON-RPC id 独立应答。只有这里写 stdout，保证多条响应不会交错。
+/// 读到 EOF 后仍回传已经接收的任务结果，超额调用明确拒绝，不排入无界队列。
+async fn serve<R, W, F, Fut>(input: R, mut output: W, handle: F) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: Fn(Value, bool) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>> + Send + 'static,
+{
+    let mut lines = input.lines();
+    let mut eof = false;
+    let mut calls = JoinSet::new();
+    let mut queries = JoinSet::new();
     loop {
-        line.clear();
-        let n = match stdin.read_line(&mut line).await {
-            Ok(n) => n,
-            Err(_) => break,
+        let reply = tokio::select! {
+            biased;
+            // 优先收取完成的结果，释放名额。next_line 在被打断时保留未读完的行。
+            Some(done) = calls.join_next(), if !calls.is_empty() => done.map_err(std::io::Error::other)?,
+            Some(done) = queries.join_next(), if !queries.is_empty() => done.map_err(std::io::Error::other)?,
+            line = lines.next_line(), if !eof => {
+                let Some(line) = line? else {
+                    eof = true;
+                    continue;
+                };
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue; };
+                if msg["method"] == "tools/call" {
+                    if msg.get("id").is_none() { continue; }
+                    let (jobs, max) = if msg["params"]["name"] == "get_call_status" {
+                        (&mut queries, MAX_QUERIES)
+                    } else {
+                        (&mut calls, MAX_CALLS)
+                    };
+                    if jobs.len() < max {
+                        jobs.spawn(handle(msg, true));
+                        continue;
+                    }
+                    handle(msg, false).await
+                } else {
+                    // ping、初始化、工具清单均为本地操作，无需等待 IPC。
+                    handle(msg, true).await
+                }
+            }
+            else => break,
         };
-        if n == 0 {
-            break; // stdin 关闭，客户端退出
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue, // 忽略非 JSON 行
-        };
-        if let Some(reply) = handle_msg(&dir, msg).await {
-            println!("{}", serde_json::to_string(&reply).unwrap_or_default());
+        if let Some(reply) = reply {
+            let mut bytes = serde_json::to_vec(&reply)?;
+            bytes.push(b'\n');
+            output.write_all(&bytes).await?;
+            output.flush().await?;
         }
     }
+    Ok(())
 }
 
 /// MCP 工具清单。与 `shared::MCP_TOOL_NAMES` 必须一致（单测守护）。
@@ -285,7 +328,7 @@ fn tools_json() -> Value {
 }
 
 /// 处理一条 MCP 消息；返回需要回发的 JSON-RPC 应答（通知类返回 None）。
-async fn handle_msg(dir: &PathBuf, msg: Value) -> Option<Value> {
+async fn handle_msg(dir: &PathBuf, msg: Value, available: bool) -> Option<Value> {
     let method = msg.get("method").and_then(|m| m.as_str())?;
     let id = msg.get("id").cloned();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -335,7 +378,14 @@ async fn handle_msg(dir: &PathBuf, msg: Value) -> Option<Value> {
                 },
                 None => uuid::Uuid::new_v4(),
             }.to_string();
-            let resp = call_app(dir, name, &args, &request_id, tracked).await;
+            let resp = if available {
+                call_app(dir, name, &args, &request_id, tracked).await
+            } else {
+                IpcResponse {
+                    status: Some("not_dispatched".into()),
+                    ..IpcResponse::err("当前客户端并发调用已达上限，本次请求未下发，请稍后重试")
+                }
+            };
             let status = resp.status.as_deref().unwrap_or("untracked");
             let is_error = !resp.ok || !matches!(status, "success" | "untracked");
             let message = if resp.ok {
@@ -465,7 +515,7 @@ mod tests {
         let call = json!({"id":"rpc-1","method":"tools/call","params":{
             "name":"exec_command","arguments":{"request_id":id,"command":"uptime","server":"test"}
         }});
-        let result = handle_msg(&dir,call).await.unwrap()["result"].clone();
+        let result = handle_msg(&dir, call, true).await.unwrap()["result"].clone();
         assert_eq!(result["_meta"],json!({"requestId":id,"status":"not_dispatched"}));
         assert_eq!(result["isError"],true);
         assert!(result["content"][0]["text"].as_str().unwrap().contains(&id));
@@ -476,6 +526,77 @@ mod tests {
         assert!(shared::call_budget("exec_command", &json!({"timeout_secs":300})).as_secs() >= 420);
         assert!(shared::call_budget("exec_batch", &json!({"timeout_secs":120})).as_secs() >= 600);
         assert_eq!(shared::call_budget("get_call_status", &Value::Null).as_secs(),15);
+    }
+
+    /// 用信号量模拟审批和查询等待，不依赖真实桌面、网络或定时竞态。
+    async fn assert_concurrency_limit(slow_tool: &str, limit: usize, fast_tool: &str) {
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let mut input = String::from("{\"method\":\"notifications/initialized\"}\n");
+        for id in 0..limit {
+            let call = json!({"id":id,"method":"tools/call","params":{"name":slow_tool}});
+            input.push_str(&format!("{call}\n"));
+        }
+        let extra = json!({"id":"full","method":"tools/call","params":{
+            "name":slow_tool,"arguments":{"request_id":request_id}
+        }});
+        let fast = json!({"id":"fast","method":"tools/call","params":{"name":fast_tool}});
+        let ping = json!({"id":"heartbeat","method":"ping"});
+        input.push_str(&format!("{extra}\n{fast}\n{ping}\n"));
+        let gate = Arc::new(Semaphore::new(0));
+        let (reader, writer) = tokio::io::duplex(4096);
+        let server = serve(input.as_bytes(), writer, |msg, available| {
+            let gate = Arc::clone(&gate);
+            let slow = msg["params"]["name"] == slow_tool;
+            async move {
+                if available && msg["method"] == "tools/call" {
+                    if slow { gate.acquire().await.unwrap().forget(); }
+                    return Some(json!({"id":msg["id"],"result":{"ok":true}}));
+                }
+                handle_msg(&PathBuf::new(), msg, available).await
+            }
+        });
+        let client = async {
+            let mut lines = BufReader::new(reader).lines();
+            let mut received = std::collections::HashMap::new();
+            for _ in 0..3 {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                received.insert(msg["id"].as_str().unwrap().to_owned(), msg["result"].clone());
+            }
+            assert_eq!(received["heartbeat"], json!({}));
+            assert_eq!(received["fast"]["ok"], true);
+            assert_eq!(received["full"]["isError"], true);
+            assert_eq!(received["full"]["_meta"]["status"], "not_dispatched");
+            if slow_tool != "get_call_status" {
+                assert_eq!(received["full"]["_meta"]["requestId"], request_id);
+            }
+            // 输入已结束，已接收的在途调用仍应各有一条完整应答。
+            gate.add_permits(limit);
+            let mut ids = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                ids.push(msg["id"].as_u64().unwrap() as usize);
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, (0..limit).collect::<Vec<_>>());
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (done, ()) = tokio::join!(server, client);
+            done.unwrap();
+        }).await.expect("等待中的工具不应阻塞心跳或另一类请求");
+    }
+
+    #[tokio::test]
+    async fn approvals_do_not_block_status_queries_or_ping() {
+        assert_concurrency_limit("exec_command", MAX_CALLS, "get_call_status").await;
+    }
+
+    #[tokio::test]
+    async fn queries_are_bounded_independently() {
+        assert_concurrency_limit("get_call_status", MAX_QUERIES, "list_servers").await;
     }
 
 }

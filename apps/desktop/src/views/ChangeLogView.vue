@@ -1,16 +1,21 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from "vue";
+import { computed, h, onMounted, ref, watch } from "vue";
 import {
   NButton,
+  NDatePicker,
+  NPagination,
   NCard,
   NDataTable,
   NEmpty,
+  NIcon,
   NSelect,
   NTag,
   useDialog,
   useMessage,
   type DataTableColumns,
 } from "naive-ui";
+import { DocumentsOutline, GitCompareOutline, RefreshOutline } from "@vicons/ionicons5";
+import { auditDates } from "../api/auditDates";
 import { api, type AuditEntry, type FileBackupMeta, type ServerConfig } from "../api";
 
 const message = useMessage();
@@ -19,6 +24,14 @@ const dialog = useDialog();
 const backups = ref<FileBackupMeta[]>([]);
 const changes = ref<AuditEntry[]>([]);
 const servers = ref<ServerConfig[]>([]);
+const props = defineProps<{ backupId?: string }>();
+const emit = defineEmits<{ task: [id: string] }>();
+const backupFilter = ref(props.backupId ?? "");
+const page = ref(1);
+const total = ref(0);
+const dateRange = ref<[number, number] | null>(null);
+const pageSize = 30;
+let version = 0;
 const loading = ref(false);
 const serverFilter = ref<string | null>(null);
 
@@ -41,19 +54,13 @@ const serverOptions = computed(() => {
   return [...ids].map((id) => ({ label: nameOf(id), value: id }));
 });
 
-const displayBackups = computed(() =>
-  serverFilter.value
-    ? backups.value.filter((b) => b.serverId === serverFilter.value)
-    : backups.value
-);
-const displayChanges = computed(() => {
-  const writeActions = new Set([
-    "mcp_write_file", "mcp_append_file", "mcp_upload_file",
-    "mcp_restore_file", "file_backup_restore", "sftp_write", "sftp_upload",
-  ]);
-  return changes.value.filter(
-    (c) => writeActions.has(c.action) && (!serverFilter.value || c.serverId === serverFilter.value)
-  );
+const displayBackups = computed(() => backups.value.filter(b =>
+  (!serverFilter.value || b.serverId === serverFilter.value) && (!backupFilter.value || b.id === backupFilter.value)
+));
+
+watch([serverFilter, dateRange], () => {
+  page.value = 1;
+  void refresh();
 });
 
 function fmtTs(ts: string): string {
@@ -62,57 +69,51 @@ function fmtTs(ts: string): string {
 }
 
 const backupColumns: DataTableColumns<FileBackupMeta> = [
-  { title: "备份时间", key: "ts", width: 165, render: (r) => fmtTs(r.ts) },
+  { title: "备份时间", key: "ts", width: 106, className: "event-time", render: (r) => fmtTs(r.ts) },
   {
     title: "服务器",
     key: "serverId",
-    width: 200,
-    render: (r) =>
-      h("div", null, [
-        h("div", { style: "font-size:13px;font-weight:600" }, nameOf(r.serverId)),
-        h(
-          "div",
-          {
-            style:
-              "font-size:11px;opacity:.5;font-family:ui-monospace,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap",
-          },
-          r.serverId
-        ),
-      ]),
+    width: 148,
+    render: (r) => [
+      h("strong", nameOf(r.serverId)),
+      h("code", { class: "server-id", title: r.serverId }, r.serverId),
+    ],
   },
   {
-    title: "内容",
+    title: "加密状态",
     key: "encrypted",
-    width: 90,
+    width: 84,
     render: (r) =>
       h(
         NTag,
-        { size: "tiny", bordered: false, type: r.encrypted ? "success" : "warning" },
+        { size: "small", bordered: false, type: r.encrypted ? "success" : "warning" },
         { default: () => (r.encrypted ? "已加密" : "旧明文") }
       ),
   },
   {
     title: "原文件路径",
     key: "path",
-    minWidth: 240,
-    render: (r) => h("span", { style: "font-family:ui-monospace,Menlo,monospace;font-size:12px" }, r.path),
+    minWidth: 220,
+    render: (r) => h("code", r.path),
   },
-  { title: "大小", key: "sizeBytes", width: 90, render: (r) => `${r.sizeBytes} B` },
+  { title: "大小", key: "sizeBytes", width: 112, align: "right", render: (r) => `${r.sizeBytes} B` },
   {
     title: "",
     key: "actions",
-    width: 90,
+    width: 84,
+    fixed: "right",
+    align: "center",
     render: (r) =>
       h(
         NButton,
-        { size: "tiny", type: "warning", onClick: () => askRestore(r) },
+        { size: "small", type: "warning", secondary: true, onClick: () => askRestore(r) },
         { default: () => "回滚" }
       ),
   },
 ];
 
 const changeColumns: DataTableColumns<AuditEntry> = [
-  { title: "时间", key: "ts", width: 165, render: (r) => fmtTs(r.ts) },
+  { title: "时间", key: "ts", width: 106, className: "event-time", render: (r) => fmtTs(r.ts) },
   {
     title: "来源",
     key: "source",
@@ -124,44 +125,63 @@ const changeColumns: DataTableColumns<AuditEntry> = [
         { default: () => r.source }
       ),
   },
-  { title: "操作", key: "action", width: 150 },
   {
     title: "服务器",
     key: "serverName",
-    width: 170,
+    width: 148,
     render: (r) => r.serverName || nameOf(r.serverId),
   },
   {
-    title: "内容",
-    key: "detail",
+    title: "操作 / 内容",
+    key: "action",
     minWidth: 260,
-    render: (r) =>
-      h(
-        "span",
-        { style: "font-size:12px;font-family:ui-monospace,Menlo,monospace;word-break:break-all" },
-        r.detail || "—"
-      ),
+    render: (r) => [
+      h("code", r.action),
+      h("code", { class: "change-detail" }, r.detail || "—"),
+    ],
   },
-  { title: "结果", key: "outcome", width: 150 },
+  {
+    title: "结果",
+    key: "outcome",
+    width: 152,
+    render: (r) => [
+      h("code", { class: r.ok ? "succeeded" : "not-succeeded" }, r.outcome),
+      r.requestId ? h(NButton, { size: "tiny", text: true, type: "primary", onClick: () => emit("task", r.requestId) },
+        { default: () => "查看任务" }) : null,
+    ],
+  },
 ];
 
 async function refresh() {
+  const current = ++version;
   loading.value = true;
   try {
-    backups.value = await api.fileBackupsList();
-    changes.value = await api.auditList(200);
-    servers.value = (await api.listServers()).servers;
+    const [history, assets, files] = await Promise.all([
+      api.auditPage(page.value, pageSize, undefined, undefined, undefined, {
+        changesOnly: true, serverId: serverFilter.value ?? undefined, ...auditDates(dateRange.value),
+      }),
+      api.listServers(),
+      api.fileBackupsList().catch(e => {
+        if (current === version) message.error(String(e));
+        return [];
+      }),
+    ]);
+    if (current !== version) return;
+    changes.value = history.entries;
+    total.value = history.total;
+    backups.value = files;
+    servers.value = assets.servers;
   } catch (e) {
-    message.error(String(e));
+    if (current === version) message.error(String(e));
   } finally {
-    loading.value = false;
+    if (current === version) loading.value = false;
   }
 }
 
 function askRestore(b: FileBackupMeta) {
   dialog.warning({
     title: "回滚文件",
-    content: `将把「${b.path}」回滚到备份 ${b.id}（${b.sizeBytes} 字节，备份于 ${fmtTs(b.ts)}）时的内容。确认？`,
+    content: `将用备份 ${b.id}（${fmtTs(b.ts)}，${b.sizeBytes} 字节）覆盖服务器「${nameOf(b.serverId)}」上的文件「${b.path}」。确认回滚？`,
     positiveText: "回滚",
     negativeText: "取消",
     onPositiveClick: async () => {
@@ -180,23 +200,30 @@ onMounted(refresh);
 </script>
 
 <template>
-  <div class="page">
+  <div class="page change-page">
     <div class="toolbar">
-      <span style="font-size: 13px; opacity: 0.7">服务器</span>
       <n-select
         v-model:value="serverFilter"
         :options="serverOptions"
+        aria-label="按服务器筛选"
         clearable
+        filterable
         placeholder="全部服务器"
-        style="width: 240px"
-        size="small"
+        class="server-filter"
       />
-      <div style="flex: 1" />
-      <n-button size="small" :loading="loading" @click="refresh">刷新</n-button>
+      <n-button v-if="backupFilter" secondary @click="backupFilter = ''">显示全部备份</n-button>
+      <n-button :loading="loading" @click="refresh">
+        <template #icon><n-icon :component="RefreshOutline" /></template>
+        刷新
+      </n-button>
     </div>
 
-    <n-card title="文件写前备份（可回滚）" size="small">
-      <n-empty v-if="!displayBackups.length" description="暂无备份。AI 通过 write_file 修改文件时会自动留存原文件" />
+    <n-card size="small">
+      <template #header>写入前备份 <span class="total">{{ displayBackups.length }}</span></template>
+      <template #header-extra><span class="hint">可回滚到备份时的文件内容</span></template>
+      <n-empty v-if="!displayBackups.length" :description="loading ? '正在读取备份…' : backupFilter ? '未找到关联备份，请检查备份索引或筛选条件。' : '暂无备份。AI 通过 write_file 修改文件时会自动留存原文件。'">
+        <template #icon><n-icon :component="DocumentsOutline" color="var(--muted)" /></template>
+      </n-empty>
       <n-data-table
         v-else
         :columns="backupColumns"
@@ -204,21 +231,41 @@ onMounted(refresh);
         :bordered="false"
         size="small"
         :row-key="(r: FileBackupMeta) => r.id"
+        :scroll-x="754"
         :max-height="300"
       />
     </n-card>
 
-    <n-card title="变更事件（AI 写入 / 上传 / 追加 / 回滚）" size="small" style="margin-top: 16px">
-      <n-empty v-if="!displayChanges.length" description="暂无变更事件" />
+    <n-card size="small">
+      <template #header>变更事件 <span class="total">{{ total }}</span></template>
+      <template #header-extra><n-date-picker v-model:value="dateRange" type="daterange" clearable size="small" style="max-width:280px" /></template>
+      <n-empty v-if="!changes.length" :description="loading ? '正在读取变更…' : '暂无变更事件'">
+        <template #icon><n-icon :component="GitCompareOutline" color="var(--muted)" /></template>
+      </n-empty>
       <n-data-table
         v-else
         :columns="changeColumns"
-        :data="displayChanges"
+        :data="changes"
         :bordered="false"
         size="small"
         :row-key="(r: AuditEntry) => r.id"
+        :scroll-x="746"
         :max-height="320"
       />
+      <n-pagination v-if="total > pageSize" :page="page" :page-size="pageSize" :item-count="total"
+        style="justify-content:flex-end;margin-top:12px" @update:page="page = $event; refresh()" />
     </n-card>
   </div>
 </template>
+
+<style scoped>
+.server-filter { width: min(240px, 60%); margin-inline-end: auto; }
+.total { margin-inline-start: 6px; color: var(--muted); font: 13px var(--mono); }
+.n-empty { padding: 18px 0 26px; }
+.change-page :deep(.n-data-table-td) { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.change-page :deep(td.event-time), .change-page :deep(code) { font: 12px/1.65 var(--mono); }
+.change-page :deep(.server-id), .change-page :deep(.change-detail) { display: block; color: var(--muted); margin-top: 2px; }
+.change-page :deep(.server-id) { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.change-page :deep(.succeeded) { color: var(--success); }
+.change-page :deep(.not-succeeded) { color: var(--danger); }
+</style>

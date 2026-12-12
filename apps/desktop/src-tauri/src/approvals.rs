@@ -29,6 +29,7 @@ pub struct ApprovalPreview {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingApproval {
+    pub request_id: Option<String>,
     pub id: String,
     pub server_id: String,
     pub server_name: String,
@@ -45,6 +46,7 @@ impl PendingApproval {
     pub fn notification_summary(&self) -> Self {
         Self {
             id: self.id.clone(),
+            request_id: None,
             server_id: self.server_id.clone(),
             server_name: self.server_name.clone(),
             command: crate::text::summary(&self.command, crate::text::SUMMARY_MAX),
@@ -82,6 +84,7 @@ impl Approvals {
         let now = chrono::Utc::now();
         let ttl = crate::ipc::remaining_budget().unwrap_or(APPROVAL_TTL).min(APPROVAL_TTL);
         let pending = PendingApproval {
+            request_id: crate::ipc::request_id(),
             id: id.clone(),
             server_id: server_id.to_string(),
             server_name: server_name.to_string(),

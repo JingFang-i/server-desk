@@ -15,14 +15,14 @@ import { notifyPermission } from "../notifyStatus";
  * 「提示音一定会响」的两个前提（音频上下文已解锁、系统通知已授权）不再靠运气。
  */
 const props = defineProps<{ /** 当前页面：已在审批中心时不再弹卡，只保留声音提醒 */ currentPage?: string; unlocked: boolean }>();
-const emit = defineEmits<{ (e: "count", n: number): void; (e: "open"): void }>();
+const emit = defineEmits<{ (e: "snapshot", list: PendingApproval[] | null): void; (e: "open"): void }>();
 
 const notification = useNotification();
 watch(() => props.currentPage, (page) => {
   if (page === "approvals") notification.destroyAll();
 });
 
-const POLL_MS = 3000;
+const POLL_MS = 10000;
 const REMIND_MS = 30000;
 
 let pollTimer: number | undefined;
@@ -45,12 +45,12 @@ async function refresh() {
     const previous = pending.value;
     pending.value = new Map(list.map((item) => [item.id, item]));
     pendingCount = list.length;
-    emit("count", pendingCount);
+    emit("snapshot", list);
     for (const item of list) {
       if (!previous.has(item.id)) alertOnce(item);
     }
   } catch {
-    /* 锁定状态 / 后端未就绪：静默，等待下次轮询 */
+    if (!disposed && version === refreshVersion) emit("snapshot", null);
   }
 }
 
@@ -108,7 +108,6 @@ onMounted(() => {
   void refresh();
   // 到达事件与轮询共用队列快照，按审批 ID 只提醒一次。
   void Promise.allSettled([
-    listen("approval-requested", refresh),
     listen("approvals-updated", refresh),
   ]).then((results) => {
     for (const result of results) {

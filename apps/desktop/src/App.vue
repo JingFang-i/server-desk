@@ -1,39 +1,39 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   NButton, NConfigProvider, NDialogProvider, NIcon, NInput, NMessageProvider,
   NModal, NNotificationProvider, NResult, NSpin, NTooltip, darkTheme, dateZhCN,
   zhCN, type GlobalThemeOverrides, type InputInst,
 } from "naive-ui";
 import {
-  ChevronBackOutline, ChevronForwardOutline, ArchiveOutline, CheckmarkCircleOutline, DocumentTextOutline, GitCompareOutline,
-  LockClosedOutline, PulseOutline, SearchOutline, ServerOutline, SettingsOutline,
+  ArchiveOutline, CheckmarkCircleOutline, ChevronForwardOutline, DocumentTextOutline, GitCompareOutline,
+  LockClosedOutline, PulseOutline, SearchOutline, ServerOutline, SettingsOutline, ShieldCheckmarkOutline,
 } from "@vicons/ionicons5";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { api, type VaultStatus } from "./api";
+import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { api, type VaultStatus, type PendingApproval } from "./api";
 import logoUrl from "./assets/logo.png";
 import ApprovalAlert from "./components/ApprovalAlert.vue";
 import WindowsAppMenu from "./components/WindowsAppMenu.vue";
 import UpdatePrompt from "./components/UpdatePrompt.vue";
-import ServersView from "./views/ServersView.vue";
-import SettingsView from "./views/SettingsView.vue";
-import ApprovalsView from "./views/ApprovalsView.vue";
-import AuditView from "./views/AuditView.vue";
-import BackupView from "./views/BackupView.vue";
-import ChangeLogView from "./views/ChangeLogView.vue";
+
 import LockGate from "./views/LockGate.vue";
-import { activityLabel, useActivityStore } from "./stores/activity";
+import { activityLabel, toolLabel, useActivityStore } from "./stores/activity";
 import { matchesServer, useServersStore } from "./stores/servers";
 
 const pages = {
-  servers: { label: "服务器", icon: ServerOutline, view: ServersView },
-  approvals: { label: "审批中心", icon: CheckmarkCircleOutline, view: ApprovalsView },
-  audit: { label: "审计日志", icon: DocumentTextOutline, view: AuditView },
-  changes: { label: "变更记录", icon: GitCompareOutline, view: ChangeLogView },
-  backup: { label: "备份恢复", icon: ArchiveOutline, view: BackupView },
-  settings: { label: "设置", icon: SettingsOutline, view: SettingsView },
+  servers: { label: "服务器", icon: ServerOutline, view: defineAsyncComponent(() => import("./views/ServersView.vue")) },
+  tasks: { label: "任务中心", icon: PulseOutline, view: defineAsyncComponent(() => import("./views/TasksView.vue")) },
+  approvals: { label: "审批中心", icon: CheckmarkCircleOutline, view: defineAsyncComponent(() => import("./views/ApprovalsView.vue")) },
+  audit: { label: "审计日志", icon: DocumentTextOutline, view: defineAsyncComponent(() => import("./views/AuditView.vue")) },
+  changes: { label: "变更记录", icon: GitCompareOutline, view: defineAsyncComponent(() => import("./views/ChangeLogView.vue")) },
+  backup: { label: "备份恢复", icon: ArchiveOutline, view: defineAsyncComponent(() => import("./views/BackupView.vue")) },
+  settings: { label: "设置", icon: SettingsOutline, view: defineAsyncComponent(() => import("./views/SettingsView.vue")) },
 };
 type PageKey = keyof typeof pages;
+const navGroups = [
+  { title: "工作区", keys: ["servers", "tasks", "approvals", "audit", "changes"] },
+  { title: "系统管理", keys: ["backup", "settings"] },
+] as const;
 const page = ref<PageKey>("servers");
 const navCollapsed = ref(localStorage.getItem("serverdesk.navCollapsed") === "true");
 function toggleNavigation() {
@@ -47,6 +47,28 @@ const vaultError = ref(false);
 let vaultVersion = 0;
 const unlocked = computed(() => vault.value?.unlocked === true);
 const approvalCount = ref(0);
+const approvalSnapshot = ref<PendingApproval[] | null>();
+function updateApprovals(list: PendingApproval[] | null) {
+  if (!unlocked.value) return;
+  approvalSnapshot.value = list;
+  if (list) approvalCount.value = list.length;
+}
+const auditFailures = ref(0);
+const taskId = ref("");
+const backupId = ref("");
+function openTask(id: string) {
+  if (!unlocked.value) return;
+  taskId.value = id;
+  page.value = "tasks";
+}
+function openBackup(id: string) {
+  backupId.value = id;
+  page.value = "changes";
+}
+async function refreshFailures() {
+  const count = await api.auditFailures().catch(() => 0);
+  auditFailures.value = Math.max(auditFailures.value, count);
+}
 const approvalAlert = ref<InstanceType<typeof ApprovalAlert> | null>(null);
 const activity = useActivityStore();
 const servers = useServersStore();
@@ -55,7 +77,7 @@ const searchOpen = ref(false);
 const query = ref("");
 const activeResult = ref(0);
 const searchInput = ref<InputInst | null>(null);
-const focusRequest = ref<{ id: string } | null>(null);
+const focusRequest = ref<{ id: string } | { connected: true } | null>(null);
 
 const rootStyle = getComputedStyle(document.documentElement);
 const isWindows = /^Win/i.test(navigator.platform);
@@ -69,6 +91,7 @@ const theme: GlobalThemeOverrides = {
     primaryColorHover: token("--accent-hover"),
     primaryColorPressed: token("--accent-pressed"),
     primaryColorSuppl: token("--accent"),
+    infoColor: token("--accent"),
     successColor: token("--success"),
     warningColor: token("--warning"),
     errorColor: token("--danger"),
@@ -77,16 +100,29 @@ const theme: GlobalThemeOverrides = {
     modalColor: token("--surface"),
     popoverColor: token("--popover"),
     textColor1: token("--text"),
-    textColor2: token("--text"),
+    textColor2: token("--emphasis"),
     textColor3: token("--muted"),
+    placeholderColor: token("--placeholder"),
+    inputColor: token("--field"),
+    fontFamily: token("--sans"),
+    fontFamilyMono: token("--mono"),
     borderColor: token("--line"),
-    dividerColor: token("--line"),
+    dividerColor: token("--line-soft"),
     borderRadius: token("--radius-control"),
   },
-  Button: { textColorPrimary: token("--canvas") },
-  Card: { borderRadius: token("--radius-panel") },
+  Button: {
+    textColorPrimary: token("--ink"), textColorHoverPrimary: token("--ink"), textColorPressedPrimary: token("--ink"),
+    textColorFocusPrimary: token("--ink"), fontWeightStrong: "600", border: "1px solid var(--control-line)",
+  },
+  Card: { borderRadius: token("--radius-panel"), paddingSmall: "16px 18px", titleFontSizeSmall: "15px" },
+  Input: { border: "1px solid var(--control-line)" },
+  InternalSelection: { border: "1px solid var(--control-line)" },
   Drawer: { color: token("--surface") },
-  DataTable: { tdColor: token("--surface"), thColor: token("--canvas") },
+  Empty: { textColor: token("--muted"), iconColor: token("--muted") },
+  DataTable: {
+    tdColor: token("--surface"), thColor: token("--field"), tdColorHover: token("--surface-raised"),
+    thTextColor: token("--muted"), borderColor: token("--line-soft"),
+  },
 };
 
 const pageResults = (Object.keys(pages) as PageKey[]).map((key) => ({ key, ...pages[key] }));
@@ -96,7 +132,7 @@ const results = computed(() => {
     ? servers.servers.filter((server) => matchesServer(server, keyword)).slice(0, 8)
     : [];
   return [
-    ...matchingServers.map(({ id, name, host }) => ({ key: id, label: name, hint: host, icon: ServerOutline, target: "servers" as const, serverId: id })),
+    ...matchingServers.map(({ id, name, host, port }) => ({ key: id, label: name, hint: `${host}:${port}`, icon: ServerOutline, target: "servers" as const, serverId: id })),
     ...pageResults.filter(({ key, label }) => label.includes(keyword) || key.includes(keyword.toLowerCase()))
       .map(({ key, label, icon }) => ({ key, label, icon, hint: "页面", target: key, serverId: null })),
   ];
@@ -108,14 +144,20 @@ watch(query, () => { activeResult.value = 0; });
 watch(page, (key) => { document.title = `ServerDesk · ${pages[key].label}`; }, { immediate: true });
 watch(unlocked, (ready) => {
   if (ready) {
+    // 只通知悬浮窗重新确认锁定状态，不跨窗口传递凭据或资产。
+    void emitTo("activity-float", "vault-unlocked").catch(() => {});
+    void refreshFailures();
     void activity.init(() => unlocked.value).catch(() => {});
     void approvalAlert.value?.refresh();
   } else {
+    void emitTo("activity-float", "vault-locked").catch(() => {});
+    taskId.value = backupId.value = "";
     activity.clear();
     servers.clear();
     searchOpen.value = false;
     selectedSearchResult = null;
     approvalCount.value = 0;
+    approvalSnapshot.value = undefined;
     query.value = "";
     focusRequest.value = null;
   }
@@ -123,7 +165,10 @@ watch(unlocked, (ready) => {
 
 const pageBindings = computed(() => {
   if (page.value === "servers") return { focusRequest: focusRequest.value, onFocusHandled: clearFocusRequest };
-  if (page.value === "approvals") return { onUpdated: () => approvalAlert.value?.refresh(), onOpenAudit: () => navigate("audit") };
+  if (page.value === "tasks") return { taskId: taskId.value, onOpenBackup: openBackup, onApprovals: () => navigate("approvals"), onAudit: () => navigate("audit"), onServer: (id: string) => { focusRequest.value = { id }; navigate("servers"); } };
+  if (page.value === "changes") return { backupId: backupId.value, onTask: openTask };
+  if (page.value === "audit") return { onTask: openTask };
+  if (page.value === "approvals") return { snapshot: approvalSnapshot.value, onTask: openTask, onUpdated: () => approvalAlert.value?.refresh(), onOpenAudit: () => navigate("audit") };
   return {};
 });
 
@@ -132,6 +177,7 @@ function clearFocusRequest() {
 }
 
 function navigate(key: PageKey) {
+  taskId.value = backupId.value = "";
   page.value = key;
 }
 
@@ -225,12 +271,19 @@ onMounted(() => {
   window.addEventListener("keydown", onShortcut);
   void Promise.allSettled([
     listen("notification-open", openNotificationPage),
+    listen<number>("audit-write-failed", ({ payload }) => { auditFailures.value = Math.max(auditFailures.value, payload); }),
     listen("vault-locked", () => {
       if (vault.value) vault.value = { ...vault.value, unlocked: false };
       void refreshVault();
     }),
     listen("menu-lock-vault", lockVault),
     listen<string>("navigate", ({ payload }) => {
+      if (payload.startsWith("task:")) return openTask(payload.slice(5));
+      if (unlocked.value && (payload === "connected" || payload.startsWith("server:"))) {
+        focusRequest.value = payload === "connected" ? { connected: true } : { id: payload.slice(7) };
+        navigate("servers");
+        return;
+      }
       if (Object.prototype.hasOwnProperty.call(pages, payload)) navigate(payload as PageKey);
     }),
   ]).then((results) => {
@@ -254,9 +307,9 @@ onUnmounted(() => {
 
 <template>
   <n-config-provider :theme="darkTheme" :theme-overrides="theme" :locale="zhCN" :date-locale="dateZhCN" style="height: 100%">
-    <n-message-provider>
+    <n-message-provider :key="String(unlocked)">
       <n-notification-provider placement="top-right" :max="3">
-        <ApprovalAlert ref="approvalAlert" :current-page="page" :unlocked="unlocked" @count="approvalCount = $event" @open="navigate('approvals')" />
+        <ApprovalAlert ref="approvalAlert" :current-page="page" :unlocked="unlocked" @snapshot="updateApprovals" @open="navigate('approvals')" />
         <n-dialog-provider>
           <UpdatePrompt ref="updater" />
           <WindowsAppMenu v-if="isWindows && !unlocked" class="startup-menu" :unlocked="false" @check="checkForUpdates" />
@@ -267,40 +320,50 @@ onUnmounted(() => {
                 <img class="brand-logo" :src="logoUrl" alt="" />
                 <span class="brand-title">ServerDesk</span>
               </div>
-              <button class="nav-collapse" type="button" :aria-label="navCollapsed ? '展开侧栏' : '收起侧栏'"
-                :title="navCollapsed ? '展开侧栏' : '收起侧栏'" :aria-expanded="!navCollapsed" aria-controls="main-nav" @click="toggleNavigation">
-                <n-icon :component="navCollapsed ? ChevronForwardOutline : ChevronBackOutline" size="14" />
-              </button>
               <nav id="main-nav" aria-label="主导航" class="nav-list">
-                <n-tooltip v-for="(item, key) in pages" :key="key" placement="right">
-                  <template #trigger>
-                    <button class="nav-item" :aria-current="page === key ? 'page' : undefined"
-                      :aria-label="key === 'approvals' && approvalCount ? `审批中心，${approvalCount} 条待审批` : item.label"
-                      @click="navigate(key)">
-                      <n-icon :component="item.icon" size="19" />
-                      <span class="nav-label">{{ item.label }}</span>
-                      <span v-if="key === 'approvals' && approvalCount" class="nav-count" aria-hidden="true">{{ approvalCount }}</span>
-                    </button>
-                  </template>
-                  {{ item.label }}
-                </n-tooltip>
+                <div v-for="group in navGroups" :key="group.title" class="nav-group">
+                  <h2 class="nav-label">{{ group.title }}</h2>
+                  <n-tooltip v-for="key in group.keys" :key="key" placement="right" :delay="450" :disabled="page === key">
+                    <template #trigger>
+                      <button class="nav-item" :aria-current="page === key ? 'page' : undefined"
+                        :aria-label="key === 'approvals' && approvalCount ? `审批中心，${approvalCount} 条待审批` : pages[key].label"
+                        @click="navigate(key)">
+                        <n-icon :component="pages[key].icon" size="19" />
+                        <span class="nav-label">{{ pages[key].label }}</span>
+                        <span v-if="key === 'approvals' && approvalCount" class="nav-count" aria-hidden="true">{{ approvalCount }}</span>
+                      </button>
+                    </template>
+                    {{ pages[key].label }}
+                  </n-tooltip>
+                </div>
               </nav>
               <n-tooltip placement="right">
                 <template #trigger>
-                  <button class="nav-item nav-lock" aria-label="锁定保险库" @click="lockVault">
+                  <button class="nav-lock" aria-label="锁定保险库" @click="lockVault">
+                    <n-icon class="vault-icon" :component="ShieldCheckmarkOutline" size="22" />
+                    <span class="nav-label">本地保险库<small>已解锁</small></span>
                     <n-icon :component="LockClosedOutline" size="18" />
-                    <span class="nav-label">锁定保险库</span>
                   </button>
                 </template>
                 锁定保险库
               </n-tooltip>
             </aside>
             <header class="workbench-header">
+              <button class="nav-collapse" type="button" :aria-label="navCollapsed ? '展开侧栏' : '收起侧栏'"
+                :title="navCollapsed ? '展开侧栏' : '收起侧栏'" :aria-expanded="!navCollapsed" aria-controls="main-nav" @click="toggleNavigation">
+                <svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                  <rect x="1.75" y="3" width="16.5" height="14" rx="2.5" />
+                  <path d="M7 3v14" />
+                </svg>
+              </button>
               <h1>{{ pages[page].label }}</h1>
+              <button v-if="auditFailures" class="track-link" role="alert" style="color:var(--danger)" @click="navigate('audit')">
+                {{ auditFailures }} 条审计未写入
+              </button>
               <div class="header-actions">
                 <button class="search-trigger" aria-label="搜索服务器或页面" @click="openSearch">
                   <n-icon :component="SearchOutline" size="18" />
-                  <span>搜索服务器或页面</span>
+                  <span>全局搜索</span>
                   <kbd>{{ searchShortcut }}</kbd>
                 </button>
                 <WindowsAppMenu v-if="isWindows" :unlocked="unlocked" @check="checkForUpdates" @lock="lockVault" />
@@ -313,22 +376,32 @@ onUnmounted(() => {
             </main>
             <footer class="activity-track">
               <n-icon :component="PulseOutline" size="17" class="track-icon" />
-              <span class="track-label">AI 活动</span>
+              <span class="track-label">近期任务</span>
               <div class="track-lane" role="status" aria-live="polite">
                 <Transition name="track" mode="out-in">
                   <span v-if="approvalCount" key="approval" class="track-item track-warning">
                     <span class="track-dot" />{{ approvalCount }} 条操作待审批
                   </span>
                   <span v-else-if="latestActivity" :key="latestActivity.id" class="track-item"
-                    :class="{ 'track-running': latestActivity.running, 'track-success': latestActivity.ok, 'track-error': latestActivity.ok === false }">
+                    :class="{ 'track-running': latestActivity.running, 'track-success': latestActivity.ok, 'track-warning': latestActivity.status === 'unknown' || latestActivity.status === 'timeout',
+                      'track-error': latestActivity.ok === false && latestActivity.status !== 'unknown' && latestActivity.status !== 'timeout' }">
                     <span class="track-dot" />
-                    <span class="track-text">{{ latestActivity.server || "全局" }} · {{ latestActivity.tool }}</span>
+                    <span class="track-text">{{ latestActivity.server || "全局" }} · {{ toolLabel(latestActivity) }}</span>
                     <span class="track-state">{{ activityLabel(latestActivity) }}</span>
                   </span>
-                  <span v-else key="idle" class="track-item"><span class="track-dot" />暂无 AI 活动</span>
+                  <span v-else key="idle" class="track-item">暂无任务</span>
                 </Transition>
               </div>
-              <button v-if="approvalCount" class="track-link" @click="navigate('approvals')">去审批中心 →</button>
+              <span v-if="activity.runningCount" class="track-running">{{ activity.runningCount }} 项执行中</span>
+              <button v-if="approvalCount && page !== 'approvals'" class="track-link track-warning" @click="navigate('approvals')">
+                去审批中心<n-icon :component="ChevronForwardOutline" />
+              </button>
+              <button v-else-if="page !== 'tasks'" class="track-link" @click="openTask(latestActivity?.id ?? '')">
+                查看任务<n-icon :component="ChevronForwardOutline" />
+              </button>
+              <button v-else class="track-link" @click="navigate('audit')">
+                查看审计日志<n-icon :component="ChevronForwardOutline" />
+              </button>
             </footer>
           </div>
           <div v-else class="startup-state">
@@ -347,7 +420,7 @@ onUnmounted(() => {
             <ul v-else class="palette-list">
               <li v-for="(result, index) in results" :id="`search-result-${index}`" :key="result.key">
                 <button :class="{ 'result-active': index === activeResult }" @click="chooseResult(result)" @focus="activeResult = index">
-                  <n-icon :component="result.icon" size="17" /><span>{{ result.label }}</span><small>{{ result.hint }}</small>
+                  <n-icon :component="result.icon" size="17" /><span :title="result.label">{{ result.label }}</span><small :title="result.hint">{{ result.hint }}</small>
                 </button>
               </li>
             </ul>

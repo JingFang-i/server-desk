@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { NButton, NInput, NPopconfirm, useMessage } from "naive-ui";
+import { NButton, NIcon, NInput, NPopconfirm, useMessage } from "naive-ui";
+import { LockClosedOutline, LockOpenOutline } from "@vicons/ionicons5";
+import ServerRack from "../components/ServerRack.vue";
 import logoUrl from "../assets/logo.png";
 import { api, type VaultStatus } from "../api";
 
@@ -76,57 +78,71 @@ async function doReset() {
 
 <template>
   <div class="lockgate">
-    <section class="lock-panel" aria-labelledby="lock-title">
-      <header class="lock-heading">
-        <img :src="logoUrl" class="brand-logo" alt="" />
-        <h1 id="lock-title">{{ status.initialized ? "保险库已锁定" : "设置主密码" }}</h1>
-        <p>{{ status.initialized
-          ? "输入主密码，继续管理服务器。"
-          : "主密码用于加密服务器凭据。主密码遗忘后，只能重置保险库并清空数据。" }}</p>
-      </header>
-      <form class="lockform" novalidate @submit.prevent="submit">
-        <n-input
-          v-model:value="password"
-          type="password"
-          show-password-on="click"
-          :placeholder="status.initialized ? '主密码' : '设置主密码（至少 8 位）'"
-          :input-props="{ 'aria-label': '主密码', autocomplete: status.initialized ? 'current-password' : 'new-password' }"
-        />
-        <n-input
-          v-if="!status.initialized"
-          v-model:value="confirm"
-          type="password"
-          show-password-on="click"
-          placeholder="再次输入主密码"
-          :input-props="{ 'aria-label': '确认主密码', autocomplete: 'new-password' }"
-        />
-        <n-button attr-type="submit" type="primary" block :loading="busy">
-          {{ status.initialized ? "解锁" : "设置主密码并开始使用" }}
-        </n-button>
-      </form>
-
-      <div v-if="status.initialized" class="lockfoot">
-        <n-popconfirm @positive-click="showReset = true">
-          <template #trigger>
-            <n-button text class="linklike">忘记主密码？</n-button>
-          </template>
-          重置将删除所有服务器记录与凭据。重置前会自动保存一份数据库快照到数据目录
-          backups/，但请确认那确实是你要的操作。确定继续？
-        </n-popconfirm>
+    <div class="lock-panel">
+      <div class="lock-brand">
+        <div class="brand"><img :src="logoUrl" class="brand-logo" alt="" /><span class="brand-title">ServerDesk</span></div>
+        <ServerRack />
       </div>
+      <section class="lock-controls" aria-labelledby="lock-title">
+        <header v-if="showReset" class="lock-heading">
+          <h1 id="lock-title">重置保险库</h1>
+        </header>
+        <header v-else class="lock-heading">
+          <h1 id="lock-title">{{ status.initialized ? "保险库已锁定" : "设置主密码" }}</h1>
+          <p>{{ status.initialized
+            ? "输入主密码，继续管理服务器。"
+            : "主密码用于加密服务器凭据。主密码遗忘后，只能重置保险库并清空数据。" }}</p>
+        </header>
+        <form v-if="!showReset" class="lockform" novalidate @submit.prevent="submit">
+          <n-input
+            v-model:value="password"
+            type="password"
+            show-password-on="click"
+            size="large" autofocus
+            :placeholder="status.initialized ? '主密码' : '设置主密码（至少 8 位）'"
+            :input-props="{ 'aria-label': '主密码', autocomplete: status.initialized ? 'current-password' : 'new-password' }"
+          >
+            <template #prefix><n-icon :component="LockClosedOutline" /></template>
+          </n-input>
+          <n-input
+            v-if="!status.initialized" size="large"
+            v-model:value="confirm"
+            type="password"
+            show-password-on="click"
+            placeholder="再次输入主密码"
+            :input-props="{ 'aria-label': '确认主密码', autocomplete: 'new-password' }"
+          >
+            <template #prefix><n-icon :component="LockClosedOutline" /></template>
+          </n-input>
+          <n-button attr-type="submit" type="primary" block strong size="large" :loading="busy">
+            <template #icon><n-icon :component="LockOpenOutline" /></template>
+            {{ status.initialized ? "解锁保险库" : "设置主密码并开始使用" }}
+          </n-button>
+        </form>
 
-      <div v-if="showReset" class="resetbox">
-        <p>
-          此操作将删除<b>全部</b>服务器资产与凭据。
-          重置前会自动保存一份数据库快照（可用旧主密码解密或直接替换回滚），
-          但界面上的数据仍会清空。输入大写 <code>RESET</code> 确认：
-        </p>
-        <n-input v-model:value="resetText" placeholder="RESET" :input-props="{ 'aria-label': '重置确认文字' }" />
-        <n-button type="error" block :loading="busy" @click="doReset">
-          我已知晓后果，清空全部数据
-        </n-button>
-      </div>
-    </section>
+        <div v-if="status.initialized && !showReset" class="lockfoot">
+          <n-popconfirm positive-text="继续重置" negative-text="取消" @positive-click="password = ''; showReset = true">
+            <template #trigger>
+              <n-button text class="linklike">忘记主密码？</n-button>
+            </template>
+            <div class="reset-confirm">重置会删除全部服务器记录与凭据。重置前会自动保存数据库快照到数据目录的 backups/ 下。确定继续？</div>
+          </n-popconfirm>
+        </div>
+
+        <div v-if="showReset" class="resetbox">
+          <p>
+            此操作将删除<b>全部</b>服务器资产与凭据。
+            重置前会自动保存一份数据库快照（可用旧主密码解密或直接替换回滚），
+            但界面上的数据仍会清空。输入大写 <code>RESET</code> 确认：
+          </p>
+          <n-input v-model:value="resetText" autofocus placeholder="RESET" :input-props="{ 'aria-label': '重置确认文字' }" />
+          <n-button type="error" block :loading="busy" :disabled="resetText !== 'RESET'" @click="doReset">
+            我已知晓后果，清空全部数据
+          </n-button>
+          <n-button block :disabled="busy" @click="showReset = false; resetText = ''">取消重置</n-button>
+        </div>
+      </section>
+    </div>
   </div>
 </template>
 
@@ -135,49 +151,52 @@ async function doReset() {
   min-height: 100%;
   display: grid;
   place-items: center;
-  padding: 24px;
-  background: radial-gradient(ellipse at top, var(--surface), var(--canvas) 65%);
+  padding: 48px 24px;
+  background: radial-gradient(ellipse at 42% 40%, #1b2e4b, var(--canvas) 68%);
 }
 .lock-panel {
-  width: min(100%, 420px);
-  padding: 24px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-panel);
-  background: var(--sidebar);
+  width: min(100%, 740px);
+  display: grid;
+  grid-template-columns: 42% 1fr;
+  align-items: stretch;
+  background: var(--surface);
+  border: 1px solid var(--control-line);
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: 0 22px 60px #05091150;
 }
-.lock-heading { text-align: center; }
-.lock-heading h1 { margin: 8px 0 4px; font-size: 23px; }
-.lock-heading p { margin: 0 0 18px; color: var(--muted); line-height: 1.6; }
-.lockform { display: flex; flex-direction: column; gap: 10px; }
-.lockfoot { text-align: center; margin-top: 12px; }
-.linklike {
-  background: none;
-  border: none;
-  color: var(--muted);
-  font-size: 12px;
-  cursor: pointer;
-  text-decoration: underline;
-  padding: 0;
-}
-.linklike:hover {
-  color: var(--text);
-}
-.resetbox {
-  border: 1px solid rgba(255, 99, 99, 0.4);
-  border-radius: 8px;
-  padding: 12px;
+.lock-brand {
+  background: linear-gradient(140deg, #223b60, #15243e);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  border-right: 1px solid var(--line);
 }
-.resetbox p {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.6;
-  color: rgba(255, 255, 255, 0.75);
+.lock-brand .brand { gap: 6px; }
+.lock-brand .brand-title { font-size: 23px; }
+.lock-brand .brand-logo { width: 46px; height: 46px; }
+.lock-brand .rack { width: 100%; mask-image: radial-gradient(ellipse, black 49%, transparent 74%); }
+.lock-controls { padding: 44px 38px; align-self: center; min-width: 0; }
+.lock-heading h1 { font-size: 24px; line-height: 1.4; margin: 0; }
+.lock-heading p { color: var(--muted); margin: 8px 0 24px; line-height: 1.7; }
+.lockform { display: grid; gap: 14px; }
+.lockform .n-input .n-icon { color: var(--muted); }
+.lockfoot { margin-top: 20px; text-align: center; }
+.linklike { color: var(--muted); font-size: 13px; }
+.linklike:hover { color: var(--accent); }
+.reset-confirm { max-width: 300px; line-height: 1.7; }
+.resetbox {
+  border-top: 1px solid var(--control-line); padding-top: 16px; margin-top: 16px;
+  display: grid; gap: 10px;
 }
-.resetbox code {
-  color: #ff6363;
-  font-weight: 700;
+.resetbox p { margin: 0; font-size: 13px; line-height: 1.7; color: var(--emphasis); }
+.resetbox b, .resetbox code { color: var(--danger); font-weight: 600; }
+@media (max-width: 670px) {
+  .lock-panel { display: block; max-width: 410px; }
+  .lock-brand { padding-block: 12px; border-right: none; }
+  .lock-brand .rack { display: none; }
+  .lock-controls { padding: 28px 24px; }
 }
 </style>

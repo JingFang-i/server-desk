@@ -96,6 +96,7 @@ pub struct Vault {
     dir: PathBuf,
     conn: Mutex<Connection>,
     inner: Mutex<Inner>,
+    on_expired: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 fn to_hex(b: &[u8]) -> String {
@@ -156,6 +157,7 @@ impl Vault {
         Ok(Self {
             dir: dir.to_path_buf(),
             conn: Mutex::new(conn),
+            on_expired: Default::default(),
             inner: Mutex::new(Inner {
                 dek: None,
                 last_activity: Instant::now(),
@@ -249,6 +251,10 @@ impl Vault {
         Ok(())
     }
 
+    pub(crate) fn on_expired(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_expired.set(Box::new(notify));
+    }
+
     pub fn lock(&self) {
         self.inner().dek = None;
     }
@@ -261,7 +267,11 @@ impl Vault {
     /// 取 DEK（同时刷新活动时间）；若已越过空闲阈值则先自动锁定。
     pub fn dek(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
         let mut g = self.inner();
-        self.auto_lock_if_expired(&mut g);
+        if self.auto_lock_if_expired(&mut g) {
+            drop(g);
+            if let Some(notify) = self.on_expired.get() { notify(); }
+            return Err(VaultError::Locked);
+        }
         if g.dek.is_some() {
             g.last_activity = Instant::now();
             Ok(g.dek.clone().unwrap())
@@ -291,18 +301,21 @@ impl Vault {
         g.auto_lock_minutes > 0 && g.last_activity.elapsed().as_secs() >= g.auto_lock_minutes * 60
     }
 
-    fn auto_lock_if_expired(&self, g: &mut Inner) {
-        if g.dek.is_some() && Self::expired(g) {
-            g.dek = None;
+    fn auto_lock_if_expired(&self, g: &mut Inner) -> bool {
+        if g.dek.is_none() || !Self::expired(g) {
+            return false;
         }
+        g.dek = None;
+        true
     }
 
-    /// 周期任务调用：若发生自动锁返回 true。
+    /// 定时巡检与实际取密钥共享锁定通知，先释放互斥锁再通知窗口。
     pub fn check_auto_lock(&self) -> bool {
-        let mut g = self.inner();
-        let was_unlocked = g.dek.is_some();
-        self.auto_lock_if_expired(&mut g);
-        was_unlocked && g.dek.is_none()
+        let locked = self.auto_lock_if_expired(&mut self.inner());
+        if locked {
+            if let Some(notify) = self.on_expired.get() { notify(); }
+        }
+        locked
     }
 
     pub fn set_settings(
@@ -448,6 +461,22 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_read_notifies_both_windows_once() {
+        let vault = Vault::unlocked_for_test([7; KEY_LEN]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        vault.on_expired(move || tx.send(()).unwrap());
+        {
+            let mut inner = vault.inner();
+            inner.auto_lock_minutes = 1;
+            inner.last_activity -= std::time::Duration::from_secs(61);
+        }
+        assert!(vault.dek().is_err());
+        assert!(rx.try_recv().is_ok());
+        assert!(!vault.check_auto_lock());
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn display_reads_respect_idle_deadline_without_refreshing_it() {

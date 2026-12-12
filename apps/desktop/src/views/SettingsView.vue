@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import FloatSettings from "../components/FloatSettings.vue";
 import {
   NAlert,
   NButton,
   NCard,
   NEmpty,
+  NIcon,
   NInput,
   NInputNumber,
   NSelect,
@@ -14,6 +15,10 @@ import {
   useMessage,
   type SelectOption,
 } from "naive-ui";
+import {
+  CodeSlashOutline, GitNetworkOutline, LockClosedOutline, NotificationsOutline,
+  OptionsOutline, RefreshCircleOutline, ShieldCheckmarkOutline,
+} from "@vicons/ionicons5";
 import { getVersion } from "@tauri-apps/api/app";
 import ReviewDebugger from "../components/ReviewDebugger.vue";
 import SettingHelp from "../components/SettingHelp.vue";
@@ -46,20 +51,25 @@ const mcpInfo = ref<McpInfo | null>(null);
 const sections = [
   { id: "sec-vault", label: "保险库安全" },
   { id: "sec-alerts", label: "审批提醒与声音" },
-  { id: "sec-mcp", label: "AI 管线（MCP 接入）" },
+  { id: "sec-float", label: "鹈鹕悬浮窗" },
+  { id: "sec-mcp", label: "MCP 接入" },
   { id: "sec-policy", label: "AI 高级策略" },
   { id: "sec-review", label: "AI 智能审查" },
   { id: "sec-rules", label: "命令安全规则" },
   { id: "sec-update", label: "应用更新" },
 ];
 const activeSection = ref("sec-vault");
-let sectionObserver: IntersectionObserver | undefined;
+const settingsLayout = ref<HTMLElement | null>(null);
+let endTarget: HTMLElement | null = null;
 
 /** 点击目录：平滑滚动到对应卡片 */
 function jumpTo(id: string) {
+  const target = document.getElementById(id);
+  if (!target) return;
+  endTarget = target;
   activeSection.value = id;
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  document.getElementById(id)?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+  target.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
 }
 
 // ---------- 审批提醒与声音 ----------
@@ -94,31 +104,6 @@ async function requestPerm() {
   if (status === "granted") message.success("系统通知已授权");
   else if (status === "denied")
     message.warning("授权被拒绝：请到系统设置 → 通知 → ServerDesk 手动允许");
-}
-
-// AI 实时活动悬浮窗：持久化开关（关掉后下次启动不再自动出现）
-const floatEnabled = ref(true);
-let unlistenFloat: UnlistenFn | undefined;
-
-async function loadFloatEnabled() {
-  try {
-    floatEnabled.value = await api.getFloatEnabled();
-  } catch {
-    /* 后端未就绪时保持默认开启 */
-  }
-}
-
-async function toggleFloat(enabled: boolean) {
-  try {
-    await api.setFloatEnabled(enabled);
-    floatEnabled.value = enabled;
-    message.success(
-      enabled ? "悬浮窗已开启（右下角）" : "悬浮窗已关闭；下次启动不再自动出现，可从托盘或这里再打开"
-    );
-  } catch (e) {
-    floatEnabled.value = !enabled; // 失败回滚开关
-    message.error(String(e));
-  }
 }
 
 /** 试听原生系统音：不经过 WebView 音频上下文，验证系统输出通道 */
@@ -429,33 +414,31 @@ onMounted(async () => {
   loadGuard();
   loadReview();
   loadAlertStatus();
-  loadFloatEnabled();
-  // 悬浮窗自己隐藏（✕ / 右键菜单）时，这里的开关要跟着变
-  unlistenFloat = await listen<boolean>("float-enabled", (event) => {
-    floatEnabled.value = event.payload;
-  });
 });
 
-onUnmounted(() => {
-  unlistenFloat?.();
-});
-
-// IntersectionObserver 挂在 DOM 就绪后（卡片 id 存在于模板）
+// 靠近底部的几张卡片可能无法滚到顶端，滚动结束时优先保留用户点击的可见项。
+let stopFollowing: (() => void) | undefined;
 onMounted(() => {
-  sectionObserver = new IntersectionObserver(
-    (entries) => {
-      for (const e of entries) {
-        if (e.isIntersecting) activeSection.value = e.target.id;
-      }
-    },
-    { rootMargin: "-15% 0px -75% 0px" }
-  );
-  for (const s of sections) {
-    const el = document.getElementById(s.id);
-    if (el) sectionObserver.observe(el);
-  }
+  const viewport = settingsLayout.value?.parentElement;
+  if (!viewport) return;
+  const cards = sections.map(({ id }) => document.getElementById(id));
+  let previous = viewport.scrollTop;
+  const followScroll = () => {
+    const top = viewport.getBoundingClientRect().top;
+    if (viewport.scrollTop < previous) endTarget = null;
+    previous = viewport.scrollTop;
+    if (viewport.scrollHeight - viewport.clientHeight - previous <= 1) {
+      activeSection.value = endTarget && endTarget.getBoundingClientRect().top >= top
+        ? endTarget.id : sections[sections.length - 1].id;
+      return;
+    }
+    const current = cards.find(card => card && card.getBoundingClientRect().bottom > top + 32);
+    if (current) activeSection.value = current.id;
+  };
+  viewport.addEventListener("scroll", followScroll, { passive: true });
+  stopFollowing = () => viewport.removeEventListener("scroll", followScroll);
 });
-onUnmounted(() => sectionObserver?.disconnect());
+onUnmounted(() => stopFollowing?.());
 
 async function save() {
   saving.value = true;
@@ -533,12 +516,13 @@ async function copy(text: string, label: string) {
 </script>
 
 <template>
-  <div class="settings-layout">
+  <div ref="settingsLayout" class="settings-layout">
     <nav class="settings-toc" aria-label="设置目录">
       <button
         v-for="s in sections"
         :key="s.id"
         class="toc-item"
+        :aria-controls="s.id"
         :aria-current="activeSection === s.id ? 'location' : undefined"
         @click="jumpTo(s.id)"
       >
@@ -546,7 +530,10 @@ async function copy(text: string, label: string) {
       </button>
     </nav>
     <div class="settings">
-    <n-card id="sec-vault" title="保险库安全设置" size="small">
+    <n-card id="sec-vault" size="small">
+      <template #header>
+        <h2 class="section-title"><n-icon :component="LockClosedOutline" aria-hidden="true" />保险库安全设置</h2>
+      </template>
       <div class="row">
         <div class="label">
           <div class="field-title">
@@ -556,7 +543,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-select v-model:value="autoLockMinutes" :options="lockOptions" style="width: 160px" />
+        <n-select v-model:value="autoLockMinutes" :options="lockOptions" aria-label="空闲自动锁定" style="width: 160px" />
       </div>
       <div class="row">
         <div class="label">
@@ -568,16 +555,14 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-switch v-model:value="keychain" />
+        <n-switch v-model:value="keychain" aria-label="系统钥匙串自动解锁" />
       </div>
       <div class="row">
-        <div class="label">
-          <div>当前状态</div>
-          <div class="desc">
-            <n-tag size="small" :type="status?.unlocked ? 'success' : 'warning'" :bordered="false">
-              {{ status?.unlocked ? "已解锁" : "已锁定" }}
-            </n-tag>
-          </div>
+        <div class="controls">
+          当前状态
+          <n-tag size="small" :type="status?.unlocked ? 'success' : 'warning'" :bordered="false">
+            {{ status?.unlocked ? "已解锁" : "已锁定" }}
+          </n-tag>
         </div>
         <n-button size="small" @click="lockNow">立即锁定</n-button>
       </div>
@@ -588,13 +573,14 @@ async function copy(text: string, label: string) {
 
     <n-card id="sec-alerts" size="small">
       <template #header>
-        <div class="field-title">
+        <h2 class="section-title">
+          <n-icon :component="NotificationsOutline" aria-hidden="true" />
           审批提醒与声音
           <SettingHelp label="审批提醒">
             应用内提示音在窗口内响（未处理每 30 秒重复）；
             系统通知在后台也可达（带系统音效 + 程序坞/任务栏提醒）。
           </SettingHelp>
-        </div>
+        </h2>
       </template>
       <div class="row">
         <div class="label">
@@ -605,12 +591,13 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <div style="display: flex; gap: 8px; align-items: center">
+        <div class="controls">
           <n-tag size="small" :type="audio === 'running' ? 'success' : 'warning'" :bordered="false">
             {{ audio === "running" ? "已启用" : "未启用" }}
           </n-tag>
           <n-select
             v-model:value="chime"
+            aria-label="应用内提示音"
             :options="chimeOptions"
             size="small"
             style="width: 170px"
@@ -639,7 +626,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <div style="display: flex; gap: 8px; align-items: center">
+        <div class="controls">
           <n-tag
             size="small"
             :type="notifyPerm === 'granted' ? 'success' : notifyPerm === 'denied' ? 'error' : notifyPerm === 'prompt' ? 'warning' : 'default'"
@@ -672,18 +659,6 @@ async function copy(text: string, label: string) {
       <div class="row">
         <div class="label">
           <div class="field-title">
-            AI 实时活动悬浮窗
-            <SettingHelp label="AI 实时活动悬浮窗">
-              主窗口最小化或关闭后，悬浮窗继续显示最新活动。点悬浮窗左上角的时钟图标查看近期调用的命令和路径，点红色审批角标进入审批中心。
-              关掉这个开关后悬浮窗隐藏，且下次启动不再自动出现（托盘菜单里也能开关）。
-            </SettingHelp>
-          </div>
-        </div>
-        <n-switch :value="floatEnabled" @update:value="toggleFloat" />
-      </div>
-      <div class="row">
-        <div class="label">
-          <div class="field-title">
             验证提醒通道
             <SettingHelp label="验证提醒通道">
               「试听系统音」直接播放 OS 提示音（不经过 WebView 音频上下文，可用来排除浏览器自动播放策略）；
@@ -698,7 +673,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <div style="display: flex; gap: 8px; align-items: center">
+        <div class="controls">
           <n-button size="small" @click="playSystemSound">试听系统音</n-button>
           <n-button size="small" :loading="testingNotify" @click="testNotification">
             发送测试通知
@@ -715,7 +690,12 @@ async function copy(text: string, label: string) {
       </div>
     </n-card>
 
-    <n-card id="sec-mcp" title="AI 安全管线（MCP 接入）" size="small">
+    <FloatSettings id="sec-float" />
+
+    <n-card id="sec-mcp" size="small">
+      <template #header>
+        <h2 class="section-title"><n-icon :component="GitNetworkOutline" aria-hidden="true" />AI 安全管线（MCP 接入）</h2>
+      </template>
       <n-alert v-if="guard?.loadError" type="error" title="安全配置需要修复">
         {{ guard.loadError }} 保存后需手动开启 MCP。
         <n-button size="small" :loading="savingRules" @click="saveRules('repair')">用当前表单修复完整策略</n-button>
@@ -750,11 +730,12 @@ async function copy(text: string, label: string) {
 
     <n-card id="sec-policy" size="small">
       <template #header>
-        <div style="display: flex; align-items: center; gap: 8px">
+        <h2 class="section-title">
+          <n-icon :component="OptionsOutline" aria-hidden="true" />
           AI 高级策略
           <n-tag v-if="policyDirty" size="tiny" type="warning" :bordered="false">有未保存的改动</n-tag>
           <n-tag v-else-if="readonly" size="tiny" type="success" :bordered="false">只读模式已生效</n-tag>
-        </div>
+        </h2>
       </template>
       <div class="row">
         <div class="label">
@@ -768,7 +749,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-switch v-model:value="readonly" />
+        <n-switch v-model:value="readonly" aria-label="只读模式" />
       </div>
       <div class="row">
         <div class="label">
@@ -779,7 +760,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-input-number v-model:value="ratePerMin" :min="0" :max="600" style="width: 130px">
+        <n-input-number v-model:value="ratePerMin" :min="0" :max="600" :input-props="{ 'aria-label': 'AI 调用速率限制' }" style="width: 150px">
           <template #suffix>次/分</template>
         </n-input-number>
       </div>
@@ -794,6 +775,7 @@ async function copy(text: string, label: string) {
         </div>
         <n-select
           v-model:value="strictGroups"
+          aria-label="严格分组"
           :options="groupOptions"
           multiple
           clearable
@@ -802,24 +784,24 @@ async function copy(text: string, label: string) {
         />
       </div>
       <template #footer>
-        <div style="display: flex; align-items: center; gap: 10px">
-          <n-button type="primary" :loading="savingRules" :disabled="!guard || !!guard.loadError" @click="saveRules('policy')">
-            保存高级策略
-          </n-button>
-        </div>
+        <n-button type="primary" :loading="savingRules" :disabled="!guard || !!guard.loadError" @click="saveRules('policy')">
+          保存高级策略
+        </n-button>
       </template>
     </n-card>
 
     <n-card id="sec-review" size="small">
       <template #header>
-        <div class="field-title">
-          AI 智能审查（实验性）
+        <h2 class="section-title">
+          <n-icon :component="ShieldCheckmarkOutline" aria-hidden="true" />
+          AI 智能审查
+          <n-tag size="small" :bordered="false">实验性</n-tag>
           <SettingHelp label="AI 智能审查">
             启用后，AI 的每条命令在静态规则判定之后，会再交给一个你配置的模型做语义安全审查；
             结论只会让判定更严格。所选服务会收到系统提示词、工具、静态判定和待审命令。
             服务器上下文默认关闭。使用本机模型可将这些信息留在本机。
           </SettingHelp>
-        </div>
+        </h2>
       </template>
       <div class="row">
         <div class="label">
@@ -828,7 +810,7 @@ async function copy(text: string, label: string) {
           <div v-else-if="rv?.keyUnreadable" class="desc" role="alert">无法读取审查 Key，配置文本已隐藏。{{ rv.enabled ? keyFailureMessages[rv.failurePolicy] : "AI 审查已关闭。" }}请解锁保险库或重新配置 Key。</div>
           <div v-else class="desc">当前{{ rv?.enabled ? "已启用" : "已关闭" }}{{ rv && rvEnabled !== rv.enabled ? " · 开关变更待保存" : "" }}</div>
         </div>
-        <n-switch v-model:value="rvEnabled" />
+        <n-switch v-model:value="rvEnabled" aria-label="启用 AI 审查" />
       </div>
       <div class="row">
         <div class="label">
@@ -839,7 +821,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-select :options="presetOptions" style="width: 220px" @update:value="applyPreset" />
+        <n-select :options="presetOptions" aria-label="供应商预设" class="model-field" @update:value="applyPreset" />
       </div>
       <div class="row">
         <div class="label">
@@ -850,7 +832,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-select v-model:value="rvProtocol" :options="protocolOptions" style="width: 340px" />
+        <n-select v-model:value="rvProtocol" :options="protocolOptions" aria-label="协议" class="model-field" />
       </div>
       <div class="row">
         <div class="label">
@@ -864,7 +846,8 @@ async function copy(text: string, label: string) {
         <n-input
           v-model:value="rvBaseUrl"
           :placeholder="rvProtocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.deepseek.com/v1'"
-          style="width: 340px"
+          :input-props="{ 'aria-label': 'BaseUrl' }"
+          class="model-field"
         />
       </div>
       <div class="row">
@@ -884,7 +867,8 @@ async function copy(text: string, label: string) {
           type="password"
           show-password-on="click"
           :placeholder="rvClearKey ? '保存后清除' : 'sk-…'"
-          style="width: 340px"
+          :input-props="{ 'aria-label': 'API Key' }"
+          class="model-field"
         />
       </div>
       <div v-if="rv?.hasKey" class="row">
@@ -907,7 +891,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-input v-model:value="rvModel" placeholder="openbmb/minicpm5-2b:latest" style="width: 340px" />
+        <n-input v-model:value="rvModel" placeholder="openbmb/minicpm5-2b:latest" :input-props="{ 'aria-label': '模型名称' }" class="model-field" />
       </div>
       <div class="row">
         <div class="label">
@@ -918,7 +902,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-input-number v-model:value="rvTimeoutMs" :min="1000" :max="15000" :step="500" style="width: 170px">
+        <n-input-number v-model:value="rvTimeoutMs" :min="1000" :max="15000" :step="500" :input-props="{ 'aria-label': '审查超时' }" style="width: 170px">
           <template #suffix>ms</template>
         </n-input-number>
       </div>
@@ -931,7 +915,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-input-number v-model:value="rvMaxTokens" :min="64" :max="4096" :step="64" style="width: 170px" />
+        <n-input-number v-model:value="rvMaxTokens" :min="64" :max="4096" :step="64" :input-props="{ 'aria-label': '输出 token 预算' }" style="width: 170px" />
       </div>
       <div class="row">
         <div class="label">
@@ -942,7 +926,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-select v-model:value="rvFailurePolicy" :options="failurePolicyOptions" style="width: 220px" />
+        <n-select v-model:value="rvFailurePolicy" :options="failurePolicyOptions" aria-label="审查失败策略" style="width: 220px" />
       </div>
       <div class="row">
         <div class="label">
@@ -953,7 +937,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-select v-model:value="rvDenyMode" :options="denyModeOptions" style="width: 220px" />
+        <n-select v-model:value="rvDenyMode" :options="denyModeOptions" aria-label="AI 拒绝策略" style="width: 220px" />
       </div>
       <div class="row">
         <div class="label">
@@ -964,7 +948,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-switch v-model:value="rvSendCtx" />
+        <n-switch v-model:value="rvSendCtx" aria-label="发送服务器分组和名称" />
       </div>
       <div class="row">
         <div class="label">
@@ -1033,7 +1017,10 @@ async function copy(text: string, label: string) {
       </details>
     </n-card>
 
-    <n-card id="sec-rules" title="命令安全规则（可自定义）" size="small">
+    <n-card id="sec-rules" size="small">
+      <template #header>
+        <h2 class="section-title"><n-icon :component="CodeSlashOutline" aria-hidden="true" />命令安全规则（可自定义）</h2>
+      </template>
       <div class="row" style="margin-bottom: 10px">
         <div class="label">
           <div class="field-title">
@@ -1046,7 +1033,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-select v-model:value="modeValue" :options="modeOptions" style="width: 160px" />
+        <n-select v-model:value="modeValue" :options="modeOptions" aria-label="判定模式" style="width: 160px" />
       </div>
       <div v-if="whitelistMode" class="row" style="margin-bottom: 10px">
         <div class="label">
@@ -1091,7 +1078,10 @@ async function copy(text: string, label: string) {
         </n-button>
       </template>
     </n-card>
-    <n-card id="sec-update" title="应用更新" size="small">
+    <n-card id="sec-update" size="small">
+      <template #header>
+        <h2 class="section-title"><n-icon :component="RefreshCircleOutline" aria-hidden="true" />应用更新</h2>
+      </template>
       <div class="row">
         <div class="label">
           <div class="field-title">
@@ -1117,24 +1107,37 @@ async function copy(text: string, label: string) {
 <style scoped>
 /* 左侧设置目录：sticky 跟随滚动，点击平滑跳转到对应卡片 */
 .settings-layout {
-  display: flex;
-  gap: 18px;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  max-width: 1060px;
+  margin-inline: auto;
 }
-.settings { min-width: 0; max-width: 760px; flex: 1; container-type: inline-size; }
+.settings { container-type: inline-size; }
+.settings > .n-card { scroll-margin-top: 16px; }
 .settings > .n-card + .n-card { margin-top: 16px; }
-.field-title { display: flex; align-items: center; gap: 4px; }
+.section-title, .controls, .field-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.section-title { margin: 0; font-size: 16px; font-weight: 600; }
+.section-title > .n-icon { color: var(--accent); font-size: 19px; }
+.field-title { gap: 4px; }
+.controls { flex-wrap: wrap; gap: 8px; }
 .settings-toc {
   position: sticky;
-  top: 12px;
-  width: 150px;
-  flex-shrink: 0;
+  top: 16px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: 8px;
 }
 .toc-item {
-  padding: 7px 10px;
+  position: relative;
+  padding: 9px 12px;
   border: 0;
   border-radius: var(--radius-control);
   font-size: 13px;
@@ -1149,23 +1152,31 @@ async function copy(text: string, label: string) {
   color: var(--text);
 }
 .toc-item[aria-current="location"] {
-  background: var(--surface);
+  background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
+}
+.toc-item[aria-current="location"]::before {
+  position: absolute;
+  content: "";
+  inset: 6px auto 6px -9px;
+  width: 2px;
+  background: currentColor;
 }
 .row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 10px 0;
+  min-height: 54px;
+  padding: 12px 0;
+  color: var(--emphasis);
 }
 .row + .row {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--line-soft);
 }
-.label > div:first-child {
-  font-weight: 600;
-}
+.label { min-width: 0; overflow-wrap: anywhere; }
+.model-field { width: min(55%, 360px); }
 .desc {
   font-size: 12px;
   color: var(--muted);
@@ -1173,12 +1184,14 @@ async function copy(text: string, label: string) {
   max-width: 480px;
   line-height: 1.6;
 }
-.pre {
-  background: rgba(255, 255, 255, 0.04);
-  border-radius: 6px;
+.desc[role="alert"] { color: var(--danger); }
+.pre, .rules-input {
+  background: var(--canvas);
+  border-radius: var(--radius-control);
+  font: 12px/1.65 var(--mono);
   padding: 10px 12px;
-  font-size: 12px;
-  line-height: 1.6;
+}
+.pre {
   white-space: pre-wrap;
   word-break: break-all;
   margin: 8px 0;
@@ -1197,32 +1210,22 @@ async function copy(text: string, label: string) {
 }
 .rules-input {
   width: 100%;
-  background: rgba(255, 255, 255, 0.04);
   color: inherit;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 6px;
-  padding: 10px;
-  font-size: 12px;
-  line-height: 1.7;
-  font-family: ui-monospace, Menlo, monospace;
+  border: 1px solid var(--line);
 }
+.rules-input:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent-soft); }
 .resize-none { resize: none; }
 .test-result {
   margin-top: 4px;
+  background: var(--canvas);
   font-size: 12px;
   line-height: 1.6;
   padding: 8px 10px;
   border-radius: 6px;
   word-break: break-all;
 }
-.test-result.ok {
-  color: #63e2b7;
-  background: rgba(99, 226, 183, 0.08);
-}
-.test-result.bad {
-  color: #e88080;
-  background: rgba(232, 128, 128, 0.08);
-}
+.test-result.ok { color: var(--success); }
+.test-result.bad { color: var(--danger); }
 .rv-recent { margin-top: 16px; }
 .rv-recent summary {
   cursor: pointer;
@@ -1236,7 +1239,7 @@ async function copy(text: string, label: string) {
   display: grid;
   gap: 4px;
   padding: 9px 0;
-  border-bottom: 1px dashed rgba(255, 255, 255, 0.1);
+  border-bottom: 1px solid var(--line-soft);
   font-size: 12px;
   overflow-wrap: anywhere;
 }
@@ -1246,25 +1249,20 @@ async function copy(text: string, label: string) {
   flex-wrap: wrap;
   gap: 6px 10px;
 }
-.rv-tool {
-  font-family: ui-monospace, Menlo, monospace;
-  opacity: 0.7;
-}
-.rv-reason {
-  opacity: 0.85;
-}
+.rv-tool { font-family: var(--mono); color: var(--muted); }
+.rv-reason { color: var(--emphasis); }
 .rv-save-hint {
   margin-inline-start: 8px;
 }
-@container (max-width: 500px) {
+@container (max-width: 550px) {
   .row { flex-wrap: wrap; gap: 8px 14px; }
   .row > :last-child { max-width: 100%; }
   .rules-grid { grid-template-columns: 1fr; }
 }
-@media (max-width: 900px) {
-  .settings-layout { flex-direction: column; gap: 12px; }
-  .settings { width: 100%; }
-  .settings-toc { position: static; flex-direction: row; width: 100%; overflow-x: auto; }
+@media (max-width: 760px) {
+  .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .settings-toc { position: static; flex-direction: row; overflow-x: auto; padding: 0; border: 0; }
   .toc-item { flex-shrink: 0; }
+  .toc-item[aria-current="location"]::before { display: none; }
 }
 </style>

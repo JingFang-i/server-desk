@@ -1,0 +1,44 @@
+name: 桌面应用回归
+on:
+  pull_request:
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'Cargo.*'
+      - '.github/workflows/desktop-checks.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: 检查前端类型与生产构建
+        working-directory: apps/desktop
+        run: |
+          pnpm install --frozen-lockfile
+          python3 scripts/check_vue_imports.py
+          pnpm build
+      - name: 模拟双窗口事件与延迟回执
+        working-directory: apps/desktop
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.59.1
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install chromium
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node scripts/check_desktop_ui.mjs
+      - name: 检查工作区与受管文件传输
+        run: |
+          cargo build --locked -p serverdesk-mcp
+          TAURI_ENV_TARGET_DIR_BASE=debug node apps/desktop/scripts/stage-sidecar.mjs
+          cargo check --locked --workspace
+          cargo test --locked --workspace

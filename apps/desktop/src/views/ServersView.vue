@@ -25,27 +25,37 @@ import {
   type FormInst,
   type FormRules,
 } from "naive-ui";
-import { AddOutline, AlertCircleOutline, LayersOutline, PulseOutline, CheckmarkOutline, CopyOutline, FolderOpenOutline, RefreshOutline, ReorderThreeOutline, SearchOutline, ServerOutline } from "@vicons/ionicons5";
+import {
+  AddOutline, CheckmarkOutline, ChevronDownOutline, ChevronForwardOutline,
+  ContractOutline, CopyOutline, CreateOutline, ExpandOutline, FlashOutline, FolderOpenOutline,
+  KeyOutline, LayersOutline, PersonOutline, PulseOutline, RefreshOutline, ReorderThreeOutline,
+  SearchOutline, ShieldCheckmarkOutline, SwapVerticalOutline, TerminalOutline,
+} from "@vicons/ionicons5";
+import { baseName, useServerTasks } from "../composables/useServerTasks";
+import TransferProgress from "../components/TransferProgress.vue";
+import { callOutcome } from "../api/callOutcome";
+import ServerRack from "../components/ServerRack.vue";
 import { api, type AuthMethod, type LayoutItem, type SaveServerInput, type ServerConfig } from "../api";
-import { open, save as save$ } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import { matchesServer, useServersStore } from "../stores/servers";
+import { startDesktopTask } from "../stores/activity";
 
 const store = useServersStore();
 const message = useMessage();
 const dialog = useDialog();
 
 
-const props = defineProps<{ focusRequest?: { id: string } | null }>();
+const props = defineProps<{ focusRequest?: { id: string } | { connected: true } | null }>();
 const emit = defineEmits<{ focusHandled: [] }>();
 const detailTitle = ref<HTMLElement | null>(null);
 
 const actionOptions = computed<DropdownOption[]>(() => {
   const connected = selectedConnState.value === "connected";
   return [
-    { label: "SSH 测试", key: "test" },
     ...(connected
-      ? [{ label: "断开连接", key: "disconnect", disabled: selectedServer.value ? disconnectingIds.has(selectedServer.value.id) : false }]
+      ? [{ label: "SSH 测试", key: "test" }, { label: "断开连接", key: "disconnect", disabled: selectedServer.value ? disconnectingIds.has(selectedServer.value.id) : false }]
       : [{ label: "执行命令", key: "exec" }, { label: "文件传输", key: "files" }]),
+    { type: "divider", key: "order" },
     { label: "组内上移", key: "move-up", disabled: !canMove(-1) },
     { label: "组内下移", key: "move-down", disabled: !canMove(1) },
     { label: "重置指纹", key: "reset" },
@@ -137,21 +147,25 @@ function onVisibleRefresh() {
 }
 
 const keyword = ref("");
-const statusFilter = ref<"all" | "connected" | "error">("all");
+const statusFilter = ref<"all" | ConnState>("all");
 const DEFAULT_GROUP = "默认分组";
 const UNGROUPED_KEY = "g:";
 const filtering = computed(() => Boolean(keyword.value.trim() || statusFilter.value !== "all"));
-const connectedCount = computed(() => store.servers.filter(({ id }) => connState(id) === "connected").length);
-const failedCount = computed(() => store.servers.filter(({ id }) => connState(id) === "error").length);
+const firstServer = computed(() => !store.servers.length && !store.loading && !store.loadError && !filtering.value);
 const filteredServers = computed(() => store.servers.filter((server) =>
   (statusFilter.value === "all" || connState(server.id) === statusFilter.value) && matchesServer(server, keyword.value)
 ));
 
-const statusOptions = computed(() => [
-  { key: "all", label: "全部服务器", count: store.servers.length, icon: LayersOutline },
-  { key: "connected", label: "已连接", count: connectedCount.value, icon: PulseOutline },
-  { key: "error", label: "连接失败", count: failedCount.value, icon: AlertCircleOutline },
-] as const);
+const statusOptions = computed(() => {
+  const counts = { connected: 0, disconnected: 0, error: 0, connecting: 0 };
+  for (const server of store.servers) counts[connState(server.id)]++;
+  return [
+    { key: "all", label: "全部服务器", count: store.servers.length },
+    { key: "connected", label: connLabels.connected, count: counts.connected },
+    { key: "disconnected", label: connLabels.disconnected, count: counts.disconnected },
+    { key: "error", label: connLabels.error, count: counts.error },
+  ] as const;
+});
 
 function clearFilters() {
   statusFilter.value = "all";
@@ -190,7 +204,8 @@ const treeData = computed<TreeOption[]>(() => {
     const children = groups.get(g)!;
     nodes.push({
       key: `g:${g}`,
-      label: `${g}（${children.length}）`,
+      label: g,
+      suffix: () => h("span", { class: "group-count" }, children.length),
       prefix: () =>
         h(NIcon, { size: 15, color: "var(--muted)" }, { default: () => h(FolderOpenOutline) }),
       isGroupNode: true,
@@ -201,7 +216,8 @@ const treeData = computed<TreeOption[]>(() => {
   if (ungrouped.length || (!filtering.value && groups.size > 0)) {
     nodes.push({
       key: UNGROUPED_KEY,
-      label: `${DEFAULT_GROUP}（${ungrouped.length}）`,
+      label: DEFAULT_GROUP,
+      suffix: () => h("span", { class: "group-count" }, ungrouped.length),
       prefix: () =>
         h(NIcon, { size: 15, color: "var(--muted)" }, { default: () => h(FolderOpenOutline) }),
       isGroupNode: true,
@@ -216,8 +232,10 @@ function serverNode(s: ServerConfig): TreeOption {
   return {
     key: s.id,
     label: s.name,
-    prefix: () => h("span", { class: `srv-dot s-${connState(s.id)}`, "aria-hidden": "true" }),
     suffix: () => [
+      h("span", { class: `tree-status s-${connState(s.id)}` }, [
+        h("span", connLabels[connState(s.id)]),
+      ]),
       // 一键复制服务器名称。pointerdown 必须 stop：行的 onPointerdown 会
       // setPointerCapture 到行元素，点击会被重定向到行上，按钮收不到 click
       h(
@@ -235,13 +253,21 @@ function serverNode(s: ServerConfig): TreeOption {
         },
         h(NIcon, { size: 13 }, { default: () => h(CopyOutline) })
       ),
-      h("span", { class: "tree-status" }, connLabels[connState(s.id)]),
       canReorder.value && h(NIcon, { size: 16, class: "tree-grip", title: "拖动排序或换组", "aria-hidden": "true" },
         { default: () => h(ReorderThreeOutline) }),
     ],
     isServerNode: true,
     server: s,
   };
+}
+
+function renderNodeLabel({ option }: { option: TreeOption }) {
+  const { server } = option as NodeExt;
+  if (!server) return h("span", { title: String(option.label) }, String(option.label));
+  return h("span", { class: "tree-identity", title: `${server.name}  ${server.host}:${server.port}` }, [
+    h("span", server.name),
+    h("span", { class: "tree-address" }, `${server.host}:${server.port}`),
+  ]);
 }
 
 /** key → 节点附加信息（选中后取详情用） */
@@ -266,6 +292,10 @@ const nodeInfo = computed(() => {
 });
 
 const selectedKey = ref<string | null>(null);
+const detailPane = ref<HTMLElement | null>(null);
+watch(selectedKey, () => {
+  if (detailPane.value) detailPane.value.scrollTop = 0;
+}, { flush: "post" });
 const selectedKeys = computed<string[]>(() =>
   selectedKey.value ? [selectedKey.value] : []
 );
@@ -285,6 +315,7 @@ function onSelect(keys: string[]) {
 }
 
 const expandedKeys = ref<string[]>([]);
+const allExpanded = computed(() => treeData.value.every(node => expandedKeys.value.includes(String(node.key))));
 const collapsedGroups = new Set<string>();
 function updateExpanded(keys: Array<string | number>) {
   expandedKeys.value = keys.map(String);
@@ -309,20 +340,30 @@ watch(
   { immediate: true }
 );
 
-watch(() => props.focusRequest, async (request) => {
-  if (!request) return;
-  emit("focusHandled");
-  keyword.value = "";
-  statusFilter.value = "all";
-  const server = store.servers.find(({ id }) => id === request.id);
-  if (!server) return;
+// 全局搜索和保存后同时定位到树行与详情，包括原来折叠的分组。
+async function revealServer(server: ServerConfig) {
   const group = normGroup(server.group);
   const key = group ? `g:${group}` : UNGROUPED_KEY;
   collapsedGroups.delete(key);
-  selectedKey.value = request.id;
-  await nextTick();
+  selectedKey.value = server.id;
   if (!expandedKeys.value.includes(key)) expandedKeys.value.push(key);
-  detailTitle.value?.focus();
+  await nextTick();
+  treeScroll.value?.querySelector(".n-tree-node--selected")?.scrollIntoView({ block: "nearest" });
+  detailTitle.value?.focus({ preventScroll: true });
+}
+
+watch(() => props.focusRequest, (request) => {
+  if (!request) return;
+  emit("focusHandled");
+  clearFilters();
+  if ("connected" in request) {
+    statusFilter.value = "connected";
+    void refreshConnStatus();
+    return;
+  }
+  const server = store.servers.find(({ id }) => id === request.id);
+  if (server) void revealServer(server);
+  else message.info("这台服务器已不在当前资产列表中");
 }, { immediate: true, flush: "post" });
 
 const groupOptions = computed(() => store.groups.map((g) => ({ label: g, value: g })));
@@ -366,6 +407,7 @@ function treeNodeProps({ option }: { option: TreeOption }) {
   return {
     "data-layout-key": key,
     class: [
+      isServer ? "tree-server" : "tree-group",
       isServer && canReorder.value && "tree-draggable",
       draggingId.value === key && "tree-dragging",
       position && `tree-drop-${position}`,
@@ -563,20 +605,38 @@ async function submitRename() {
 }
 
 // ---------- 连接 / 测试 / 执行 ----------
+// 连续切换同一台机器的连接状态时，移除上次的成功提示，避免遮挡筛选栏。
+const connectionNotices = new Map<string, ReturnType<typeof message.info>>();
+function notifyConnection(id: string, text: string, type: "success" | "info") {
+  const notice = message[type](text, {
+    onAfterLeave: () => {
+      if (connectionNotices.get(id) === notice) connectionNotices.delete(id);
+    },
+  });
+  connectionNotices.set(id, notice);
+}
+
 async function connectRow(row: ServerConfig) {
   if (connectingIds.has(row.id)) return;
+  connectionNotices.get(row.id)?.destroy();
+  // 状态即将改变，保留正在操作的服务器，避免详情自动跳到下一台。
+  statusFilter.value = "all";
   connectingIds.add(row.id);
+  const finish = startDesktopTask(row, "ssh_connect");
   try {
-    await api.sshConnect(row.id);
+    await api.sshConnect(row.id, finish.id);
+    finish("success");
     connectFailures.delete(row.id);
     markConn(row.id, "connected");
     justConnected.value = row.id;
-    message.success(`「${row.name}」已连接`);
+    notifyConnection(row.id, `「${row.name}」已连接`, "success");
   } catch (e) {
     const error = String(e);
     if (error.includes("连接已取消")) {
+      finish("cancelled");
       message.info(`「${row.name}」已取消连接`);
     } else {
+      finish("failed");
       connectFailures.set(row.id, error);
       markConn(row.id, "error");
       message.error(`「${row.name}」连接失败`);
@@ -589,13 +649,18 @@ async function connectRow(row: ServerConfig) {
 
 async function disconnectRow(row: ServerConfig) {
   if (disconnectingIds.has(row.id)) return;
+  connectionNotices.get(row.id)?.destroy();
+  statusFilter.value = "all";
   disconnectingIds.add(row.id);
+  const finish = startDesktopTask(row, "ssh_disconnect");
   try {
-    await api.sshDisconnect(row.id);
+    await api.sshDisconnect(row.id, finish.id);
+    finish("success");
     connectFailures.delete(row.id);
     markConn(row.id, "disconnected");
-    message.info(`「${row.name}」已断开连接`);
+    notifyConnection(row.id, `「${row.name}」已断开连接`, "info");
   } catch (e) {
+    finish("failed");
     message.error(String(e));
   } finally {
     disconnectingIds.delete(row.id);
@@ -614,9 +679,12 @@ async function cancelConnect(row: ServerConfig) {
 }
 
 async function testRow(row: ServerConfig) {
+  if (statusFilter.value !== "connected") statusFilter.value = "all";
   message.loading(`正在测试「${row.name}」的 SSH 认证…`, { duration: 1500 });
+  const finish = startDesktopTask(row, "ssh_test");
   try {
-    const r = await api.sshTest(row.id);
+    const r = await api.sshTest(row.id, finish.id);
+    finish(r.ok ? "success" : "failed");
     if (r.ok) {
       connectFailures.delete(row.id);
       message.success(`「${row.name}」${r.message}`);
@@ -625,6 +693,7 @@ async function testRow(row: ServerConfig) {
       message.error(`「${row.name}」SSH 测试失败`);
     }
   } catch (e) {
+    finish("failed");
     connectFailures.set(row.id, String(e));
     message.error(`「${row.name}」SSH 测试失败`);
   } finally {
@@ -661,37 +730,16 @@ function confirmResetHostkey(row: ServerConfig) {
   });
 }
 
-// 执行命令弹窗
-const execModal = ref(false);
-const execTarget = ref<ServerConfig | null>(null);
-const execCommand = ref("uptime");
-const execRunning = ref(false);
-const execOutput = ref<{ stdout: string; stderr: string; exitCode: number | null; truncated: boolean; timedOut?: boolean } | null>(null);
-
-function openExec(row: ServerConfig) {
-  execTarget.value = row;
-  execOutput.value = null;
-  execCommand.value = "uptime";
-  execModal.value = true;
-}
-
-async function runExec() {
-  if (execRunning.value || !execTarget.value || !execCommand.value.trim()) return;
-  execRunning.value = true;
-  execOutput.value = null;
-  try {
-    execOutput.value = await api.sshExec(execTarget.value.id, execCommand.value, 60);
-  } catch (e) {
-    message.error(String(e));
-  } finally {
-    execRunning.value = false;
-    refreshConnStatus();
-  }
-}
+const {
+  execModal, execTarget, execCommand, execRunning, execOutput, openExec, runExec,
+  filesModal, filesTarget, uploadRemoteDir, downloadRemotePath, uploading, downloading,
+  transfers, picking, openFiles, doUpload, doDownload,
+} = useServerTasks(refreshConnStatus);
 
 // ---------- 新增 / 编辑表单 ----------
 const showModal = ref(false);
 const editingId = ref<string | null>(null);
+const editStamp = ref<string | null>(null);
 const formRef = ref<FormInst | null>(null);
 const saving = ref(false);
 const testingForm = ref(false);
@@ -726,6 +774,27 @@ const emptyModel = (): FormModel => ({
   allowAi: true,
 });
 const model = reactive<FormModel>(emptyModel());
+const replaceAuth = ref(false);
+const savedServer = computed(() => store.servers.find(s => s.id === editingId.value));
+const sameTarget = computed(() => {
+  const row = savedServer.value;
+  return row && model.host.trim() === row.host && model.port === row.port && model.username.trim() === row.username;
+});
+const keepAuth = computed(() => !!editingId.value && !replaceAuth.value && sameTarget.value);
+let editVersion = 0;
+function clearSecret() {
+  editVersion++;
+  model.password = model.privateKey = "";
+  model.passphrase = null;
+}
+watch(showModal, open => { if (!open) clearSecret(); }, { flush: "sync" });
+watch(keepAuth, keep => {
+  if (keep && savedServer.value) {
+    clearSecret();
+    model.authType = savedServer.value.authType;
+  }
+});
+onBeforeUnmount(clearSecret);
 
 const rules: FormRules = {
   name: { required: true, message: "请输入名称", trigger: "blur" },
@@ -737,6 +806,7 @@ const rules: FormRules = {
 function openCreate(group: string | null = null) {
   Object.assign(model, emptyModel(), { group: group ?? null });
   editingId.value = null;
+  editStamp.value = null;
   showModal.value = true;
 }
 
@@ -746,16 +816,15 @@ function openEdit(row: ServerConfig) {
     host: row.host,
     port: row.port,
     username: row.username,
-    authType: row.auth.type,
-    password: row.auth.type === "password" ? row.auth.password : "",
-    privateKey: row.auth.type === "key" ? row.auth.privateKey : "",
-    passphrase: row.auth.type === "key" ? row.auth.passphrase : null,
+    authType: row.authType,
     group: row.group,
     tags: [...row.tags],
     notes: row.notes,
     allowAi: row.allowAi,
   });
   editingId.value = row.id;
+  editStamp.value = row.updatedAt;
+  replaceAuth.value = false;
   showModal.value = true;
 }
 
@@ -776,7 +845,8 @@ function buildInput(): SaveServerInput {
     host: model.host.trim(),
     port: model.port,
     username: model.username.trim(),
-    auth: buildAuth(),
+    auth: keepAuth.value ? null : buildAuth(),
+    expectedUpdatedAt: editStamp.value,
     group: model.group,
     tags: model.tags,
     notes: model.notes,
@@ -791,11 +861,11 @@ async function submit() {
   } catch {
     return;
   }
-  if (model.authType === "password" && !model.password) {
+  if (!keepAuth.value && model.authType === "password" && !model.password) {
     message.error("密码不能为空");
     return;
   }
-  if (model.authType === "key" && !model.privateKey.trim()) {
+  if (!keepAuth.value && model.authType === "key" && !model.privateKey.trim()) {
     message.error("私钥内容不能为空");
     return;
   }
@@ -804,8 +874,8 @@ async function submit() {
     const saved = await store.save(buildInput());
     message.success(editingId.value ? "服务器已更新" : "服务器已添加");
     showModal.value = false;
-    // 新增后直接选中新服务器，详情面板立即可见
-    selectedKey.value = saved.id;
+    if (!filteredServers.value.some(({ id }) => id === saved.id)) clearFilters();
+    await revealServer(saved);
   } catch (e) {
     message.error(String(e));
   } finally {
@@ -825,10 +895,6 @@ async function removeRow(row: ServerConfig) {
   }
 }
 
-function baseName(path: string, fallback: string): string {
-  return path.split(/[\\/]/).filter(Boolean).pop() ?? fallback;
-}
-
 async function testForm() {
   if (testingForm.value) return;
   const host = model.host.trim();
@@ -841,17 +907,17 @@ async function testForm() {
     message.warning("请先填写用户名");
     return;
   }
-  if (model.authType === "password" && !model.password) {
+  if (!keepAuth.value && model.authType === "password" && !model.password) {
     message.warning("请先填写登录密码");
     return;
   }
-  if (model.authType === "key" && !model.privateKey.trim()) {
+  if (!keepAuth.value && model.authType === "key" && !model.privateKey.trim()) {
     message.warning("请先填写或导入私钥内容");
     return;
   }
   testingForm.value = true;
   try {
-    const r = await api.testSshParams({
+    const r = keepAuth.value && editingId.value ? await api.sshTest(editingId.value) : await api.testSshParams({
       host,
       port: model.port,
       username,
@@ -869,6 +935,7 @@ async function testForm() {
 // 从文件导入私钥（~/.ssh/id_ed25519、id_rsa、*.pem 等）
 const importingKey = ref(false);
 async function pickKeyFile() {
+  const version = editVersion;
   importingKey.value = true;
   try {
     const path = await open({
@@ -878,6 +945,7 @@ async function pickKeyFile() {
     });
     if (typeof path !== "string") return;
     const content = await api.readKeyFile(path);
+    if (version !== editVersion || !showModal.value || keepAuth.value) return;
     model.privateKey = content;
     message.success(
       `已导入私钥：${baseName(path, path)}（如有口令请在下方填写）`
@@ -889,67 +957,6 @@ async function pickKeyFile() {
   }
 }
 
-// ---------- 文件传输（SFTP） ----------
-const filesModal = ref(false);
-const filesTarget = ref<ServerConfig | null>(null);
-const uploadRemoteDir = ref("/root/");
-const uploading = ref(false);
-const downloadRemotePath = ref("");
-const downloading = ref(false);
-
-function openFiles(row: ServerConfig) {
-  filesTarget.value = row;
-  uploadRemoteDir.value = "/root/";
-  downloadRemotePath.value = "";
-  filesModal.value = true;
-}
-
-function joinRemotePath(dir: string, filename: string): string {
-  const d = dir.trim();
-  const sep = d.endsWith("/") ? "" : "/";
-  return `${d}${sep}${filename}`;
-}
-
-async function doUpload() {
-  if (!filesTarget.value) return;
-  const picked = await open({ title: "选择要上传的本地文件", multiple: false });
-  if (typeof picked !== "string") return;
-  const filename = baseName(picked, "file");
-  const remote = joinRemotePath(uploadRemoteDir.value, filename);
-  uploading.value = true;
-  try {
-    const bytes = await api.sftpUpload(filesTarget.value.id, picked, remote);
-    message.success(`已上传 ${filename} → ${remote}（${bytes} 字节）`);
-  } catch (e) {
-    message.error(String(e));
-  } finally {
-    uploading.value = false;
-  }
-}
-
-async function doDownload() {
-  if (!filesTarget.value || !downloadRemotePath.value.trim()) {
-    message.error("请输入要下载的远程文件路径");
-    return;
-  }
-  const remote = downloadRemotePath.value.trim();
-  const suggested = baseName(remote, "download");
-  const save = await save$({
-    title: "选择保存位置",
-    defaultPath: suggested,
-  });
-  if (typeof save !== "string") return;
-  downloading.value = true;
-  try {
-    const bytes = await api.sftpDownload(filesTarget.value.id, remote, save);
-    message.success(`已下载 ${remote} → ${save}（${bytes} 字节）`);
-  } catch (e) {
-    message.error(String(e));
-  } finally {
-    downloading.value = false;
-  }
-}
-
 // ---------- 详情面板辅助 ----------
 function fmtTs(ts: string | null): string {
   if (!ts) return "—";
@@ -957,10 +964,7 @@ function fmtTs(ts: string | null): string {
   return isNaN(+d) ? ts : d.toLocaleString("zh-CN", { hour12: false });
 }
 
-const authLabel = (s: ServerConfig) =>
-  s.auth.type === "password"
-    ? "密码"
-    : `SSH 私钥${s.auth.passphrase ? "（带口令）" : ""}`;
+const authLabel = (s: ServerConfig) => s.authType === "password" ? "密码" : "SSH 私钥";
 
 const selectedConnState = computed(() => selectedServer.value ? connState(selectedServer.value.id) : "disconnected");
 watch(canReorder, (allowed) => { if (!allowed) cancelDrag(); });
@@ -987,21 +991,22 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page server-page">
-    <div class="toolbar server-toolbar">
+    <div v-if="!firstServer" class="toolbar server-toolbar">
       <div class="status-filters" role="group" aria-label="按连接状态筛选">
         <button v-for="option in statusOptions" :key="option.key" type="button"
           class="status-filter" :class="'filter-' + option.key" :aria-pressed="statusFilter === option.key"
           @click="statusFilter = option.key">
-          <n-icon :component="option.icon" size="17" />
+          <n-icon v-if="option.key === 'all'" :component="LayersOutline" size="16" />
+          <span v-else class="srv-dot" :class="`s-${option.key}`" aria-hidden="true" />
           <span>{{ option.label }}</span><strong>{{ option.count }}</strong>
         </button>
       </div>
       <div class="toolbar-spacer" />
-      <n-button secondary :loading="store.loading" :disabled="savingLayout" @click="store.load()">
+      <n-button :loading="store.loading" :disabled="savingLayout" @click="store.load()">
         <template #icon><n-icon :component="RefreshOutline" /></template>
         刷新
       </n-button>
-      <n-button type="primary" @click="openCreate()">
+      <n-button type="primary" strong @click="openCreate()">
         <template #icon><n-icon :component="AddOutline" /></template>新增服务器
       </n-button>
     </div>
@@ -1010,13 +1015,19 @@ onBeforeUnmount(() => {
       {{ store.loadError }}
     </n-alert>
 
-    <div class="servers-layout">
-      <aside class="tree-pane" aria-label="服务器分组">
-        <div class="tree-heading"><h2>分组与服务器</h2><span>{{ filteredServers.length }} 台</span></div>
-        <n-input v-model:value="keyword" size="small" placeholder="搜索名称、地址或标签" clearable
-          :input-props="{ 'aria-label': '筛选服务器' }">
-          <template #prefix><n-icon :component="SearchOutline" /></template>
-        </n-input>
+    <div class="servers-layout" :class="{ 'initial-layout': firstServer }">
+      <aside v-if="!firstServer" class="tree-pane" aria-label="服务器分组">
+        <div class="tree-tools">
+          <n-input v-model:value="keyword" placeholder="名称、地址或标签" clearable
+            :input-props="{ 'aria-label': '筛选服务器' }">
+            <template #prefix><n-icon :component="SearchOutline" /></template>
+          </n-input>
+          <n-button quaternary :disabled="!treeData.length"
+            :aria-label="allExpanded ? '折叠全部分组' : '展开全部分组'" :title="allExpanded ? '折叠全部分组' : '展开全部分组'"
+            @click="updateExpanded(allExpanded ? [] : treeData.map(node => String(node.key)))">
+            <template #icon><n-icon :component="allExpanded ? ContractOutline : ExpandOutline" /></template>
+          </n-button>
+        </div>
         <div v-if="filtering" class="tree-filter">
           <span>匹配 {{ filteredServers.length }} 台</span>
           <button type="button" @click="clearFilters">清除筛选</button>
@@ -1024,142 +1035,169 @@ onBeforeUnmount(() => {
         <div ref="treeScroll" class="tree-scroll" :class="{ 'tree-scroll-dragging': draggingId }"
           @pointermove="moveDrag" @pointerup="endDrag" @pointercancel="cancelDrag"
           @lostpointercapture.self="cancelDrag" @scroll="closeServerMenu">
-          <n-tree v-if="treeData.length" block-line :node-props="treeNodeProps"
+          <n-tree v-if="treeData.length" block-line :indent="10" :node-props="treeNodeProps" :render-label="renderNodeLabel"
             :data="treeData" :selected-keys="selectedKeys" :expanded-keys="expandedKeys"
             @update:selected-keys="onSelect" @update:expanded-keys="updateExpanded" />
           <n-empty v-else size="small" class="tree-empty"
             :description="store.loading ? '正在加载服务器…' : store.loadError ? '请刷新重试' : filtering ? '没有匹配的服务器' : '还没有服务器'" />
         </div>
         <n-dropdown trigger="manual" placement="bottom-start" role="menu" aria-label="服务器右键菜单"
-          :show="serverMenu !== null" :x="serverMenu?.x" :y="serverMenu?.y" :options="serverMenuOptions"
+          :show="serverMenu !== null" :x="serverMenu?.x ?? 0" :y="serverMenu?.y ?? 0" :options="serverMenuOptions"
           :node-props="() => ({ role: 'menuitem' })"
           @clickoutside="closeServerMenu" @update:show="closeServerMenu" @select="onServerMenuSelect" />
         <div v-if="savingLayout" class="tree-foot" role="status">正在保存排序…</div>
       </aside>
 
-      <section class="detail-pane" aria-label="服务器详情">
-        <n-card v-if="selectedServer" size="small" class="detail-card">
-          <div class="asset-header">
-          <div class="detail-identity">
-            <div class="server-glyph"><n-icon :component="ServerOutline" size="23" /></div>
+      <section ref="detailPane" class="detail-pane" aria-label="服务器详情">
+        <article v-if="selectedServer" class="detail-card">
+          <header class="asset-header">
+            <ServerRack class="asset-rack" :state="selectedConnState" />
             <div class="detail-heading">
               <div class="detail-name-row">
                 <h2 ref="detailTitle" tabindex="-1" class="detail-name">{{ selectedServer.name }}</h2>
-                <n-button
-                  quaternary size="tiny" class="copy-name-btn"
+                <n-button quaternary size="tiny" class="copy-btn"
                   :title="copiedField === 'name' ? '已复制' : '复制服务器名称'"
                   :aria-label="`复制服务器名称 ${selectedServer.name}`"
-                  @click="copyServerField(selectedServer, 'name')"
-                >
-                  <n-icon :component="copiedField === 'name' ? CheckmarkOutline : CopyOutline" size="14" />
+                  @click="copyServerField(selectedServer, 'name')">
+                  <n-icon :component="copiedField === 'name' ? CheckmarkOutline : CopyOutline" size="15" />
+                </n-button>
+                <span class="inline-status" :class="`s-${selectedConnState}`" role="status">
+                  <span class="srv-dot" :class="{ 'connection-flash': justConnected === selectedServer.id }"
+                    aria-hidden="true" @animationend="justConnected = null" />
+                  {{ connLabels[selectedConnState] }}
+                </span>
+              </div>
+              <div class="addr-wrap">
+                <code>{{ selectedServer.host }}:{{ selectedServer.port }}</code>
+                <n-button quaternary size="tiny" class="copy-btn"
+                  :title="copiedField === 'host' ? '已复制' : '复制 IP 地址'"
+                  :aria-label="`复制 IP 地址 ${selectedServer.host}`"
+                  @click="copyServerField(selectedServer, 'host')">
+                  <n-icon :component="copiedField === 'host' ? CheckmarkOutline : CopyOutline" size="14" />
                 </n-button>
               </div>
-              <div class="detail-sub">
-                <span class="addr-wrap">
-                  <code>{{ selectedServer.host }}:{{ selectedServer.port }}</code>
-                  <n-button
-                    quaternary size="tiny" class="copy-name-btn"
-                    :title="copiedField === 'host' ? '已复制' : '复制 IP 地址'"
-                    :aria-label="`复制 IP 地址 ${selectedServer.host}`"
-                    @click="copyServerField(selectedServer, 'host')"
-                  >
-                    <n-icon :component="copiedField === 'host' ? CheckmarkOutline : CopyOutline" size="13" />
-                  </n-button>
-                </span>
-                <span>{{ selectedServer.username }}</span>
-              </div>
             </div>
-            <n-tag size="small" :type="selectedConnState === 'connected' ? 'success' : selectedConnState === 'error' ? 'error' : 'default'" :bordered="false">
-              <span class="inline-status">
-                <span class="srv-dot" :class="[`s-${selectedConnState}`, { 'connection-flash': justConnected === selectedServer.id }]"
-                  aria-hidden="true" @animationend="justConnected = null" />
-                {{ connLabels[selectedConnState] }}
-              </span>
-            </n-tag>
+            <div class="detail-actions">
+              <n-button v-if="selectedConnState === 'connecting'" @click="cancelConnect(selectedServer)">取消连接</n-button>
+              <template v-else-if="selectedConnState === 'connected'">
+                <n-button type="primary" strong @click="openExec(selectedServer)">
+                  <template #icon><n-icon :component="TerminalOutline" /></template>执行命令
+                </n-button>
+                <n-button @click="openFiles(selectedServer)">
+                  <template #icon><n-icon :component="SwapVerticalOutline" /></template>文件传输
+                </n-button>
+              </template>
+              <template v-else>
+                <n-button type="primary" strong @click="connectRow(selectedServer)">
+                  <template #icon><n-icon :component="FlashOutline" /></template>
+                  {{ selectedConnState === "error" ? "重试连接" : "连接" }}
+                </n-button>
+                <n-button @click="testRow(selectedServer)">
+                  <template #icon><n-icon :component="PulseOutline" /></template>SSH 测试
+                </n-button>
+              </template>
+              <n-dropdown :options="actionOptions" trigger="click" @select="(key: string) => handleAction(key, selectedServer!)">
+                <n-button icon-placement="right">
+                  更多<template #icon><n-icon :component="ChevronDownOutline" size="14" /></template>
+                </n-button>
+              </n-dropdown>
+            </div>
+          </header>
+          <div class="asset-info">
+            <n-alert v-if="selectedConnState === 'error'" class="connection-error" type="error" title="连接失败">
+              {{ connectFailures.get(selectedServer.id) }}
+            </n-alert>
+            <div class="detail-section-heading">
+              <h3>资产信息</h3>
+              <n-button size="small" quaternary type="primary" @click="openEdit(selectedServer)">
+                <template #icon><n-icon :component="CreateOutline" /></template>编辑服务器
+              </n-button>
+            </div>
+            <dl class="detail-facts">
+              <div>
+                <dt><n-icon :component="PersonOutline" />登录用户</dt>
+                <dd><code>{{ selectedServer.username }}</code></dd>
+              </div>
+              <div>
+                <dt><n-icon :component="KeyOutline" />认证方式</dt>
+                <dd>{{ authLabel(selectedServer) }}</dd>
+              </div>
+              <div>
+                <dt><n-icon :component="FolderOpenOutline" />所属分组</dt>
+                <dd>{{ selectedServer.group || DEFAULT_GROUP }}</dd>
+              </div>
+              <div>
+                <dt><n-icon :component="ShieldCheckmarkOutline" />AI 权限</dt>
+                <dd>{{ selectedServer.allowAi ? "允许" : "禁止" }}</dd>
+              </div>
+              <div class="asset-extra">
+                <dt>标签</dt>
+                <dd class="server-tags">
+                  <span v-for="tag in selectedServer.tags" :key="tag" class="server-tag">{{ tag }}</span>
+                  <span v-if="!selectedServer.tags.length" class="absent">暂无标签</span>
+                </dd>
+              </div>
+              <div class="asset-extra">
+                <dt>备注</dt>
+                <dd class="server-notes" :class="{ absent: !selectedServer.notes }">{{ selectedServer.notes || "暂无备注" }}</dd>
+              </div>
+            </dl>
           </div>
-          <div class="detail-actions">
-            <n-button v-if="selectedConnState === 'connecting'" @click="cancelConnect(selectedServer)">取消连接</n-button>
-            <template v-else-if="selectedConnState === 'connected'">
-              <n-button type="primary" @click="openExec(selectedServer)">执行命令</n-button>
-              <n-button @click="openFiles(selectedServer)">文件传输</n-button>
-            </template>
-            <n-button v-else type="primary" @click="connectRow(selectedServer)">
-              {{ selectedConnState === "error" ? "重试连接" : "连接" }}
-            </n-button>
-            <n-dropdown :options="actionOptions" trigger="click" @select="(key: string) => handleAction(key, selectedServer!)">
-              <n-button>更多</n-button>
-            </n-dropdown>
-          </div>
-          </div>
-          <n-alert v-if="selectedConnState === 'error'" class="connection-error" type="error" title="连接失败">
-            {{ connectFailures.get(selectedServer.id) }}
-          </n-alert>
-          <div class="detail-section-heading">
-            <h3>资产信息</h3>
-            <n-button size="small" quaternary @click="openEdit(selectedServer)">编辑服务器</n-button>
-          </div>
-          <dl class="detail-facts">
-            <div><dt>认证方式</dt><dd>{{ authLabel(selectedServer) }}</dd></div>
-            <div><dt>分组</dt><dd>{{ selectedServer.group ?? "默认分组" }}</dd></div>
-            <div><dt>AI 权限</dt><dd>{{ selectedServer.allowAi ? "允许" : "禁止" }}</dd></div>
-            <div><dt>标签</dt><dd class="server-tags">
-              <n-tag v-for="tag in selectedServer.tags" :key="tag" size="small" :bordered="false">{{ tag }}</n-tag>
-              <span v-if="!selectedServer.tags.length">—</span>
-            </dd></div>
-            <div v-if="selectedServer.notes" class="server-notes"><dt>备注</dt><dd>{{ selectedServer.notes }}</dd></div>
-          </dl>
-          <details class="detail-metadata">
-            <summary>资产时间</summary>
-            <p>创建 {{ fmtTs(selectedServer.createdAt) }}</p>
-            <p>更新 {{ fmtTs(selectedServer.updatedAt) }}</p>
-          </details>
-        </n-card>
+          <footer class="asset-time">
+            <span>创建于 {{ fmtTs(selectedServer.createdAt) }}</span>
+            <span>更新于 {{ fmtTs(selectedServer.updatedAt) }}</span>
+          </footer>
+        </article>
 
         <!-- 选中分组：展示组内成员 -->
-        <n-card v-else-if="selectedGroup" size="small" class="detail-card">
-          <template #header>
-            <div class="detail-head">
-              <n-icon :size="16" color="#e2b93b"><FolderOpenOutline /></n-icon>
-              <span class="detail-name">{{ selectedGroup.name }}</span>
-              <n-tag size="small" :bordered="false">
-                {{ selectedGroup.members.length }} 台
-              </n-tag>
+        <article v-else-if="selectedGroup" class="detail-card group-detail">
+          <header class="asset-header">
+            <div class="detail-name-row">
+              <n-icon :size="24" color="var(--accent)" :component="FolderOpenOutline" />
+              <h2 class="detail-name">{{ selectedGroup.name }}</h2>
+              <span class="member-count">{{ selectedGroup.members.length }} 台</span>
             </div>
-          </template>
-          <div class="member-list">
-            <button
-              v-for="m in selectedGroup.members"
-              :key="m.id"
-              class="member-row" type="button"
-              @click="selectedKey = m.id"
-            >
-              <span class="srv-dot" :class="`s-${connState(m.id)}`" />
-              <span>{{ m.name }} · {{ connLabels[connState(m.id)] }}</span>
-              <span class="mono" style="opacity: 0.55; margin-left: auto">
-                {{ m.host }}:{{ m.port }}
+            <div class="detail-actions">
+              <n-button type="primary" strong @click="openCreate(selectedGroup.isUngrouped ? null : selectedGroup.name)">
+                <template #icon><n-icon :component="AddOutline" /></template>新增到该分组
+              </n-button>
+              <n-button v-if="!selectedGroup.isUngrouped" @click="openRename">重命名分组</n-button>
+            </div>
+          </header>
+          <div class="asset-info">
+            <n-empty v-if="!selectedGroup.members.length" description="分组中还没有服务器" />
+            <button v-for="m in selectedGroup.members" :key="m.id" class="member-row" type="button" @click="selectedKey = m.id">
+              <span>{{ m.name }}</span>
+              <code>{{ m.host }}:{{ m.port }}</code>
+              <span class="inline-status" :class="`s-${connState(m.id)}`">
+                <span class="srv-dot" />{{ connLabels[connState(m.id)] }}
               </span>
+              <n-icon :component="ChevronForwardOutline" />
             </button>
+            <details class="group-help">
+              <summary>如何调整分组与排序</summary>
+              <p>拖到服务器行的上半部或下半部可调整顺序。拖到分组标题会移到组尾。筛选时无法拖动。</p>
+            </details>
           </div>
-          <div class="detail-actions">
-            <n-button
-              type="primary"
-              @click="openCreate(selectedGroup.isUngrouped ? null : selectedGroup.name)"
-            >
-              ＋ 新增到该分组
+        </article>
+        <div v-else-if="firstServer" class="detail-empty">
+          <ServerRack />
+          <h2>添加第一台服务器</h2>
+          <p>填写主机地址和登录信息，凭据将加密保存在本地保险库。</p>
+          <div class="toolbar">
+            <n-button type="primary" strong @click="openCreate()">
+              <template #icon><n-icon :component="AddOutline" /></template>新增服务器
             </n-button>
-            <n-button v-if="!selectedGroup.isUngrouped" @click="openRename">重命名分组</n-button>
+            <n-button quaternary @click="store.load()">
+              <template #icon><n-icon :component="RefreshOutline" /></template>刷新
+            </n-button>
           </div>
-          <details class="detail-metadata group-help">
-            <summary>如何调整分组与排序</summary>
-            <p>拖到服务器行的上半部或下半部可调整顺序。拖到分组标题会移到组尾。</p>
-          </details>
-        </n-card>
-
+        </div>
         <div v-else class="detail-empty">
-          <n-empty :description="store.loading ? '正在读取服务器…' : store.loadError ? '暂时无法读取服务器' : filtering ? '没有符合筛选条件的服务器' : store.servers.length ? '选择一台服务器查看详情' : '添加服务器，开始管理连接'">
-            <template v-if="!store.loading && !store.loadError" #extra>
-              <n-button v-if="filtering" @click="clearFilters">清除筛选</n-button>
-              <n-button v-else-if="!store.servers.length" type="primary" @click="openCreate()">新增服务器</n-button>
+          <n-empty :description="store.loading ? '正在读取服务器…' : store.loadError ? '暂时无法读取服务器' : filtering ? '没有符合筛选条件的服务器' : '选择一台服务器查看详情'">
+            <template #extra>
+              <n-button v-if="!store.loading && store.loadError" @click="store.load()">重试</n-button>
+              <n-button v-else-if="!store.loading && filtering" @click="clearFilters">清除筛选</n-button>
             </template>
           </n-empty>
         </div>
@@ -1170,17 +1208,29 @@ onBeforeUnmount(() => {
       v-model:show="showModal"
       preset="card"
       :title="editingId ? '编辑服务器' : '新增服务器'"
-      style="width: 660px"
+      style="width: min(720px, 96vw); max-height: calc(100vh - 32px)"
+      content-style="min-height: 0; overflow: auto; padding-block: 4px 16px"
     >
       <n-form
         ref="formRef"
         :model="model"
         :rules="rules"
         label-placement="left"
-        label-width="96"
+        label-width="80"
+        class="editor-grid"
       >
         <n-form-item label="名称" path="name">
           <n-input v-model:value="model.name" placeholder="如：生产-网关-01" />
+        </n-form-item>
+        <n-form-item label="分组">
+          <n-select
+            v-model:value="model.group"
+            :options="groupOptions"
+            tag
+            filterable
+            clearable
+            placeholder="选择或输入新分组"
+          />
         </n-form-item>
         <n-form-item label="主机" path="host">
           <n-input v-model:value="model.host" placeholder="IP 或域名" />
@@ -1190,19 +1240,25 @@ onBeforeUnmount(() => {
             v-model:value="model.port"
             :min="1"
             :max="65535"
-            style="width: 150px"
+            style="width: 100%"
           />
         </n-form-item>
         <n-form-item label="用户名" path="username">
           <n-input v-model:value="model.username" placeholder="如：root" />
         </n-form-item>
-        <n-form-item label="认证方式">
-          <n-radio-group v-model:value="model.authType">
+        <n-form-item label="认证方式" :show-feedback="false">
+          <n-radio-group :disabled="!!keepAuth" v-model:value="model.authType" aria-label="认证方式">
             <n-radio-button value="password">密码</n-radio-button>
             <n-radio-button value="key">SSH 私钥</n-radio-button>
           </n-radio-group>
         </n-form-item>
-        <n-form-item v-if="model.authType === 'password'" label="密码">
+        <n-form-item v-if="editingId" label="认证信息" class="editor-wide" :show-feedback="false">
+          <n-switch v-if="sameTarget" v-model:value="replaceAuth" aria-label="更换认证信息" />
+          <span class="hint">{{ !sameTarget ? "连接目标已变更，请重新填写认证信息" :
+            keepAuth ? "沿用已保存的凭据，打开开关可更换" : "填写新凭据，关闭开关可恢复原凭据" }}</span>
+        </n-form-item>
+        <template v-if="!keepAuth">
+        <n-form-item v-if="model.authType === 'password'" label="密码" class="editor-wide" :show-feedback="false">
           <n-input
             v-model:value="model.password"
             type="password"
@@ -1211,7 +1267,7 @@ onBeforeUnmount(() => {
           />
         </n-form-item>
         <template v-else>
-          <n-form-item label="私钥">
+          <n-form-item label="私钥" class="editor-wide" :show-feedback="false">
             <div style="width: 100%">
               <n-input
                 v-model:value="model.privateKey"
@@ -1227,7 +1283,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </n-form-item>
-          <n-form-item label="私钥口令">
+          <n-form-item label="私钥口令" class="editor-wide" :show-feedback="false">
             <n-input
               v-model:value="model.passphrase"
               type="password"
@@ -1236,17 +1292,8 @@ onBeforeUnmount(() => {
             />
           </n-form-item>
         </template>
-        <n-form-item label="分组">
-          <n-select
-            v-model:value="model.group"
-            :options="groupOptions"
-            tag
-            filterable
-            clearable
-            placeholder="选择或输入新分组"
-          />
-        </n-form-item>
-        <n-form-item label="标签">
+        </template>
+        <n-form-item label="标签" class="editor-wide" :show-feedback="false">
           <n-select
             v-model:value="model.tags"
             :options="[]"
@@ -1256,17 +1303,19 @@ onBeforeUnmount(() => {
             placeholder="输入后回车添加"
           />
         </n-form-item>
-        <n-form-item label="允许 AI">
-          <n-switch v-model:value="model.allowAi" />
+        <n-form-item label="允许 AI" class="editor-wide" :show-feedback="false">
+          <n-switch v-model:value="model.allowAi" aria-label="允许 AI" />
           <span class="hint">关闭后 AI 工具不可操作此服务器</span>
         </n-form-item>
-        <n-form-item label="备注">
+        <n-form-item label="备注" class="editor-wide" :show-feedback="false">
           <n-input v-model:value="model.notes" type="textarea" :rows="2" />
         </n-form-item>
       </n-form>
       <template #footer>
-        <div style="display: flex; gap: 8px; justify-content: flex-end">
-          <n-button :loading="testingForm" :disabled="!model.host.trim()" @click="testForm">测试连接</n-button>
+        <div class="editor-actions">
+          <n-button :loading="testingForm" :disabled="!model.host.trim()" @click="testForm">
+            <template #icon><n-icon :component="PulseOutline" /></template>测试连接
+          </n-button>
           <n-button @click="showModal = false">取消</n-button>
           <n-button type="primary" :loading="saving" @click="submit">保存</n-button>
         </div>
@@ -1304,12 +1353,18 @@ onBeforeUnmount(() => {
     <n-modal
       v-model:show="execModal"
       preset="card"
-      :title="execTarget ? `执行命令 · ${execTarget.name}` : '执行命令'"
-      style="width: 760px"
+      title="执行命令"
+      style="width: min(760px, 96vw)"
     >
-      <div style="display: flex; gap: 8px">
+      <div v-if="execTarget" class="target-line">
+        <n-icon :component="TerminalOutline" />{{ execTarget.name }}
+        <code>{{ execTarget.username }}@{{ execTarget.host }}:{{ execTarget.port }}</code>
+      </div>
+      <div class="toolbar">
         <n-input
           v-model:value="execCommand"
+          class="command-input" :disabled="execRunning"
+          :input-props="{ 'aria-label': '命令', spellcheck: false }"
           placeholder="如：df -h /"
           @keyup.enter="runExec"
         />
@@ -1318,12 +1373,12 @@ onBeforeUnmount(() => {
         </n-button>
       </div>
       <p class="hint" style="margin: 8px 0 0">
-        手动执行记录会写入审计日志；AI Agent 调用会经过高危命令拦截与审批管线。
+        关闭弹窗后命令会继续运行，可在任务中心查看状态与审计。
       </p>
       <div v-if="execOutput" class="execout">
         <div class="execline">
-          <n-tag size="small" :type="execOutput.exitCode === 0 ? 'success' : 'error'" :bordered="false">
-            exit = {{ execOutput.exitCode ?? "无" }}
+          <n-tag size="small" :type="callOutcome(execOutput.status)?.type" :bordered="false">
+            {{ callOutcome(execOutput.status)?.label }}<template v-if="execOutput.exitCode != null"> · exit = {{ execOutput.exitCode }}</template>
           </n-tag>
           <n-tag v-if="execOutput.timedOut" size="small" type="error" :bordered="false">
             读取超时（远端可能仍在执行）
@@ -1332,6 +1387,9 @@ onBeforeUnmount(() => {
             输出已截断
           </n-tag>
         </div>
+        <n-alert v-if="execOutput.status === 'unknown' || execOutput.status === 'timeout'" type="warning">
+          远端命令可能已经执行。请先核对审计与服务器实际状态，再决定是否重试。
+        </n-alert>
         <pre v-if="execOutput.stdout" class="pre">stdout：
 {{ execOutput.stdout }}</pre>
         <pre v-if="execOutput.stderr" class="pre preerr">stderr：
@@ -1342,19 +1400,24 @@ onBeforeUnmount(() => {
     <n-modal
       v-model:show="filesModal"
       preset="card"
-      :title="filesTarget ? `文件传输（SFTP） · ${filesTarget.name}` : '文件传输'"
-      style="width: 640px"
+      title="文件传输（SFTP）"
+      style="width: min(640px, 96vw)"
     >
+      <div v-if="filesTarget" class="target-line">
+        <n-icon :component="SwapVerticalOutline" />{{ filesTarget.name }}
+        <code>{{ filesTarget.username }}@{{ filesTarget.host }}:{{ filesTarget.port }}</code>
+      </div>
+      <TransferProgress v-for="task in transfers" :key="task.id" :task="task" />
       <n-card size="small" title="上传：本地 → 服务器" style="margin-bottom: 14px">
         <div style="display: flex; gap: 8px; align-items: center">
           <span style="flex-shrink: 0; font-size: 13px; opacity: 0.8">远端目录</span>
           <n-input v-model:value="uploadRemoteDir" placeholder="/root/" />
-          <n-button type="primary" :loading="uploading" @click="doUpload">
+          <n-button type="primary" :disabled="picking" :loading="uploading" @click="doUpload">
             选择文件并上传
           </n-button>
         </div>
         <p class="hint" style="margin: 8px 0 0">
-          文件将以原文件名传到远端目录；同名文件会被覆盖。上限 512MB。
+          同名文件仅在传输完整后替换，不支持安全替换时停止。上限 512 MB。
         </p>
       </n-card>
       <n-card size="small" title="下载：服务器 → 本地">
@@ -1365,7 +1428,7 @@ onBeforeUnmount(() => {
             placeholder="如 /var/log/nginx/access.log"
             @keyup.enter="doDownload"
           />
-          <n-button type="primary" :loading="downloading" @click="doDownload">
+          <n-button type="primary" :disabled="picking" :loading="downloading" @click="doDownload">
             保存到本地…
           </n-button>
         </div>
@@ -1380,56 +1443,62 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .server-page { flex: 1; min-height: 0; }
-.server-toolbar { min-height: 36px; }
+.server-toolbar { flex: none; }
 .toolbar-spacer { flex: 1; }
 .inline-status, .status-filters, .status-filter { display: inline-flex; align-items: center; }
-.inline-status { gap: 7px; }
-.status-filters { gap: 3px; padding: 4px; border: 1px solid var(--line); background: var(--sidebar); border-radius: 10px; }
+.status-filters { gap: 5px; flex-wrap: wrap; }
 .status-filter {
-  gap: 8px; border: 1px solid transparent; padding: 7px 10px; border-radius: 6px;
-  font-size: 12px; background: transparent; color: var(--muted); cursor: pointer;
+  gap: 8px; border: 0; padding: 0 12px; min-height: 35px; border-radius: var(--radius-control);
+  font-size: 13px; background: transparent; color: var(--emphasis); cursor: pointer;
 }
-.status-filter strong { font: 600 13px var(--mono); }
-.status-filter:hover { color: var(--text); }
-.status-filter[aria-pressed="true"] { color: var(--text); border-color: var(--line); background: var(--surface); }
-.filter-all .n-icon { color: var(--accent); }
-.filter-connected .n-icon { color: var(--success); }
-.filter-error .n-icon { color: var(--warning); }
-.servers-layout { display: grid; grid-template-columns: clamp(220px, 24vw, 285px) minmax(0, 1fr); gap: 14px; flex: 1; min-height: 0; }
+.status-filter strong { font: 600 13px var(--mono); color: var(--muted); }
+.status-filter:hover { background: var(--surface); }
+.status-filter[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.status-filter[aria-pressed="true"] strong { color: inherit; }
+.servers-layout { display: grid; grid-template-columns: clamp(258px, 25vw, 340px) minmax(0, 1fr); gap: 16px; flex: 1; min-height: 0; }
+.servers-layout.initial-layout { grid-template-columns: minmax(0, 1fr); }
+.tree-pane, .detail-card, .detail-empty {
+  border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface);
+}
 .tree-pane {
-  display: flex; flex-direction: column; gap: 10px; min-height: 0; padding: 12px;
-  border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--sidebar);
+  display: flex; flex-direction: column; gap: 10px; min-height: 0; padding: 14px 8px 8px;
 }
-.tree-heading { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 12px; }
-.tree-heading h2 { margin: 0; color: var(--text); font-size: 13px; font-weight: 650; }
+.tree-tools { display: flex; gap: 4px; margin: 0 3px 0 6px; }
+.tree-tools .n-button { color: var(--muted); }
 .tree-scroll { flex: 1; min-height: 0; overflow: auto; }
 .tree-empty { padding: 28px 0; }
-.tree-filter { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
+.tree-filter { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; padding: 0 8px; }
 .tree-filter button { background: transparent; color: var(--accent); border: 0; cursor: pointer; }
 .tree-foot { font-size: 12px; color: var(--muted); text-align: center; }
-.tree-scroll :deep(.n-tree-node-content) { padding-left: 5px; }
-.tree-scroll :deep(.n-tree-node-content__text) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tree-scroll :deep(.tree-status) { font-size: 10px; color: var(--muted); white-space: nowrap; }
-.tree-scroll :deep(.tree-grip) { color: var(--muted); }
-/* 行内一键复制名称：默认隐藏，悬停行或键盘聚焦时显示 */
-.tree-scroll :deep(.tree-copy-btn) {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  margin-right: 3px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity var(--motion-fast), color var(--motion-fast);
+
+/* 树行由 Naive UI 生成，名称与地址独立省略，右侧操作不挤压文本。 */
+.tree-scroll :deep(.n-tree-node) { align-items: center; border-radius: 7px; padding-right: 9px; }
+.tree-scroll :deep(.n-tree-node-content) { flex: 1; min-width: 0; align-items: center; }
+.tree-scroll :deep(.n-tree-node-content__text), .tree-scroll :deep(.tree-identity > span) {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.tree-scroll :deep(.n-tree-node-content:hover .tree-copy-btn),
-.tree-scroll :deep(.tree-copy-btn:focus-visible) { opacity: 0.75; }
-.tree-scroll :deep(.n-tree-node-content:hover .tree-copy-btn:hover),
-.tree-scroll :deep(.tree-copy-btn:focus-visible:hover) { opacity: 1; color: var(--accent); }
+.tree-scroll :deep(.tree-group) { padding-left: 6px; min-height: 33px; font-size: 13px; font-weight: 550; }
+.tree-scroll :deep(.tree-group .n-tree-node-content) { gap: 3px; }
+.tree-scroll :deep(.group-count) { color: var(--muted); font: 12px var(--mono); }
+.tree-scroll :deep(.tree-server) { min-height: 50px; }
+.tree-scroll :deep(.tree-server .n-tree-node-switcher) { display: none; }
+.tree-scroll :deep(.tree-server .n-tree-node-content) { padding-left: 24px; }
+.tree-scroll :deep(.tree-identity) { display: grid; gap: 3px; line-height: 1.3; font-weight: 500; color: var(--text); }
+.tree-scroll :deep(.tree-address) { color: var(--muted); font: 12px/1.3 var(--mono); }
+.tree-scroll :deep(.n-tree-node--selected) { background: var(--accent-soft); }
+.tree-scroll :deep(.n-tree-node--selected .tree-identity) { color: var(--accent); }
+.tree-scroll :deep(.tree-status) { display: flex; gap: 5px; align-items: center; font-size: 11px; white-space: nowrap; }
+.tree-scroll :deep(.tree-grip) { color: var(--muted); }
+.tree-scroll :deep(.tree-copy-btn) {
+  display: inline-flex; align-items: center; justify-content: center; padding: 4px;
+  border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer;
+}
+.tree-scroll :deep(.tree-copy-btn:hover) { color: var(--accent); background: var(--field); }
+.tree-scroll :deep(.tree-server:not(:hover):not(:focus-within) .tree-grip),
+.tree-scroll :deep(.tree-server:not(:hover):not(:focus-within) .tree-copy-btn) {
+  position: absolute; opacity: 0; pointer-events: none;
+}
+.tree-scroll :deep(.tree-server:is(:hover, :focus-within) .tree-status span) { position: absolute; opacity: 0; }
 .tree-scroll :deep(.tree-draggable), .tree-scroll :deep(.tree-draggable .n-tree-node-content) {
   cursor: grab; touch-action: none; user-select: none;
 }
@@ -1438,74 +1507,94 @@ onBeforeUnmount(() => {
 .tree-scroll :deep(.tree-drop-before) { box-shadow: inset 0 2px var(--accent); }
 .tree-scroll :deep(.tree-drop-after) { box-shadow: inset 0 -2px var(--accent); }
 .tree-scroll :deep(.tree-drop-inside) { outline: 2px solid var(--accent); outline-offset: -2px; }
-.tree-scroll :deep(.n-tree-node--selected .n-tree-node-content) {
-  box-shadow: inset 2px 0 var(--accent);
-  animation: tree-select var(--motion-fast) ease-out;
-}
-@keyframes tree-select { from { box-shadow: inset 0 0 transparent; } }
 
-.detail-pane { min-width: 0; min-height: 0; overflow: auto; }
-.detail-card { width: 100%; }
-.detail-card:has(.asset-header) { overflow: hidden; }
+.detail-pane { min-width: 0; min-height: 0; overflow: auto; container-type: inline-size; }
+.detail-card { display: flex; flex-direction: column; min-height: 100%; overflow: hidden; }
 .asset-header {
-  margin: -12px -16px 0;
-  padding: 22px 20px 18px;
-  background: linear-gradient(110deg, color-mix(in srgb, var(--accent) 10%, var(--surface)), var(--surface) 85%);
+  position: relative; isolation: isolate; overflow: hidden; padding: 26px;
+  background: linear-gradient(112deg, #1d2c44, #182944);
   border-bottom: 1px solid var(--line);
 }
-.group-help { margin-top: 15px; }
-.detail-head, .detail-identity { display: flex; align-items: center; gap: 10px; }
-.detail-identity { flex-wrap: wrap; }
-.detail-heading { flex: 1; min-width: 0; }
-.detail-name { font-size: 24px; line-height: 1.35; font-weight: 650; margin: 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-.detail-name-row { display: flex; align-items: center; gap: 4px; }
-.copy-name-btn { opacity: 0.5; transition: opacity 0.15s; }
-.copy-name-btn:hover, .copy-name-btn:focus-visible { opacity: 1; }
-/* IP:端口 可选中复制（端口不随 IP 一起复制，一键复制按钮只复制 host） */
-.addr-wrap { display: inline-flex; align-items: center; gap: 2px; min-width: 0; }
-.addr-wrap code { user-select: text; -webkit-user-select: text; }
-.detail-sub { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.server-glyph {
-  display: grid; place-items: center; width: 46px; height: 46px; flex: none;
-  border: 1px solid var(--line); border-radius: 9px; color: var(--accent); background: var(--canvas);
+.asset-rack {
+  position: absolute; z-index: -1; top: 50%; right: -14px; transform: translateY(-50%);
+  width: min(49%, 310px); mask-image: linear-gradient(90deg, transparent, black 31%);
 }
-.detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
-.connection-error { margin-top: 12px; overflow-wrap: anywhere; }
-.detail-section-heading { display: flex; align-items: center; justify-content: space-between; margin-top: 16px; }
-.detail-section-heading h3 { margin: 0; font-size: 14px; }
-.detail-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 12px 0; }
-.detail-facts > div { padding: 12px 8px 12px 0; border-top: 1px solid var(--line); }
-.detail-facts dt { color: var(--muted); font-size: 11px; }
-.detail-facts dd { margin: 3px 0 0; overflow-wrap: anywhere; }
-.server-tags { display: flex; flex-wrap: wrap; gap: 4px; }
-.server-notes { grid-column: 1 / -1; white-space: pre-wrap; }
-.detail-metadata { border-top: 1px solid var(--line); padding-top: 8px; font-size: 12px; color: var(--muted); }
-.detail-metadata summary { cursor: pointer; }
-.detail-metadata p { margin: 4px 0; }
-.mono { font-family: var(--mono); font-size: 12px; }
-.member-list { display: flex; flex-direction: column; }
+.detail-heading { width: 65%; }
+.detail-name { font-size: 23px; line-height: 1.35; font-weight: 650; color: var(--text); margin: 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.detail-name-row, .addr-wrap { display: flex; align-items: center; gap: 5px; }
+.detail-name-row { flex-wrap: wrap; }
+.detail-name-row .inline-status { margin-left: 5px; }
+.copy-btn { padding-inline: 5px; color: var(--muted); }
+.copy-btn:hover, .copy-btn:focus-visible { color: var(--accent); }
+.addr-wrap { margin-top: 5px; color: var(--emphasis); font-size: 14px; overflow-wrap: anywhere; }
+.detail-actions { display: flex; gap: 9px; flex-wrap: wrap; margin-top: 22px; }
+.asset-info { padding: 18px 24px 20px; flex: 1; }
+.connection-error { margin-bottom: 12px; overflow-wrap: anywhere; }
+.detail-section-heading { display: flex; align-items: center; justify-content: space-between; margin-right: -8px; }
+.detail-section-heading h3 { margin: 0; color: var(--text); font-size: 16px; }
+.detail-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin: 18px 0 0; }
+.detail-facts dt { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+.detail-facts dt .n-icon { font-size: 16px; }
+.detail-facts dd { margin: 4px 0 0 22px; color: var(--text); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.asset-extra { grid-column: 1 / -1; display: grid; grid-template-columns: 56px minmax(0, 1fr); align-items: baseline; }
+.asset-extra dd { margin: 0; color: var(--emphasis); font-size: 13px; }
+.asset-extra .absent { color: var(--muted); }
+.asset-extra:has(.server-tags) { border-top: 1px solid var(--line); padding-top: 18px; }
+.server-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.server-tag { padding: 2px 9px; max-width: 100%; background: var(--surface-raised); border: 1px solid var(--control-line); border-radius: 6px; font-size: 12px; }
+.server-notes { white-space: pre-wrap; line-height: 1.7; }
+.asset-time {
+  display: flex; gap: 6px 22px; flex-wrap: wrap; padding: 13px 24px; border-top: 1px solid var(--line);
+  color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.group-help { margin: 16px 0; font-size: 13px; color: var(--muted); }
+.group-help summary { cursor: pointer; }
+.member-count { color: var(--muted); margin-left: 8px; }
 .member-row {
-  display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: none;
-  border-radius: var(--radius-control); background: transparent; color: var(--text); cursor: pointer;
-  text-align: left;
+  display: grid; grid-template-columns: 1fr 1fr auto auto; align-items: center; gap: 10px; overflow-wrap: anywhere;
+  width: 100%; padding: 14px 10px; border: none; border-bottom: 1px solid var(--line-soft);
+  background: transparent; color: var(--text); cursor: pointer; text-align: left;
 }
-.member-row:hover { background: var(--popover); }
+.member-row:hover { background: var(--surface-raised); }
+.member-row code { font-size: 13px; color: var(--muted); }
 .detail-empty {
-  display: grid; place-items: center; min-height: 220px;
-  border: 1px dashed var(--line); border-radius: var(--radius-panel);
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 20px; text-align: center; min-height: 100%;
 }
+.detail-empty svg.rack { width: min(100%, 228px); mask-image: radial-gradient(ellipse, black 50%, transparent 74%); }
+.detail-empty h2 { margin: 16px 0 5px; font-size: 19px; }
+.detail-empty p { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
 
-.srv-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.srv-dot.s-connected { background: var(--success); }
-.srv-dot.s-error { background: var(--danger); }
-.srv-dot.s-connecting { background: var(--accent); }
-.srv-dot.s-disconnected { border: 1px solid var(--muted); }
+.inline-status {
+  gap: 6px; font-size: 12px; white-space: nowrap; line-height: 24px; padding: 0 9px;
+  background: color-mix(in srgb, currentColor 11%, transparent); border-radius: 12px;
+}
+.server-page :deep(.s-disconnected) { color: var(--muted); }
+.server-page :deep(.s-connected) { color: var(--success); }
+.server-page :deep(.s-connecting) { color: var(--accent); }
+.server-page :deep(.s-error) { color: var(--danger); }
+.srv-dot, .tree-scroll :deep(.tree-status::before) {
+  content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; flex: none; background: currentColor;
+}
+.srv-dot.s-disconnected, .s-disconnected .srv-dot, .tree-scroll :deep(.tree-status.s-disconnected::before) {
+  background: transparent; border: 1px solid currentColor;
+}
 .connection-flash { animation: connection-flash var(--motion-fast) ease-out; }
 @keyframes connection-flash {
   from { box-shadow: 0 0 0 0 var(--success); }
   to { box-shadow: 0 0 0 6px transparent; }
 }
 
+.editor-grid { display: grid; grid-template-columns: 1.15fr 1fr; column-gap: 14px; }
+.editor-grid .n-form-item { min-width: 0; }
+.editor-wide { grid-column: 1 / -1; }
+.editor-wide + .editor-wide { margin-top: 16px; }
+.editor-actions { display: flex; gap: 8px; border-top: 1px solid var(--line); padding-top: 16px; }
+.editor-actions .n-button:first-child { margin-right: auto; }
+.target-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; overflow-wrap: anywhere; }
+.target-line .n-icon { color: var(--accent); font-size: 18px; }
+.target-line code { color: var(--muted); font-size: 13px; }
+.command-input { flex: 1; min-width: 180px; font-family: var(--mono); }
 .execout {
   margin-top: 12px;
 }
@@ -1529,15 +1618,40 @@ onBeforeUnmount(() => {
 .preerr {
   color: #ff8a8a;
 }
-@media (max-width: 800px) {
-  .servers-layout { grid-template-columns: minmax(180px, 34%) minmax(0, 1fr); }
+@container (max-width: 560px) {
+  .asset-header, .asset-info { padding: 18px; }
+  .asset-rack { width: 45%; right: -24px; }
+  .detail-actions { margin-top: 14px; }
+  .detail-name { font-size: 20px; }
+  .detail-facts { gap: 14px; margin-top: 12px; }
+  .asset-time { padding: 10px 18px; }
+}
+@container (max-width: 462px) {
+  .asset-rack { display: none; }
+  .detail-heading { width: 100%; }
+  .member-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .member-row code { grid-column: 1; grid-row: 2; }
+}
+@media (max-height: 680px) {
+  .server-page { gap: 12px; }
+  .asset-header { padding-block: 16px; }
+  .detail-actions { margin-top: 14px; }
+  .asset-info { padding-block: 12px; }
+  .detail-facts { gap: 12px; margin-top: 10px; }
+  .asset-extra:has(.server-tags) { padding-top: 12px; }
+  .tree-scroll :deep(.tree-server) { min-height: 45px; }
+}
+@media (max-width: 880px) {
+  .servers-layout { grid-template-columns: minmax(215px, 34%) minmax(0, 1fr); }
   .server-toolbar { gap: 6px; }
   .status-filter { padding: 5px 7px; gap: 4px; }
 }
-@media (max-width: 640px) {
+@media (max-width: 700px) {
+  .editor-grid { display: block; }
+  .editor-wide { margin-top: 16px; }
   .server-page { flex: none; }
   .servers-layout { grid-template-columns: minmax(0, 1fr); }
-  .tree-pane { max-height: 34vh; }
+  .tree-pane { max-height: 36vh; }
   .detail-pane { overflow: visible; }
 }
 </style>

@@ -243,7 +243,7 @@ fn write_audit(
     let outcome = truncate(&display_text(state, outcome), AUDIT_DETAIL_MAX);
     let (resolved_id, resolved_name) = resolve_audit_server(&state.store, server_id, server_name);
     let detail = truncate(&sanitized, AUDIT_DETAIL_MAX);
-    if let Err(e) = state.store.insert_audit(
+    if state.store.insert_audit(
         &chrono::Utc::now().to_rfc3339(),
         &session,
         source,
@@ -252,15 +252,16 @@ fn write_audit(
         action,
         &detail,
         &outcome,
-    ) {
-        // 审计写不进去必须留下痕迹：计数 + stderr，供设置页/日志发现，不再静默。
-        let n = state
-            .audit_failures
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        eprintln!("审计写入失败（累计 {n} 次）: {e} | {action} {outcome}");
+    ).is_err() {
+        note_audit_failure(state);
     }
+}
 
+/// 只广播累计次数，不把审计内容或数据库错误传到其他窗口。
+pub(crate) fn note_audit_failure(state: &AppState) {
+    let count = state.audit_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    eprintln!("审计写入失败（累计 {count} 次）");
+    let _ = state.handle.emit("audit-write-failed", count);
 }
 
 /// 登记一条待审批操作：入队 → 广播刷新事件 → 审批提醒（系统通知 + 声音）→ 返回等待端。
@@ -836,29 +837,53 @@ async fn approval_original(
     (!truncated).then_some(bytes)
 }
 
-async fn verify_preview_content(
+/// 写入、上传、回滚共享同一个前置条件。没有可展示的预览也必须备份。
+async fn backup_before_overwrite(
     state: &AppState,
     cfg: &LoadedServer,
-    p: &ConnParams,
+    write: &ConnParams,
     target: &PathBinding,
     shown: Option<&[u8]>,
-) -> ToolResult<()> {
-    if let Some(shown) = shown.filter(|_| target.file_type.is_some()) {
-        let (current, _, clipped) = state
-            .ssh
-            .sftp_read_file(
-                &state.store,
-                &cfg.id,
-                p,
-                &target.canonical,
-                AI_WRITE_FILE_CAP as u64,
-            )
-            .await?;
-        if clipped || current != shown {
-            return Err(ToolError::rejected("文件内容自审批预览后已变化，请重新提交"));
+    action: &str,
+) -> ToolResult<String> {
+    let Some(kind) = target.file_type else { return Ok(String::new()) };
+    let result: ToolResult<String> = async {
+        if !kind.is_file() {
+            return Err(ToolError::rejected("只能备份并覆盖普通文件"));
         }
+        // 审批摘要已说明要读取并备份原文件。读写两类规则都必须满足。
+        write.check_access()?;
+        let read = file_params(state, cfg, target, false, true);
+        let current = state.ssh.sftp_read_backup(
+            &state.store, &cfg.id, &read, &target.canonical, AI_WRITE_FILE_CAP as u64,
+        ).await?;
+        write.check_access()?;
+        let dek = state.vault.dek().map_err(|e| ToolError::rejected(e.to_string()))?;
+        save_verified_backup(&state.dir, &dek, &cfg.id, &target.canonical, &current, shown)
+    }.await;
+    if let Err(error) = &result {
+        audit(state, "ai", Some(&cfg.id), action, &target.canonical, error.message());
     }
-    Ok(())
+    result
+}
+
+fn save_verified_backup(
+    dir: &std::path::Path,
+    dek: &[u8; crate::crypto::KEY_LEN],
+    server_id: &str,
+    path: &str,
+    current: &[u8],
+    shown: Option<&[u8]>,
+) -> ToolResult<String> {
+    if shown.is_some_and(|shown| current != shown) {
+        return Err(ToolError::rejected("文件内容自审批预览后已变化，请重新提交"));
+    }
+    let meta = crate::fbackups::save_encrypted(dir, dek, server_id, path, current)?;
+    let (saved, restored) = crate::fbackups::load_encrypted(dir, dek, &meta.id)?;
+    if !saved.encrypted || saved.server_id != server_id || saved.path != path || restored != current {
+        return Err(ToolError::rejected("写前备份校验失败，已停止覆盖"));
+    }
+    Ok(format!(" backup={}", meta.id))
 }
 
 /// 读取远程文件（source = "manual" 或 "ai"）。
@@ -869,6 +894,7 @@ pub async fn remote_read_file(
     source: &str,
 ) -> ToolResult<(String, u64, bool)> {
     let cfg = load_server_config(state, server_ref)?;
+    let action = if source == "ai" { shared::action::MCP_READ_FILE } else { "sftp_read" };
     let (path, params) = if source == "ai" {
         let (target, params) = approved_read(state, &cfg, path).await?;
         (target.canonical, params)
@@ -901,7 +927,7 @@ pub async fn remote_read_file(
                 state,
                 source,
                 Some(&cfg.id),
-                if source == "ai" { shared::action::MCP_READ_FILE } else { "sftp_read" },
+                action,
                 path,
                 &format!("size={full} truncated={truncated}"),
             );
@@ -912,7 +938,7 @@ pub async fn remote_read_file(
                 state,
                 source,
                 Some(&cfg.id),
-                shared::action::MCP_READ_FILE,
+                action,
                 path,
                 e.message(),
             );
@@ -930,11 +956,12 @@ pub async fn remote_write_file(
     source: &str,
 ) -> ToolResult<u64> {
     let cfg = load_server_config(state, server_ref)?;
+    let action = if source == "ai" { shared::action::MCP_WRITE_FILE } else { "sftp_write" };
     if source == "ai" {
         ai_gate(state, &cfg, shared::action::MCP_WRITE_FILE, path)?;
     }
     if state.guard.is_readonly() {
-        audit(state, "ai", Some(&cfg.id), shared::action::MCP_WRITE_FILE, path, "blocked:readonly");
+        audit(state, source, Some(&cfg.id), action, path, "blocked:readonly");
         return Err(ToolError::rejected("只读模式已开启：AI 不得写入文件"));
     }
     if content.len() > AI_WRITE_FILE_CAP {
@@ -952,44 +979,15 @@ pub async fn remote_write_file(
             Some(content.as_bytes()),
         );
         let summary = format!(
-            "写入文件 {path} → {}（{} 字节）",
+            "写入文件 {path} → {}（{} 字节，覆盖前读取并加密备份原文件）",
             target.canonical,
             content.len()
         );
         request_approval(state, &cfg, &summary, "file_write", preview).await?;
         let params = file_params(state, &cfg, &target, true, true);
-        // 在相同已验证目标上读取写前版本；若预览过的正文发生变化，需要重新审批。
-        if target.file_type.is_some_and(|kind| kind.is_file()) {
-            let before = state
-                .ssh
-                .sftp_read_file(
-                    &state.store,
-                    &cfg.id,
-                    &params,
-                    &target.canonical,
-                    AI_WRITE_FILE_CAP as u64,
-                )
-                .await;
-            let backup = match (before, original) {
-                (Err(error), Some(_)) => return Err(error),
-                (Ok((data, _, clipped)), Some(shown)) if clipped || data != shown => {
-                    return Err(ToolError::rejected("文件内容自审批预览后已变化，请重新提交"));
-                }
-                (Ok((data, _, false)), _) => Some(data),
-                _ => None,
-            };
-            if let Some(data) = backup {
-                let dek = state.vault.dek().map_err(|e| ToolError::rejected(e.to_string()))?;
-                let meta = crate::fbackups::save_encrypted(
-                    &state.dir,
-                    &dek,
-                    &cfg.id,
-                    &target.canonical,
-                    &data,
-                )?;
-                backup_note = format!(" backup={}", meta.id);
-            }
-        }
+        backup_note = backup_before_overwrite(
+            state, &cfg, &params, &target, original.as_deref(), shared::action::MCP_WRITE_FILE,
+        ).await?;
         (target.canonical, params)
     } else {
         (path.to_owned(), conn_params(&cfg))
@@ -1004,7 +1002,7 @@ pub async fn remote_write_file(
             state,
             source,
             Some(&cfg.id),
-            if source == "ai" { shared::action::MCP_WRITE_FILE } else { "sftp_write" },
+            action,
             path,
             &format!("bytes={n}{backup_note}"),
         ),
@@ -1012,7 +1010,7 @@ pub async fn remote_write_file(
             state,
             source,
             Some(&cfg.id),
-            shared::action::MCP_WRITE_FILE,
+            action,
             path,
             e.message(),
         ),
@@ -1026,11 +1024,12 @@ pub async fn sftp_upload_manual(
     server_ref: &str,
     local_path: &str,
     remote_path: &str,
+    transfer: &crate::ssh::Transfer,
 ) -> Result<u64, String> {
     let cfg = load_server_config(state, server_ref)?;
     let res = state
         .ssh
-        .sftp_upload(&state.store, &cfg.id, &conn_params(&cfg), local_path, remote_path)
+        .sftp_upload(&state.store, &cfg.id, &conn_params(&cfg), local_path, remote_path, transfer)
         .await;
     match &res {
         Ok(n) => audit(
@@ -1059,6 +1058,7 @@ pub async fn sftp_download_manual(
     server_ref: &str,
     remote_path: &str,
     save_path: &str,
+    transfer: &crate::ssh::Transfer,
 ) -> Result<u64, String> {
     let cfg = load_server_config(state, server_ref)?;
     let res = state
@@ -1070,6 +1070,7 @@ pub async fn sftp_download_manual(
             remote_path,
             save_path,
             UI_DOWNLOAD_CAP,
+            Some(transfer),
         )
         .await;
     match &res {
@@ -1157,7 +1158,7 @@ pub async fn ai_upload_file(
         can_preview.then_some(data.as_slice()),
     );
     let summary = format!(
-        "上传本地文件 {canonical} → {}（{} 字节）",
+        "上传本地文件 {canonical} → {}（{} 字节，覆盖前读取并加密备份原文件）",
         target.canonical,
         meta.len()
     );
@@ -1178,7 +1179,9 @@ pub async fn ai_upload_file(
             return Err(ToolError::rejected("本地文件大小已变化，请重新提交"));
         }
     }
-    verify_preview_content(state, &cfg, &params, &target, old.as_deref()).await?;
+    let backup_note = backup_before_overwrite(
+        state, &cfg, &params, &target, old.as_deref(), shared::action::MCP_UPLOAD_FILE,
+    ).await?;
     let res = state
         .ssh
         .sftp_write_file(&state.store, &cfg.id, &params, &target.canonical, &data)
@@ -1190,7 +1193,7 @@ pub async fn ai_upload_file(
             Some(&cfg.id),
             shared::action::MCP_UPLOAD_FILE,
             &format!("{local_path} → {remote_path}"),
-            &format!("bytes={n}"),
+            &format!("bytes={n}{backup_note}"),
         ),
         Err(e) => audit(
             state,
@@ -1231,6 +1234,7 @@ pub async fn ai_download_file(
             &target.canonical,
             &save_path.display().to_string(),
             100 * 1024 * 1024,
+            None,
         )
         .await;
     match &res {
@@ -1366,12 +1370,14 @@ pub async fn ai_restore_file(
     let old = approval_original(state, &cfg, &target).await;
     let preview = file_preview(state, &cfg, &target, old.as_deref(), Some(&content));
     let summary = format!(
-        "回滚文件 {} 至备份 {}（{} 字节，备份于 {}）",
+        "回滚文件 {} 至备份 {}（{} 字节，备份于 {}，覆盖前读取并加密备份原文件）",
         target.canonical, meta.id, meta.size, meta.ts
     );
     request_approval(state, &cfg, &summary, "file_restore", preview).await?;
     let params = file_params(state, &cfg, &target, true, true);
-    verify_preview_content(state, &cfg, &params, &target, old.as_deref()).await?;
+    let backup_note = backup_before_overwrite(
+        state, &cfg, &params, &target, old.as_deref(), shared::action::MCP_RESTORE_FILE,
+    ).await?;
     let res = state
         .ssh
         .sftp_write_file(&state.store, &cfg.id, &params, &target.canonical, &content)
@@ -1383,7 +1389,7 @@ pub async fn ai_restore_file(
             Some(&cfg.id),
             shared::action::MCP_RESTORE_FILE,
             &meta.path,
-            &format!("backup={} bytes={n}", meta.id),
+            &format!("source={} bytes={n}{backup_note}", meta.id),
         ),
         Err(e) => audit(
             state,
@@ -1656,6 +1662,29 @@ pub async fn exec_batch(
         &format!("done ok={ok_count}/{}", results.len()),
     );
     Ok(serde_json::json!({ "count": results.len(), "ok": ok_count, "results": results }))
+}
+
+#[cfg(test)]
+mod overwrite_tests {
+    use super::*;
+
+    #[test]
+    fn missing_preview_requires_backup_and_changed_preview_stops_write() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let key = [7; crate::crypto::KEY_LEN];
+        let save = |shown| save_verified_backup(&dir, &key, "test", "/file", b"original", shown);
+        assert!(save(Some(b"outdated")).is_err());
+        assert!(!dir.exists());
+        let note = save(None).unwrap();
+        let id = note.strip_prefix(" backup=").unwrap();
+        let (meta, data) = crate::fbackups::load_encrypted(&dir, &key, id).unwrap();
+        assert!(meta.encrypted);
+        assert_eq!(data, b"original");
+        // 索引写入失败时，不允许跳过备份继续执行。
+        std::fs::write(dir.join("file_backups/registry.json"), b"invalid").unwrap();
+        assert!(save(None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

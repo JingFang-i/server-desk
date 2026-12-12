@@ -14,6 +14,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt as FuturesRead, AsyncWriteExt as FuturesWrite};
 use tokio::sync::Mutex as AsyncMutex;
 
+mod transfer;
+pub use transfer::Transfer;
+
 const MAX_OUTPUT: usize = 512 * 1024;
 const RECONNECT_MAX: usize = 2;
 
@@ -174,19 +177,26 @@ impl russh::client::Handler for HostKeyVerifier {
 
 /// 每个已借出的会话持有同一代的标记，断开或换版本会即时撤销旧标记。
 #[derive(Clone, Default)]
-struct Generation(Arc<std::sync::atomic::AtomicBool>);
+struct Generation {
+    invalid: Arc<std::sync::atomic::AtomicBool>,
+    in_use: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl Generation {
     fn invalidate(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.invalid.store(true, std::sync::atomic::Ordering::Release);
         *self = Self::default();
     }
 
     fn check(&self) -> ToolResult<()> {
-        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+        if self.invalid.load(std::sync::atomic::Ordering::Acquire) {
             return Err(ToolError::rejected("SSH 连接已断开或配置已变化，请重新提交"));
         }
         Ok(())
+    }
+
+    fn busy(&self) -> bool {
+        self.in_use.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 }
 
@@ -199,6 +209,36 @@ struct Pool {
 struct Lease {
     session: Handle<HostKeyVerifier>,
     generation: Generation,
+}
+
+/// 借出的连接不在空闲池里。计数绑定到连接代，任务早退、取消时也会自动释放。
+struct InUse(Generation);
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.in_use.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct BorrowedLease {
+    lease: Lease,
+    _usage: InUse,
+}
+
+impl Lease {
+    fn checkout(self) -> BorrowedLease {
+        self.generation.in_use.fetch_add(1, std::sync::atomic::Ordering::Release);
+        BorrowedLease { _usage: InUse(self.generation.clone()), lease: self }
+    }
+}
+
+impl std::ops::Deref for BorrowedLease {
+    type Target = Lease;
+    fn deref(&self) -> &Lease { &self.lease }
+}
+
+impl std::ops::DerefMut for BorrowedLease {
+    fn deref_mut(&mut self) -> &mut Lease { &mut self.lease }
 }
 
 impl Pool {
@@ -224,6 +264,7 @@ type CancelMap = HashMap<String, (u64, tokio::sync::oneshot::Sender<()>)>;
 pub struct SshPool {
     pool: Arc<AsyncMutex<Pool>>,
     cancels: Arc<AsyncMutex<CancelMap>>,
+    transfers: transfer::Registry,
     /// 连接代号发号器（AtomicU64 不便 derive Default，由 new() 初始化）
     seq: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -329,6 +370,7 @@ impl SshPool {
         Self {
             pool: Arc::new(AsyncMutex::new(Pool::default())),
             cancels: Arc::new(AsyncMutex::new(CancelMap::new())),
+            transfers: Default::default(),
             seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
     }
@@ -446,8 +488,11 @@ impl SshPool {
     }
     pub async fn disconnect(&self, server_id: &str) -> bool {
         let mut pool = self.pool.lock().await;
+        let busy = pool.generations.get(server_id).is_some_and(|(_, g)| g.busy());
         pool.invalidate(server_id);
-        match pool.sessions.remove(server_id) {
+        let idle = pool.sessions.remove(server_id);
+        drop(pool);
+        match idle {
             Some(s) => {
                 let _ = s
                     .session
@@ -455,16 +500,21 @@ impl SshPool {
                     .await;
                 true
             }
-            None => false,
+            None => busy,
         }
     }
 
     /// 所有已建立连接的状态。
     pub async fn status(&self) -> Vec<ConnInfo> {
         let pool = self.pool.lock().await;
-        pool.sessions
-            .keys()
-            .map(|id| ConnInfo {
+        pool.generations
+            .iter()
+            .filter(|(id, (_, generation))| {
+                generation.busy() || pool.sessions.get(*id).is_some_and(|lease| {
+                    lease.generation.check().is_ok() && !lease.session.is_closed()
+                })
+            })
+            .map(|(id, _)| ConnInfo {
                 server_id: id.clone(),
                 status: ConnStatus::Connected,
             })
@@ -479,28 +529,30 @@ impl SshPool {
         store: &Arc<Store>,
         server_id: &str,
         p: &ConnParams,
-    ) -> ToolResult<Lease> {
+    ) -> ToolResult<BorrowedLease> {
         p.check_access()?;
         let generation = {
             let mut pool = self.pool.lock().await;
             let generation = pool.bind(server_id, &p.revision);
             if let Some(lease) = pool.sessions.remove(server_id) {
-                if lease.generation.check().is_ok() {
-                    return Ok(lease);
+                if lease.generation.check().is_ok() && !lease.session.is_closed() {
+                    return Ok(lease.checkout());
                 }
             }
             generation
         };
         let session = self.establish_bound(store, server_id, p, Some(generation.clone())).await?;
+        generation.check()?;
         Ok(Lease {
             session,
             generation,
-        })
+        }.checkout())
     }
 
-    async fn release_session(&self, server_id: &str, lease: Lease) {
+    async fn release_session(&self, server_id: &str, borrowed: BorrowedLease) {
         let mut pool = self.pool.lock().await;
-        if lease.generation.check().is_ok() {
+        let lease = borrowed.lease;
+        if lease.generation.check().is_ok() && !lease.session.is_closed() {
             pool.sessions.insert(server_id.to_string(), lease);
         }
     }
@@ -522,7 +574,9 @@ impl SshPool {
         Ok(result?)
     }
 
-    async fn open_sftp(session: &mut Handle<HostKeyVerifier>) -> Result<SftpSession, String> {
+    async fn sftp_stream(
+        session: &mut Handle<HostKeyVerifier>,
+    ) -> Result<russh::ChannelStream<russh::client::Msg>, String> {
         let channel = session
             .channel_open_session()
             .await
@@ -531,7 +585,11 @@ impl SshPool {
             .request_subsystem(true, "sftp")
             .await
             .map_err(|e| format!("请求 sftp 子系统失败：{e}"))?;
-        SftpSession::new(channel.into_stream())
+        Ok(channel.into_stream())
+    }
+
+    async fn open_sftp(session: &mut Handle<HostKeyVerifier>) -> Result<SftpSession, String> {
+        SftpSession::new(Self::sftp_stream(session).await?)
             .await
             .map_err(|e| format!("SFTP 初始化失败：{e}"))
     }
@@ -570,34 +628,6 @@ impl SshPool {
             .await
             .map_err(|e| format!("确认远程文件关闭失败：{e}"))?;
         Ok(data.len() as u64)
-    }
-
-    /// 上传本地文件（≤512MB）。失败时会话丢弃，下次操作自动重建。
-    pub async fn sftp_upload(
-        &self,
-        store: &Arc<Store>,
-        server_id: &str,
-        p: &ConnParams,
-        local_path: &str,
-        remote_path: &str,
-    ) -> ToolResult<u64> {
-        let meta = tokio::fs::metadata(local_path)
-            .await
-            .map_err(|e| format!("读取本地文件失败：{e}"))?;
-        if meta.len() > 512 * 1024 * 1024 {
-            return Err("文件超过 512MB 上限".into());
-        }
-        let data = tokio::fs::read(local_path)
-            .await
-            .map_err(|e| format!("读取本地文件失败：{e}"))?;
-        let mut session = self.acquire_session(store, server_id, p).await?;
-        match Self::sftp_write_bytes(&mut session, p, remote_path, &data).await {
-            Ok(n) => {
-                self.release_session(server_id, session).await;
-                Ok(n)
-            }
-            Err(e) => Err(e),
-        }
     }
 
     /// 从内存写入远程文件（AI write_file 用）。
@@ -711,6 +741,7 @@ impl SshPool {
         p: &ConnParams,
         remote_path: &str,
         cap: u64,
+        backup: bool,
     ) -> ToolResult<(Vec<u8>, u64, bool)> {
         let sftp = Self::open_sftp(&mut session.session).await?;
         check_file_open(p, &sftp, remote_path).await?;
@@ -719,7 +750,11 @@ impl SshPool {
             .open(remote_path)
             .await
             .map_err(|_| "远程文件不存在或无法读取".to_string())?;
-        let reported = file.metadata().await.ok().and_then(|meta| meta.size);
+        let before = file.metadata().await.ok();
+        let reported = before.as_ref().and_then(|meta| meta.size);
+        if backup && reported.is_none() {
+            return Err(ToolError::rejected("无法确认原文件大小，已停止覆盖"));
+        }
         let mut buf = Vec::new();
         (&mut file)
             .take(cap.saturating_add(1))
@@ -727,6 +762,15 @@ impl SshPool {
             .await
             .map_err(|e| format!("读取远程文件失败：{e}"))?;
         let truncated = buf.len() as u64 > cap;
+        if backup && !truncated {
+            let after = file.metadata().await
+                .map_err(|_| ToolError::rejected("无法复核原文件大小，已停止覆盖"))?;
+            if reported != Some(buf.len() as u64) || after.size != reported
+                || after.mtime != before.and_then(|meta| meta.mtime)
+            {
+                return Err(ToolError::rejected("原文件读取不完整或已变化，已停止覆盖"));
+            }
+        }
         let full = if truncated {
             reported.unwrap_or_default().max(buf.len() as u64)
         } else {
@@ -736,65 +780,26 @@ impl SshPool {
         Ok((buf, full, truncated))
     }
 
-    /// 受管下载使用同目录临时文件；只有确认授权仍有效且内容完整才原子发布。
-    async fn save_download(p: &ConnParams, save_path: &str, data: &[u8]) -> ToolResult<()> {
-        if p.target.is_none() {
-            return tokio::fs::write(save_path, data)
-                .await
-                .map_err(|e| format!("写入本地文件失败：{e}").into());
-        }
-        let target = std::path::Path::new(save_path);
-        let temp = target.with_file_name(format!(".{}.part", uuid::Uuid::new_v4()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(&temp)
-            .map_err(|e| format!("创建下载临时文件失败：{e}"))?;
-        let partial = PartialDownload(temp);
-        let mut file = tokio::fs::File::from_std(file);
-        file.write_all(data)
-            .await
-            .map_err(|e| format!("写入本地文件失败：{e}"))?;
-        file.flush()
-            .await
-            .map_err(|e| format!("刷新本地文件失败：{e}"))?;
-        drop(file);
-        p.check_access()?;
-        crate::ipc::dispatch_checkpoint()?;
-        std::fs::rename(&partial.0, target).map_err(|e| format!("发布下载文件失败：{e}").into())
-    }
-
-    /// 下载远程文件到本地路径。
-    pub async fn sftp_download(
+    /// 覆盖前必须能核实原文的完整性，普通预览允许截断，备份不允许。
+    pub async fn sftp_read_backup(
         &self,
         store: &Arc<Store>,
         server_id: &str,
         p: &ConnParams,
         remote_path: &str,
-        save_path: &str,
-        max: u64,
-    ) -> ToolResult<u64> {
+        cap: u64,
+    ) -> ToolResult<Vec<u8>> {
         let mut session = self.acquire_session(store, server_id, p).await?;
-        let res = Self::sftp_read_bytes(&mut session, p, remote_path, max).await;
-        match res {
-            Ok((data, _full, truncated)) => {
-                if truncated {
-                    Err(format!("文件超过 {}MB 上限", max / 1024 / 1024).into())
-                } else {
-                    let n = data.len() as u64;
-                    p.check_access()?;
-                    Self::save_download(p, save_path, &data).await?;
-                    self.release_session(server_id, session).await;
-                    Ok(n)
-                }
-            }
-            Err(e) => Err(e),
+        let (data, _, clipped) = Self::sftp_read_bytes(&mut session, p, remote_path, cap, true).await?;
+        session.generation.check()?;
+        self.release_session(server_id, session).await;
+        p.check_access()?;
+        if clipped {
+            return Err(ToolError::rejected(format!(
+                "原文件超过 {}MB 备份上限，已停止覆盖", cap / 1024 / 1024
+            )));
         }
+        Ok(data)
     }
 
     /// AI read_file：读取远程文件内容（cap 截断）。
@@ -807,7 +812,7 @@ impl SshPool {
         cap: u64,
     ) -> ToolResult<(Vec<u8>, u64, bool)> {
         let mut session = self.acquire_session(store, server_id, p).await?;
-        let res = Self::sftp_read_bytes(&mut session, p, remote_path, cap).await;
+        let res = Self::sftp_read_bytes(&mut session, p, remote_path, cap, false).await;
         match res {
             Ok(v) => {
                 self.release_session(server_id, session).await;

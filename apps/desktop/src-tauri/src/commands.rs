@@ -1,5 +1,5 @@
 //! Tauri IPC 命令层：前端唯一入口。
-//! 凭据仅在解密后短暂存在于内存；用户本人的增删改查会经由前端表单往返（属预期行为）。
+//! 资产查询只返回摘要。新增或主动更换认证信息时才从表单接收凭据。
 //! AI 侧走 MCP sidecar → ipc → ops 安全管线，结果不含凭据且已脱敏。
 
 use crate::guard::{GuardRuleScope, GuardRules};
@@ -8,7 +8,7 @@ use crate::state::AppState;
 use crate::text::{truncate, AUDIT_DETAIL_MAX, ERROR_MAX};
 use crate::vault::VaultStatus;
 use chrono::Utc;
-use shared::{AuthMethod, ServerConfig, TestResult};
+use shared::{AuthMethod, TestResult};
 use std::sync::Arc;
 use tauri::{Emitter, State};
 use uuid::Uuid;
@@ -155,7 +155,8 @@ pub struct SaveServerInput {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub auth: AuthMethod,
+    pub auth: Option<AuthMethod>,
+    pub expected_updated_at: Option<String>,
     pub group: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -178,86 +179,104 @@ fn validate(input: &SaveServerInput) -> Result<(), String> {
         return Err("端口不合法".into());
     }
     match &input.auth {
-        AuthMethod::Password { password } if password.is_empty() => Err("密码不能为空".into()),
-        AuthMethod::Key { private_key, .. } if private_key.trim().is_empty() => {
+        None if input.id.is_none() => Err("新增服务器需要认证信息".into()),
+        Some(AuthMethod::Password { password }) if password.is_empty() => Err("密码不能为空".into()),
+        Some(AuthMethod::Key { private_key, .. }) if private_key.trim().is_empty() => {
             Err("私钥内容不能为空".into())
         }
         _ => Ok(()),
     }
 }
 
-fn row_to_config(
-    dek: &[u8; crate::crypto::KEY_LEN],
-    r: &crate::store::ServerRow,
-) -> Result<ServerConfig, String> {
-    let plain = crate::crypto::decrypt(dek, &r.secret_blob)?;
-    let auth: AuthMethod =
-        serde_json::from_slice(&plain).map_err(|e| format!("凭据数据损坏: {e}"))?;
-    let tags: Vec<String> = serde_json::from_str(&r.tags).unwrap_or_default();
-    Ok(ServerConfig {
+/// 资产列表和保存回执只返回展示字段，凭据与密文都留在 Rust。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSummary {
+    id: String,
+    name: String,
+    host: String,
+    port: u16,
+    username: String,
+    auth_type: String,
+    group: Option<String>,
+    tags: Vec<String>,
+    notes: Option<String>,
+    allow_ai: bool,
+    created_at: String,
+    updated_at: String,
+}
+
+fn server_summary(r: &crate::store::ServerRow) -> ServerSummary {
+    ServerSummary {
         id: r.id.clone(),
         name: r.name.clone(),
         host: r.host.clone(),
         port: r.port,
         username: r.username.clone(),
-        auth,
+        auth_type: r.auth_type.clone(),
         group: r.group_name.clone(),
-        tags,
+        tags: serde_json::from_str(&r.tags).unwrap_or_default(),
         notes: r.notes.clone(),
         allow_ai: r.allow_ai,
         created_at: r.created_at.clone(),
         updated_at: r.updated_at.clone(),
-    })
+    }
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListServersResult {
-    pub servers: Vec<ServerConfig>,
-    /// 解密/解析失败的行（不拖垮整个列表，前端可见提示）
+    pub servers: Vec<ServerSummary>,
     pub errors: Vec<String>,
 }
 
 #[tauri::command]
 pub fn list_servers(state: State<'_, Arc<AppState>>) -> Result<ListServersResult, String> {
-    let dek = state.vault.dek().map_err(|e| e.to_string())?;
-    let rows = state.store.list()?;
-    let mut servers = Vec::new();
-    let mut errors = Vec::new();
-    for r in rows {
-        match row_to_config(&dek, &r) {
-            Ok(c) => servers.push(c),
-            Err(e) => errors.push(format!("「{}」读取失败：{e}", r.name)),
-        }
+    if !state.vault.is_unlocked() {
+        return Err("请先解锁保险库".into());
     }
-    Ok(ListServersResult { servers, errors })
+    let rows = state.store.list()?;
+    let servers = rows.iter().map(server_summary).collect();
+    Ok(ListServersResult { servers, errors: Vec::new() })
+}
+
+fn saved_credential(
+    previous: Option<&crate::store::ServerRow>,
+    input: &SaveServerInput,
+    dek: &[u8; crate::crypto::KEY_LEN],
+) -> Result<(String, Vec<u8>), String> {
+    if let Some(auth) = &input.auth {
+        let json = zeroize::Zeroizing::new(serde_json::to_vec(auth).map_err(|_| "认证信息编码失败")?);
+        return Ok((auth.kind().to_owned(), crate::crypto::encrypt(dek, &json)?));
+    }
+    let old = previous.ok_or("新增服务器需要认证信息")?;
+    if input.host.trim() != old.host || input.port != old.port || input.username.trim() != old.username {
+        return Err("连接目标已变化，请重新填写认证信息".into());
+    }
+    Ok((old.auth_type.clone(), old.secret_blob.clone()))
 }
 
 #[tauri::command]
 pub async fn save_server(
     state: State<'_, Arc<AppState>>,
     input: SaveServerInput,
-) -> Result<ServerConfig, String> {
+) -> Result<ServerSummary, String> {
     validate(&input)?;
     let dek = state.vault.dek().map_err(|e| e.to_string())?;
-    let is_new = input.id.is_none();
-    let id = input
-        .id
-        .clone()
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let ts = now();
-    let created_at = if is_new {
-        ts.clone()
-    } else {
-        state
-            .store
-            .get(&id)?
-            .map(|r| r.created_at)
-            .unwrap_or_else(|| ts.clone())
+    let previous = match &input.id {
+        Some(id) => Some(state.store.get(id)?.ok_or("服务器不存在或已被删除")?),
+        None => None,
     };
-
-    let cred_json = serde_json::to_vec(&input.auth).map_err(|e| e.to_string())?;
-    let blob = crate::crypto::encrypt(&dek, &cred_json)?;
+    if let (Some(old), Some(expected)) = (&previous, &input.expected_updated_at) {
+        if old.updated_at != *expected {
+            return Err("服务器已被更新，请刷新列表后重新编辑".into());
+        }
+    }
+    let is_new = previous.is_none();
+    let id = input.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+    let ts = now();
+    let created_at = previous.as_ref().map(|r| r.created_at.clone()).unwrap_or_else(|| ts.clone());
+    let (auth_type, blob) = saved_credential(previous.as_ref(), &input, &dek)?;
 
     let row = crate::store::ServerRow {
         id,
@@ -265,7 +284,7 @@ pub async fn save_server(
         host: input.host.trim().to_string(),
         port: input.port,
         username: input.username.trim().to_string(),
-        auth_type: input.auth.kind().to_string(),
+        auth_type,
         secret_blob: blob,
         group_name: input
             .group
@@ -288,9 +307,9 @@ pub async fn save_server(
     if is_new {
         state.store.insert(&row)?;
     } else {
-        let updated = state.store.update(&row)?;
+        let updated = state.store.update_if_current(&row, previous.as_ref())?;
         if !updated {
-            return Err("服务器不存在或已被删除".into());
+            return Err("服务器已被更新或删除，请刷新列表后重试".into());
         }
         // 主机/端口/用户/凭据变更后，旧 SSH 会话必须淘汰：连接池按 server id 复用，
         // 不淘汰会把后续命令发往旧主机，或继续以旧身份执行（审计里还显示新名字）。
@@ -304,7 +323,7 @@ pub async fn save_server(
         &format!("保存服务器「{}」（{}）", row.name, if is_new { "新增" } else { "更新" }),
         "ok",
     );
-    row_to_config(&dek, &row)
+    Ok(server_summary(&row))
 }
 
 #[tauri::command]
@@ -531,65 +550,72 @@ pub async fn test_ssh_params(
 
 /// 已保存服务器的完整 SSH 认证测试（建立连接后立即断开）。
 #[tauri::command]
-pub async fn ssh_test(state: State<'_, Arc<AppState>>, server_id: String) -> Result<TestResult, String> {
-    let cfg = ops::load_server_config(&state, &server_id)?;
-    let started = std::time::Instant::now();
-    let res = state
-        .ssh
-        .establish(&state.store, &server_id, &ops::conn_params(&cfg))
-        .await;
-    let latency = started.elapsed().as_millis() as u64;
-    match res {
-        Ok(session) => {
-            let _ = session
-                .disconnect(russh::Disconnect::ByApplication, "test", "en")
-                .await;
-            ops::audit(&state, "user", Some(&server_id), "ssh_test", "SSH 认证测试", "ok");
-            Ok(TestResult {
-                ok: true,
-                latency_ms: Some(latency),
-                message: format!("SSH 认证成功（{}，{latency}ms）", cfg.host),
-            })
+pub async fn ssh_test(state: State<'_, Arc<AppState>>, server_id: String, task_id: Option<String>) -> Result<TestResult, String> {
+    crate::ipc::with_desktop_task(task_id, async {
+        let cfg = ops::load_server_config(&state, &server_id)?;
+        let started = std::time::Instant::now();
+        let res = state
+            .ssh
+            .establish(&state.store, &server_id, &ops::conn_params(&cfg))
+            .await;
+        let latency = started.elapsed().as_millis() as u64;
+        match res {
+            Ok(session) => {
+                let _ = session
+                    .disconnect(russh::Disconnect::ByApplication, "test", "en")
+                    .await;
+                ops::audit(&state, "user", Some(&server_id), "ssh_test", "SSH 认证测试", "ok");
+                Ok(TestResult {
+                    ok: true,
+                    latency_ms: Some(latency),
+                    message: format!("SSH 认证成功（{}，{latency}ms）", cfg.host),
+                })
+            }
+            Err(e) => {
+                ops::audit(
+                    &state,
+                    "user",
+                    Some(&server_id),
+                    "ssh_test",
+                    "SSH 认证测试",
+                    &truncate(&e, ERROR_MAX),
+                );
+                Ok(TestResult { ok: false, latency_ms: Some(latency), message: e })
+            }
         }
-        Err(e) => {
-            ops::audit(
-                &state,
-                "user",
-                Some(&server_id),
-                "ssh_test",
-                "SSH 认证测试",
-                &truncate(&e, ERROR_MAX),
-            );
-            Ok(TestResult { ok: false, latency_ms: Some(latency), message: e })
-        }
-    }
+    }).await
 }
 
 // ---------- SSH 连接池 ----------
 
 #[tauri::command]
-pub async fn ssh_connect(state: State<'_, Arc<AppState>>, server_id: String) -> Result<(), String> {
-    let cfg = ops::load_server_config(&state, &server_id)?;
-    state
-        .ssh
-        .connect(&state.store, &server_id, ops::conn_params(&cfg))
-        .await?;
-    ops::audit(
-        &state,
-        "user",
-        Some(&server_id),
-        "ssh_connect",
-        &format!("连接 {}@{}:{}", cfg.username, cfg.host, cfg.port),
-        "ok",
-    );
-    Ok(())
+pub async fn ssh_connect(state: State<'_, Arc<AppState>>, server_id: String, task_id: Option<String>) -> Result<(), String> {
+    crate::ipc::with_desktop_task(task_id, async {
+        let cfg = ops::load_server_config(&state, &server_id)?;
+        if let Err(error) = state.ssh.connect(&state.store, &server_id, ops::conn_params(&cfg)).await {
+            let status = if error.contains("连接已取消") { "cancelled" } else { "failed" };
+            ops::audit(&state, "user", Some(&server_id), "ssh_connect", "连接服务器", status);
+            return Err(error);
+        }
+        ops::audit(
+            &state,
+            "user",
+            Some(&server_id),
+            "ssh_connect",
+            &format!("连接 {}@{}:{}", cfg.username, cfg.host, cfg.port),
+            "ok",
+        );
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
-pub async fn ssh_disconnect(state: State<'_, Arc<AppState>>, server_id: String) -> Result<(), String> {
-    let _ = state.ssh.disconnect(&server_id).await;
-    ops::audit(&state, "user", Some(&server_id), "ssh_disconnect", "断开连接", "ok");
-    Ok(())
+pub async fn ssh_disconnect(state: State<'_, Arc<AppState>>, server_id: String, task_id: Option<String>) -> Result<(), String> {
+    crate::ipc::with_desktop_task(task_id, async {
+        let _ = state.ssh.disconnect(&server_id).await;
+        ops::audit(&state, "user", Some(&server_id), "ssh_disconnect", "断开连接", "ok");
+        Ok(())
+    }).await
 }
 
 /// 取消进行中的手动连接（握手未完成时）。返回是否确有连接被取消。
@@ -624,10 +650,13 @@ pub async fn ssh_exec(
     server_id: String,
     command: String,
     timeout_secs: Option<u64>,
+    task_id: Option<String>,
 ) -> Result<crate::ssh::ExecResult, String> {
-    let timeout = timeout_secs.unwrap_or(30);
-    ops::run_command(&state, &server_id, &command, timeout, "manual").await
-        .map_err(|e| crate::review::display_text(&state, e.message()))
+    crate::ipc::with_desktop_task(task_id, async {
+        let timeout = timeout_secs.unwrap_or(30);
+        ops::run_command(&state, &server_id, &command, timeout, "manual").await
+            .map_err(|e| crate::review::display_text(&state, e.message()))
+    }).await
 }
 
 /// 重置某服务器的主机密钥指纹（确认服务器重装/换钥后使用）。
@@ -826,6 +855,7 @@ pub fn approvals_pending(window: tauri::WebviewWindow, state: State<'_, Arc<AppS
     // 悬浮窗只需要数量和截止时间，锁屏时主窗口也不需要操作详情。
     if window.label() != "main" || !state.vault.is_unlocked() {
         for item in &mut pending {
+            item.request_id = None;
             item.server_name.clear();
             item.server_id.clear();
             item.command.clear();
@@ -885,6 +915,8 @@ fn sanitize_audit_entries(state: &AppState, entries: &mut [crate::store::AuditEn
 }
 
 /// 审计页服务端分页：SQL 层 LIMIT/OFFSET，几百上千条不再一次拉全。
+/// 时间范围包含 start_at，不含 end_at。保留原有平铺参数，旧客户端可省略新增条件。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub fn audit_page(
     state: State<'_, Arc<AppState>>,
@@ -893,13 +925,25 @@ pub fn audit_page(
     source: Option<String>,
     session: Option<String>,
     action: Option<String>,
+    request_id: Option<String>,
+    server_id: Option<String>,
+    changes_only: Option<bool>,
+    start_at: Option<String>,
+    end_at: Option<String>,
 ) -> Result<crate::store::AuditPage, String> {
     let mut result = state.store.audit_page(
         page.unwrap_or(1),
         page_size.unwrap_or(50),
-        source.as_deref(),
-        session.as_deref(),
-        action.as_deref(),
+        crate::store::AuditFilter {
+            source: source.as_deref(),
+            session: session.as_deref(),
+            action: action.as_deref(),
+            request_id: request_id.as_deref(),
+            server_id: server_id.as_deref(),
+            changes_only: changes_only.unwrap_or(false),
+            start_at: start_at.as_deref(),
+            end_at: end_at.as_deref(),
+        },
     )?;
     sanitize_audit_entries(&state, &mut result.entries);
     Ok(result)
@@ -1016,17 +1060,36 @@ pub fn mcp_info(state: State<'_, Arc<AppState>>) -> Result<McpInfo, String> {
 
 // ---------- SFTP：界面文件传输 ----------
 
+fn begin_transfer(state: &AppState, id: &Option<String>) -> Result<crate::ssh::Transfer, String> {
+    let id = id.clone().unwrap_or_else(|| format!("desktop-{}", Uuid::new_v4()));
+    let handle = state.handle.clone();
+    state.ssh.begin_transfer(id, move |id, bytes, total| {
+        let _ = handle.emit("sftp-progress", serde_json::json!({
+            "transferId": id, "bytes": bytes, "total": total
+        }));
+    })
+}
+
+#[tauri::command]
+pub fn sftp_cancel(state: State<'_, Arc<AppState>>, transfer_id: String) -> bool {
+    state.ssh.cancel_transfer(&transfer_id)
+}
+
 #[tauri::command]
 pub async fn sftp_upload(
     state: State<'_, Arc<AppState>>,
     server_id: String,
     local_path: String,
     remote_path: String,
+    transfer_id: Option<String>,
 ) -> Result<u64, String> {
     if !state.vault.is_unlocked() {
         return Err("保险库已锁定，请先解锁".into());
     }
-    ops::sftp_upload_manual(&state, &server_id, &local_path, &remote_path).await
+    let transfer = begin_transfer(&state, &transfer_id)?;
+    crate::ipc::with_desktop_task(transfer_id, async {
+        ops::sftp_upload_manual(&state, &server_id, &local_path, &remote_path, &transfer).await
+    }).await
 }
 
 #[tauri::command]
@@ -1035,21 +1098,56 @@ pub async fn sftp_download(
     server_id: String,
     remote_path: String,
     save_path: String,
+    transfer_id: Option<String>,
 ) -> Result<u64, String> {
     if !state.vault.is_unlocked() {
         return Err("保险库已锁定，请先解锁".into());
     }
-    ops::sftp_download_manual(&state, &server_id, &remote_path, &save_path).await
+    let transfer = begin_transfer(&state, &transfer_id)?;
+    crate::ipc::with_desktop_task(transfer_id, async {
+        ops::sftp_download_manual(&state, &server_id, &remote_path, &save_path, &transfer).await
+    }).await
 }
 
 // ---------- R5：变更记录（写前备份列表 + 手动回滚） ----------
+
+/// 桌面接口采用 sizeBytes，本地登记文件和 MCP 保留已有的 size 字段。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileBackupMeta {
+    id: String,
+    server_id: String,
+    path: String,
+    size_bytes: usize,
+    ts: String,
+    encrypted: bool,
+}
+
+impl From<crate::fbackups::BackupMeta> for FileBackupMeta {
+    fn from(meta: crate::fbackups::BackupMeta) -> Self {
+        Self {
+            id: meta.id,
+            server_id: meta.server_id,
+            path: meta.path,
+            size_bytes: meta.size,
+            ts: meta.ts,
+            encrypted: meta.encrypted,
+        }
+    }
+}
 
 #[tauri::command]
 pub fn file_backups_list(
     state: State<'_, Arc<AppState>>,
     server: Option<String>,
-) -> Result<Vec<crate::fbackups::BackupMeta>, String> {
-    Ok(crate::fbackups::list(&state.dir, server.as_deref()))
+) -> Result<Vec<FileBackupMeta>, String> {
+    if !state.vault.is_unlocked() {
+        return Err("保险库已锁定，请先解锁".into());
+    }
+    Ok(crate::fbackups::list(&state.dir, server.as_deref())?
+        .into_iter()
+        .map(FileBackupMeta::from)
+        .collect())
 }
 
 #[tauri::command]
@@ -1134,9 +1232,12 @@ fn read_auto_settings(store: &crate::store::Store) -> BackupSettings {
 
 #[tauri::command]
 pub fn backup_info(state: State<'_, Arc<AppState>>) -> Result<BackupInfo, String> {
+    if !state.vault.is_unlocked() {
+        return Err("保险库已锁定，请先解锁".into());
+    }
     Ok(BackupInfo {
         settings: read_auto_settings(&state.store),
-        files: crate::backup::list_auto_backups(&state.dir),
+        files: crate::backup::list_auto_backups(&state.dir)?,
     })
 }
 
@@ -1146,10 +1247,14 @@ pub fn backup_export(
     path: String,
     password: String,
 ) -> Result<crate::backup::ExportResult, String> {
-    if !state.vault.is_unlocked() {
-        return Err("保险库已锁定，请先解锁".into());
-    }
-    let res = crate::backup::export_encrypted(&state.store, std::path::Path::new(&path), &password)?;
+    let password = zeroize::Zeroizing::new(password);
+    let dek = state.vault.dek().map_err(|e| e.to_string())?;
+    let res = crate::backup::export_encrypted(
+        &state.store,
+        std::path::Path::new(&path),
+        &password,
+        &dek,
+    )?;
     ops::audit(&state, "user", None, "backup_export", &truncate(&path, 300), &format!("{} 台", res.count));
     Ok(res)
 }
@@ -1161,13 +1266,15 @@ pub fn backup_restore(
     password: String,
     mode: String,
 ) -> Result<crate::backup::RestoreResult, String> {
-    // 恢复会写资产表：必须处于解锁状态，才能拿到当前 DEK 校验备份凭据
-    if !state.vault.is_unlocked() {
-        return Err("保险库已锁定，请先解锁再恢复备份".into());
-    }
+    let password = zeroize::Zeroizing::new(password);
     let dek = state.vault.dek().map_err(|e| e.to_string())?;
-    let payload = crate::backup::read_payload(std::path::Path::new(&path), &password)?;
-    let res = crate::backup::restore_payload(&state.store, &payload, &mode, &dek)?;
+    let res = crate::backup::restore_encrypted(
+        &state.store,
+        std::path::Path::new(&path),
+        &password,
+        &mode,
+        &dek,
+    )?;
     ops::audit(
         &state,
         "user",
@@ -1195,6 +1302,9 @@ pub fn auto_backup_save_settings(
     keep: u32,
     interval_hours: u32,
 ) -> Result<BackupInfo, String> {
+    if !state.vault.is_unlocked() {
+        return Err("保险库已锁定，请先解锁".into());
+    }
     state.store.set_meta("auto_backup_enabled", if enabled { "1" } else { "0" })?;
     state.store.set_meta("auto_backup_keep", &keep.clamp(1, 50).to_string())?;
     state.store.set_meta("auto_backup_interval_hours", &interval_hours.clamp(1, 168).to_string())?;
@@ -1208,7 +1318,7 @@ pub fn auto_backup_save_settings(
     );
     Ok(BackupInfo {
         settings: read_auto_settings(&state.store),
-        files: crate::backup::list_auto_backups(&state.dir),
+        files: crate::backup::list_auto_backups(&state.dir)?,
     })
 }
 
@@ -1225,6 +1335,9 @@ pub fn auto_backup_restore(
 
 #[tauri::command]
 pub fn auto_backup_delete(state: State<'_, Arc<AppState>>, name: String) -> Result<(), String> {
+    if !state.vault.is_unlocked() {
+        return Err("保险库已锁定，请先解锁".into());
+    }
     crate::backup::delete_auto_backup(&state.dir, &name)?;
     ops::audit(&state, "user", None, "auto_backup_delete", &name, "ok");
     Ok(())
@@ -1233,6 +1346,67 @@ pub fn auto_backup_delete(state: State<'_, Arc<AppState>>, name: String) -> Resu
 #[cfg(test)]
 mod tests {
     use super::find_sidecar_in_dir;
+
+    #[test]
+    fn summary_and_edits_never_return_stored_credentials() {
+        use super::*;
+        let row = crate::store::ServerRow {
+            id: "test".into(), name: "测试资产".into(), host: "localhost".into(),
+            port: 22, username: "test".into(), auth_type: "key".into(),
+            secret_blob: vec![1, 2, 3], group_name: None, tags: "[]".into(),
+            notes: None, allow_ai: false, created_at: now(), updated_at: now(), sort_order: 0,
+        };
+        let summary = serde_json::to_value(server_summary(&row)).unwrap();
+        assert_eq!(summary["authType"], "key");
+        for field in ["auth", "password", "privateKey", "passphrase", "secretBlob"] {
+            assert!(summary.get(field).is_none());
+        }
+        let mut input: SaveServerInput = serde_json::from_value(summary).unwrap();
+        let dek = [7; crate::crypto::KEY_LEN];
+        assert_eq!(saved_credential(Some(&row), &input, &dek).unwrap().1, row.secret_blob);
+        assert!(saved_credential(None, &input, &dek).is_err());
+        input.port += 1;
+        assert!(saved_credential(Some(&row), &input, &dek).is_err());
+
+        let db = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        db.insert(&row).unwrap();
+        let mut next = row.clone();
+        next.notes = Some("仅编辑备注".into());
+        assert!(db.update_if_current(&next, Some(&row)).unwrap());
+        db.update_secret_blob(&row.id, &[4]).unwrap();
+        assert!(!db.update_if_current(&next, Some(&row)).unwrap());
+        assert_eq!(db.get(&row.id).unwrap().unwrap().secret_blob, vec![4]);
+    }
+
+    #[tokio::test]
+    async fn manual_requests_only_correlate_audit_within_their_task() {
+        let db = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        crate::ipc::with_desktop_task(Some("desktop-1".into()), async {
+            assert!(crate::ipc::current_call().is_none());
+            db.insert_audit(&super::now(), "", "manual", Some("test"), "测试", "ssh_exec", "", "unknown").unwrap();
+        }).await;
+        assert!(crate::ipc::request_id().is_none());
+        let page = db.audit_page(1, 20, crate::store::AuditFilter {
+            request_id: Some("desktop-1"), ..Default::default()
+        }).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.entries[0].result_status, "unknown");
+        crate::ipc::with_desktop_task(Some("other".into()), async {
+            assert!(crate::ipc::request_id().is_none());
+        }).await;
+    }
+
+    #[test]
+    fn file_backup_size_uses_desktop_field_without_changing_registry() {
+        let legacy: crate::fbackups::BackupMeta = serde_json::from_value(serde_json::json!({
+            "id": "old", "serverId": "s", "path": "/demo", "size": 17, "ts": "2026"
+        }))
+        .unwrap();
+        let meta = serde_json::to_value(super::FileBackupMeta::from(legacy)).unwrap();
+        assert_eq!(meta["sizeBytes"], 17);
+        assert_eq!(meta["encrypted"], false);
+        assert!(meta.get("size").is_none());
+    }
 
     #[test]
     fn find_sidecar_ignores_debug_artifacts_on_windows() {

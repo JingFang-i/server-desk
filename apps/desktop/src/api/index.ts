@@ -19,7 +19,7 @@ export interface ServerConfig {
   host: string;
   port: number;
   username: string;
-  auth: AuthMethod;
+  authType: "password" | "key";
   group: string | null;
   tags: string[];
   notes: string | null;
@@ -34,7 +34,8 @@ export interface SaveServerInput {
   host: string;
   port: number;
   username: string;
-  auth: AuthMethod;
+  auth: AuthMethod | null;
+  expectedUpdatedAt: string | null;
   group: string | null;
   tags: string[];
   notes: string | null;
@@ -68,7 +69,14 @@ export interface ConnInfo {
   status: ConnStatus;
 }
 
+export interface FloatPreferences {
+  opacity: number;
+  alwaysOnTop: boolean;
+  autoCompact: boolean;
+}
+
 export interface ExecResult {
+  status: import("./callOutcome").CallOutcome;
   stdout: string;
   stderr: string;
   exitCode: number | null;
@@ -85,6 +93,7 @@ export interface ApprovalReview {
 }
 
 export interface PendingApproval {
+  requestId?: string | null;
   preview?: { targets: string[]; changes: string | null; truncated: boolean };
   id: string;
   serverId: string;
@@ -149,6 +158,14 @@ export type AuditAction =
   | "notify_test"
   | "float_window";
 
+export interface AuditFilter {
+  requestId?: string;
+  serverId?: string;
+  changesOnly?: boolean;
+  startAt?: string;
+  endAt?: string;
+}
+
 export interface AuditPage {
   entries: AuditEntry[];
   total: number;
@@ -168,8 +185,9 @@ export interface AuditEntry {
   outcome: string;
   session: string;
   requestId: string;
-  /** 由后端 SQL 判定的成功标志（不再由前端猜 outcome 前缀） */
+  /** 后端统一分类，兼容历史审计记录 */
   ok: boolean;
+  resultStatus?: import("./callOutcome").CallOutcome | "pending" | "cancelled";
 }
 
 export interface FileBackupMeta {
@@ -341,15 +359,15 @@ export const api = {
     invoke<TestResult>("test_connection", { host, port }),
   testSshParams: (input: TestSshInput) =>
     invoke<TestResult>("test_ssh_params", { input }),
-  sshTest: (serverId: string) => invoke<TestResult>("ssh_test", { serverId }),
+  sshTest: (serverId: string, taskId?: string) => invoke<TestResult>("ssh_test", { serverId, taskId }),
   // SSH 连接池
-  sshConnect: (serverId: string) => invoke<void>("ssh_connect", { serverId }),
+  sshConnect: (serverId: string, taskId?: string) => invoke<void>("ssh_connect", { serverId, taskId }),
   /** 取消进行中的连接（握手未完成时）：返回是否确有连接被取消 */
   sshConnectCancel: (serverId: string) => invoke<boolean>("ssh_connect_cancel", { serverId }),
-  sshDisconnect: (serverId: string) => invoke<void>("ssh_disconnect", { serverId }),
+  sshDisconnect: (serverId: string, taskId?: string) => invoke<void>("ssh_disconnect", { serverId, taskId }),
   sshStatus: () => invoke<ConnInfo[]>("ssh_status"),
-  sshExec: (serverId: string, command: string, timeoutSecs?: number) =>
-    invoke<ExecResult>("ssh_exec", { serverId, command, timeoutSecs }),
+  sshExec: (serverId: string, command: string, timeoutSecs?: number, taskId?: string) =>
+    invoke<ExecResult>("ssh_exec", { serverId, command, timeoutSecs, taskId }),
   sshResetHostkey: (serverId: string) => invoke<void>("ssh_reset_hostkey", { serverId }),
   // AI 安全管线 / 审批 / 审计 / MCP
   guardInfo: () => invoke<GuardInfo>("guard_info"),
@@ -361,8 +379,8 @@ export const api = {
     invoke<void>("approval_decide", { id, approve }),
   auditList: (limit?: number, source?: string, session?: string, action?: string) =>
     invoke<AuditEntry[]>("audit_list", { limit, source, session, action }),
-  auditPage: (page: number, pageSize: number, source?: string, session?: string, action?: string) =>
-    invoke<AuditPage>("audit_page", { page, pageSize, source, session, action }),
+  auditPage: (page: number, pageSize: number, source?: string, session?: string, action?: string, filter: AuditFilter = {}) =>
+    invoke<AuditPage>("audit_page", { page, pageSize, source, session, action, ...filter }),
   auditSessions: () => invoke<string[]>("audit_sessions"),
   auditFailures: () => invoke<number>("audit_failures"),
   mcpInfo: () => invoke<McpInfo>("mcp_info"),
@@ -370,10 +388,13 @@ export const api = {
   /** 打开主窗口（悬浮窗调用）；page 可指定落地页，如 "approvals" */
   showMainWindow: (page?: string) => invoke<void>("show_main_window", { page: page ?? null }),
   /** 在悬浮窗上弹出原生右键菜单（选项通过 float-menu 事件回到前端） */
-  floatParking: (mode: "auto" | "park" | "restore") => invoke<boolean>("float_parking", { mode }),
+  floatParking: (mode: "auto" | "park" | "restore" | "compact" | "expand") => invoke<boolean>("float_parking", { mode }),
   floatContextMenu: () => invoke<void>("float_context_menu"),
   /** 悬浮窗开关的持久化状态（默认开启） */
   getFloatEnabled: () => invoke<boolean>("get_float_enabled"),
+  getFloatPreferences: () => invoke<FloatPreferences>("get_float_preferences"),
+  setFloatPreferences: (patch: Partial<FloatPreferences>) =>
+    invoke<FloatPreferences>("set_float_preferences", { ...patch }),
   /** 开关悬浮窗并持久化：关闭后下次启动不再自动出现 */
   setFloatEnabled: (enabled: boolean) =>
     invoke<void>("set_float_enabled", { enabled }),
@@ -412,8 +433,9 @@ export const api = {
   fileBackupRestore: (serverId: string, backupId: string) =>
     invoke<number>("file_backup_restore", { serverId, backupId }),
   // SFTP 文件传输（返回字节数）
-  sftpUpload: (serverId: string, localPath: string, remotePath: string) =>
-    invoke<number>("sftp_upload", { serverId, localPath, remotePath }),
-  sftpDownload: (serverId: string, remotePath: string, savePath: string) =>
-    invoke<number>("sftp_download", { serverId, remotePath, savePath }),
+  sftpCancel: (transferId: string) => invoke<boolean>("sftp_cancel", { transferId }),
+  sftpUpload: (serverId: string, localPath: string, remotePath: string, transferId: string) =>
+    invoke<number>("sftp_upload", { serverId, localPath, remotePath, transferId }),
+  sftpDownload: (serverId: string, remotePath: string, savePath: string, transferId: string) =>
+    invoke<number>("sftp_download", { serverId, remotePath, savePath, transferId }),
 };

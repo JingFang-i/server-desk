@@ -1,8 +1,6 @@
 import { createApp } from "vue";
 import { createPinia } from "pinia";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import App from "./App.vue";
-import FloatApp from "./FloatApp.vue";
 import "./styles.css";
 
 /**
@@ -20,10 +18,11 @@ function windowLabel(): string {
   }
 }
 
-if (windowLabel() === "activity-float") {
-  // 透明窗口：全局 styles.css 给 body 上的深色底会挡住圆角与流光边
-  document.documentElement.classList.add("is-float");
-  createApp(FloatApp).use(createPinia()).mount("#app");
-} else {
-  createApp(App).use(createPinia()).mount("#app");
+async function mountWindow() {
+  const floating = windowLabel() === "activity-float";
+  if (floating) document.documentElement.classList.add("is-float");
+  const root = floating ? await import("./FloatApp.vue") : await import("./App.vue");
+  createApp(root.default).use(createPinia()).mount("#app");
 }
+
+void mountWindow();

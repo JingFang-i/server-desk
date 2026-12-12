@@ -110,6 +110,28 @@ pub struct AuditPage {
     pub page_size: i64,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct AuditFilter<'a> {
+    pub source: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub action: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    pub server_id: Option<&'a str>,
+    pub changes_only: bool,
+    pub start_at: Option<&'a str>,
+    pub end_at: Option<&'a str>,
+}
+
+const FILE_CHANGES: &[&str] = &[
+    shared::action::MCP_WRITE_FILE,
+    shared::action::MCP_APPEND_FILE,
+    shared::action::MCP_UPLOAD_FILE,
+    shared::action::MCP_RESTORE_FILE,
+    "file_backup_restore",
+    "sftp_write",
+    "sftp_upload",
+];
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditEntry {
@@ -124,9 +146,76 @@ pub struct AuditEntry {
     pub outcome: String,
     pub session: String,
     pub request_id: String,
-    /// 由 SQL 统一判定「是否成功」：前端不再靠 `outcome.startsWith("ok")` 猜。
-    /// 成功 = ok / ok:... / exit=Some(0)（且未读超时）。
+    /// 结果分类兼容旧版写入的统计摘要，保留原文供用户核查。
+    pub result_status: &'static str,
     pub ok: bool,
+}
+
+/// 旧版没有独立的结果列。仅对已知动作解析相应的成功格式，避免误判错误消息。
+fn audit_result(action: &str, outcome: &str) -> &'static str {
+    use shared::action::*;
+    let lower = outcome.trim().to_ascii_lowercase();
+    let value = lower.as_str();
+    match value {
+        "timeout" | "timed_out" => return "timeout",
+        "rejected" | "blocked" | "denied" => return "rejected",
+        "cancelled" | "传输已取消" => return "cancelled",
+        "unknown" => return "unknown",
+        "not_dispatched" => return "not_dispatched",
+        "partial" => return "partial",
+        "failed" | "error" => return "failed",
+        _ if value.starts_with("blocked:") => return "rejected",
+        _ if action == MCP_APPROVAL_REQUESTED => return "pending",
+        "ok" | "success" => return "success",
+        _ if value.starts_with("ok:") || value.starts_with("ok ") => return "success",
+        _ if value.starts_with("exit=") && value.contains("timed_out") => return "timeout",
+        _ if value.starts_with("exit=some(0)") => return "success",
+        _ if value.starts_with("exit=none") => return "unknown",
+        _ => {}
+    }
+
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let bytes = |s: &str| s.strip_prefix("bytes=").is_some_and(number);
+    let identifier = |s: &str, prefix: &str| s.strip_prefix(prefix).is_some_and(|id| {
+        !id.is_empty() && !id.contains(char::is_whitespace)
+    });
+    let written = |s: &str| bytes(s) || s.split_once(' ')
+        .is_some_and(|(n, id)| bytes(n) && identifier(id, "backup="));
+    let success = match action {
+        "notify_test" => matches!(value, "accepted" | "submitted"),
+        MCP_APPROVAL_GRANTED => value == "batch",
+        MCP_EXEC_BATCH => {
+            if let Some((ok, total)) = value.strip_prefix("done ok=").and_then(|s| s.split_once('/')) {
+                if let (Ok(ok), Ok(total)) = (ok.parse::<u64>(), total.parse::<u64>()) {
+                    if ok > 0 && ok < total { return "partial"; }
+                    return if total > 0 && ok == total { "success" } else { "failed" };
+                }
+            }
+            false
+        }
+        MCP_READ_FILE | "sftp_read" => value.strip_prefix("size=")
+            .and_then(|s| s.split_once(" truncated="))
+            .is_some_and(|(size, cut)| number(size) && matches!(cut, "true" | "false")),
+        MCP_WRITE_FILE | MCP_UPLOAD_FILE | "sftp_write" => written(value),
+        MCP_RESTORE_FILE | "file_backup_restore" => value.split_once(' ')
+            .is_some_and(|(id, n)| (identifier(id, "backup=") || identifier(id, "source=")) && written(n)),
+        MCP_DOWNLOAD_FILE => bytes(value.split_once(" → ").map_or(value, |(n, _)| n)),
+        MCP_APPEND_FILE | "sftp_upload" | "sftp_download" => bytes(value),
+        "backup_export" | "backup_restore" | "auto_backup_restore" => {
+            value.strip_suffix(" 台").is_some_and(number)
+        }
+        _ => false,
+    };
+    if success { "success" } else { "failed" }
+}
+
+/// 与审计写入使用同一 UTC 格式，允许索引按起止时间检索，并保留亚毫秒精度。
+fn audit_boundary(value: Option<&str>) -> Result<Option<String>, String> {
+    value.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .map(|t| t.with_timezone(&chrono::Utc).to_rfc3339())
+            .map_err(|_| "审计时间格式无效，请使用含时区的 ISO 日期时间".to_string())
+    }).transpose()
 }
 
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerRow> {
@@ -257,6 +346,14 @@ impl Store {
                 .map_err(|e| format!("迁移审计表失败: {e}"))?;
             }
         }
+        // 旧库补齐 request_id、session 后再建索引。
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_audit_request ON audit_log(request_id);
+             CREATE INDEX IF NOT EXISTS idx_audit_server ON audit_log(server_id);
+             CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
+             CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session);
+             CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);",
+        ).map_err(|e| format!("创建审计索引失败: {e}"))?;
         reconcile_expired_calls(&conn)?;
         retire_legacy_secret_refs(&conn).map_err(|e| format!("迁移旧版凭据引用失败: {e}"))?;
 
@@ -360,13 +457,19 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn update(&self, r: &ServerRow) -> Result<bool, String> {
+        self.update_if_current(r, None)
+    }
+
+    /// 读取旧凭据到写回期间若发生了换钥或恢复，禁止旧编辑覆盖新凭据。
+    pub fn update_if_current(&self, r: &ServerRow, expected: Option<&ServerRow>) -> Result<bool, String> {
         let conn = self.lock()?;
         let n = conn
             .execute(
                 "UPDATE servers SET name=?2, host=?3, port=?4, username=?5, auth_type=?6, \
                  secret_blob=?7, group_name=?8, tags=?9, notes=?10, allow_ai=?11, updated_at=?12 \
-                 WHERE id=?1",
+                 WHERE id=?1 AND (?13 IS NULL OR (updated_at=?13 AND secret_blob=?14))",
                 params![
                     r.id,
                     r.name,
@@ -379,7 +482,9 @@ impl Store {
                     r.tags,
                     r.notes,
                     r.allow_ai as i64,
-                    r.updated_at
+                    r.updated_at,
+                    expected.map(|old| &old.updated_at),
+                    expected.map(|old| &old.secret_blob)
                 ],
             )
             .map_err(|e| format!("更新失败: {e}"))?;
@@ -660,7 +765,7 @@ impl Store {
 
     /// 查询审计记录。`source` / `session` 传空或 "all" 表示不过滤；
     /// 会话过滤在 SQL 层完成，不再只筛前端最近 200 行。
-    /// 兼容入口：取最新 limit 条（第一页），变更记录页等仍在用。
+    /// 兼容入口：取最新 limit 条（第一页）。
     pub fn audit_list(
         &self,
         limit: i64,
@@ -668,9 +773,8 @@ impl Store {
         session: Option<&str>,
         action: Option<&str>,
     ) -> Result<Vec<AuditEntry>, String> {
-        Ok(self
-            .audit_page(1, limit.min(1000), source, session, action)?
-            .entries)
+        let filter = AuditFilter { source, session, action, ..Default::default() };
+        Ok(self.audit_page(1, limit, filter)?.entries)
     }
 
     /// 服务端分页查询审计：SQL 层 LIMIT/OFFSET + COUNT(*)，
@@ -679,59 +783,84 @@ impl Store {
         &self,
         page: i64,
         page_size: i64,
-        source: Option<&str>,
-        session: Option<&str>,
-        action: Option<&str>,
+        filter: AuditFilter<'_>,
     ) -> Result<AuditPage, String> {
-        let conn = self.lock()?;
+        use rusqlite::{params_from_iter, types::Value};
         let page = page.max(1);
         let page_size = page_size.clamp(10, 500);
-        let source = source.filter(|s| !s.is_empty() && *s != "all").unwrap_or("");
-        let session = session.filter(|s| !s.is_empty() && *s != "all").unwrap_or("");
-        let action = action.filter(|s| !s.is_empty() && *s != "all").unwrap_or("");
+        let start = audit_boundary(filter.start_at)?;
+        let end = audit_boundary(filter.end_at)?;
+        if matches!((&start, &end), (Some(s), Some(e)) if s >= e) {
+            return Err("审计开始时间必须早于结束时间".into());
+        }
+        // 只拼接固定条件，值统一绑定。计数和翻页复用同一组条件。
+        let mut conditions = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+        for (condition, value) in [
+            ("a.source = ?", filter.source.filter(|s| *s != "all")),
+            ("a.session = ?", filter.session.filter(|s| *s != "all")),
+            ("a.action = ?", filter.action.filter(|s| *s != "all")),
+            ("a.request_id = ?", filter.request_id),
+            ("a.server_id = ?", filter.server_id),
+            ("a.ts >= ?", start.as_deref()),
+            ("a.ts < ?", end.as_deref()),
+        ] {
+            if let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) {
+                conditions.push(condition.to_owned());
+                values.push(Value::Text(s.to_owned()));
+            }
+        }
+        if filter.changes_only {
+            let placeholders = vec!["?"; FILE_CHANGES.len()].join(",");
+            conditions.push(format!("a.action IN ({placeholders})"));
+            values.extend(FILE_CHANGES.iter().map(|s| Value::Text((*s).to_owned())));
+        }
+        let clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<AuditEntry> {
+            let action: String = r.get(5)?;
+            let outcome: String = r.get(7)?;
+            let result_status = audit_result(&action, &outcome);
             Ok(AuditEntry {
                 id: r.get(0)?,
                 ts: r.get(1)?,
                 source: r.get(2)?,
                 server_id: r.get(3)?,
                 server_name: r.get(4)?,
-                action: r.get(5)?,
+                action,
                 detail: r.get(6)?,
-                outcome: r.get(7)?,
+                outcome,
                 session: r.get(8)?,
-                ok: r.get::<_, i64>(9)? != 0,
-                request_id: r.get(10)?,
+                request_id: r.get(9)?,
+                result_status,
+                ok: result_status == "success",
             })
         };
         // server_name 为空的历史记录：按 server_id 关联当前服务器名补全（改名/删除后可读性最好）
         const SELECT: &str = "SELECT a.id,a.ts,a.source,a.server_id,\
              COALESCE(NULLIF(a.server_name,''), s.name, ''),\
-             a.action,a.detail,a.outcome,a.session,\
-             CASE WHEN lower(a.outcome) IN ('ok','success') \
-                    OR lower(a.outcome) LIKE 'ok:%' \
-                    OR lower(a.outcome) LIKE 'ok %' \
-                    OR (lower(a.outcome) LIKE 'exit=some(0)%' \
-                        AND lower(a.outcome) NOT LIKE '%timed_out%') \
-                  THEN 1 ELSE 0 END, a.request_id \
+             a.action,a.detail,a.outcome,a.session,a.request_id \
              FROM audit_log a LEFT JOIN servers s ON s.id = a.server_id";
-        const WHERE: &str = "WHERE (?1 = '' OR a.source = ?1) AND (?2 = '' OR a.session = ?2) \
-              AND (?3 = '' OR a.action = ?3)";
+        let conn = self.lock()?;
         let total: i64 = conn
             .query_row(
-                &format!("SELECT COUNT(*) FROM audit_log a LEFT JOIN servers s ON s.id = a.server_id {WHERE}"),
-                params![source, session, action],
+                &format!("SELECT COUNT(*) FROM audit_log a {clause}"),
+                params_from_iter(&values),
                 |r| r.get(0),
             )
             .map_err(|e| format!("查询审计失败: {e}"))?;
-        let offset = (page - 1) * page_size;
+        values.push(page_size.into());
+        values.push((page - 1).saturating_mul(page_size).into());
         let mut stmt = conn
             .prepare(&format!(
-                "{SELECT} {WHERE} ORDER BY a.id DESC LIMIT ?4 OFFSET ?5"
+                "{SELECT} {clause} ORDER BY a.id DESC LIMIT ? OFFSET ?"
             ))
             .map_err(|e| format!("查询审计失败: {e}"))?;
         let rows = stmt
-            .query_map(params![source, session, action, page_size, offset], map_row)
+            .query_map(params_from_iter(&values), map_row)
             .map_err(|e| format!("查询审计失败: {e}"))?;
         let mut entries = Vec::new();
         for r in rows {
@@ -1192,18 +1321,114 @@ mod tests {
                 .insert_audit(&ts, "s-p", "ai", None, "", "mcp_exec_command", "d", "ok")
                 .unwrap();
         }
-        let p1 = store.audit_page(1, 10, Some("ai"), Some("s-p"), None).unwrap();
+        let filter = AuditFilter { source: Some("ai"), session: Some("s-p"), ..Default::default() };
+        let p1 = store.audit_page(1, 10, filter).unwrap();
         assert_eq!(p1.total, 25);
         assert_eq!(p1.entries.len(), 10);
-        let p3 = store.audit_page(3, 10, Some("ai"), Some("s-p"), None).unwrap();
+        let p3 = store.audit_page(3, 10, filter).unwrap();
         assert_eq!(p3.entries.len(), 5);
-        let empty = store.audit_page(9, 10, Some("ai"), Some("s-p"), None).unwrap();
+        let empty = store.audit_page(9, 10, filter).unwrap();
         assert!(empty.entries.is_empty());
         assert_eq!(empty.total, 25);
         // session 筛选影响 total
-        let none = store.audit_page(1, 10, Some("ai"), Some("other"), None).unwrap();
+        let none = store.audit_page(1, 10, AuditFilter { session: Some("other"), ..filter }).unwrap();
         assert_eq!(none.total, 0);
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn audit_write_failure_cannot_publish_a_success_receipt() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let deadline = shared::unix_ms() + 60_000;
+        store.reserve_call("req", "write_file", "s1", deadline).unwrap();
+        store.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log
+             BEGIN SELECT RAISE(ABORT, '模拟审计存储不可用'); END;",
+        ).unwrap();
+        assert!(store.finish_call("req", "success").is_err());
+        assert!(store.insert_audit("ts", "s1", "manual", None, "", "sftp_write", "", "bytes=1").is_err());
+        assert!(store.audit_list(10, None, None, None).unwrap().is_empty());
+        assert_eq!(store.call_receipt("req").unwrap()["status"], "running");
+        store.lock().unwrap().execute_batch("DROP TRIGGER fail_audit").unwrap();
+        store.finish_call("req", "unknown").unwrap();
+        let result = store.audit_page(1, 10, AuditFilter {
+            request_id: Some("req"), ..Default::default()
+        }).unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.entries[0].result_status, "unknown");
+        assert!(!result.entries[0].ok);
+    }
+
+    #[test]
+    fn audit_recognizes_legacy_outcomes_only_for_their_actions() {
+        for (action, outcome, expected) in [
+            ("mcp_write_file", "bytes=512 backup=id", "success"),
+            ("sftp_write", "bytes=0", "success"),
+            ("sftp_upload", "bytes=512", "success"),
+            ("sftp_download", "bytes=512", "success"),
+            ("sftp_upload", "传输已取消", "cancelled"),
+            ("notify_test", "accepted", "success"),
+            ("mcp_download_file", "bytes=512 → /tmp/目录 名", "success"),
+            ("mcp_upload_file", "bytes=512", "success"),
+            ("mcp_upload_file", "bytes=512 backup=id", "success"),
+            ("mcp_append_file", "bytes=512", "success"),
+            ("mcp_restore_file", "backup=id bytes=512", "success"),
+            ("mcp_restore_file", "source=id bytes=512 backup=id2", "success"),
+            ("mcp_restore_file", "source=id bytes=512", "success"),
+            ("file_backup_restore", "backup=id bytes=512", "success"),
+            ("mcp_read_file", "size=16 truncated=false", "success"),
+            ("sftp_read", "size=4096 truncated=true", "success"),
+            ("backup_restore", "3 台", "success"),
+            ("mcp_exec_batch", "done ok=3/3", "success"),
+            ("mcp_exec_batch", "done ok=2/3", "partial"),
+            ("mcp_exec_batch", "done ok=0/3", "failed"),
+            ("mcp_approval_granted", "batch", "success"),
+            ("mcp_approval_requested", "file_write", "pending"),
+            ("mcp_approval_requested", "rejected", "rejected"),
+            ("mcp_write_file", "blocked:readonly", "rejected"),
+            ("mcp_call_finished", "unknown", "unknown"),
+            ("mcp_call_finished", "not_dispatched", "not_dispatched"),
+            ("ssh_exec", "exit=Some(0) timed_out", "timeout"),
+            ("ssh_exec", "bytes=512", "failed"),
+            ("sftp_upload", "bytes=512 error", "failed"),
+            ("mcp_write_file", "bytes=failed", "failed"),
+            ("mcp_restore_file", "backup=id bytes=", "failed"),
+        ] {
+            assert_eq!(audit_result(action, outcome), expected, "{action} {outcome}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_change_filters_apply_before_pagination_and_keep_original_outcome() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let insert = |ts: &str, server: &str, action: &str| {
+            store.insert_audit(ts, "s1", "manual", Some(server), "服务器", action, "", "bytes=16").unwrap();
+        };
+        let start = "2026-12-11T16:00:00+00:00";
+        crate::ipc::with_desktop_task(Some("desktop-test".into()), async {
+            for _ in 0..12 { insert(start, "srv1", "sftp_write"); }
+            insert("2026-12-12T15:59:59.999999+00:00", "srv1", "sftp_upload");
+            insert("2026-12-11T15:59:59.999999+00:00", "srv1", "sftp_upload");
+            insert("2026-12-12T16:00:00+00:00", "srv1", "sftp_upload");
+            insert(start, "srv2", "sftp_write");
+            for _ in 0..30 { insert(start, "srv1", "sftp_download"); }
+        }).await;
+        insert(start, "srv1", "sftp_write");
+        let filter = AuditFilter {
+            request_id: Some("desktop-test"), server_id: Some("srv1"), changes_only: true,
+            start_at: Some("2026-12-12T00:00:00+08:00"), end_at: Some("2026-12-12T16:00:00.000Z"),
+            ..Default::default()
+        };
+        let page = store.audit_page(2, 10, filter).unwrap();
+        assert_eq!((page.total, page.entries.len()), (13, 3));
+        assert!(page.entries.iter().all(|e| e.ok && e.request_id == "desktop-test" && e.outcome == "bytes=16"));
+        let query = |f| store.audit_page(1, 10, f);
+        assert_eq!(query(AuditFilter { action: Some("sftp_upload"), ..filter }).unwrap().total, 1);
+        assert_eq!(query(AuditFilter { changes_only: false, ..filter }).unwrap().total, 43);
+        assert_eq!(query(AuditFilter { request_id: Some(""), ..filter }).unwrap().total, 14);
+        assert_eq!(query(AuditFilter { request_id: Some("desktop-%"), ..filter }).unwrap().total, 0);
+        assert!(query(AuditFilter { end_at: filter.start_at, ..filter }).is_err());
+        assert!(query(AuditFilter { start_at: Some("bad"), ..filter }).is_err());
     }
 
     #[test]

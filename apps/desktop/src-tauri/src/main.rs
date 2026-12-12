@@ -161,26 +161,25 @@ fn main() {
                 let _ = match event.id().as_ref() {
                     "menu-check-update" => handle.emit("menu-check-update", ()),
                     "menu-lock-vault" => handle.emit("menu-lock-vault", ()),
-                    // 悬浮窗右键菜单：选项转给前端处理。
-                    // 与 float.rs 里的窗口级监听同时保留——弹出式菜单的事件按窗口分发，
-                    // 两条路径都接一遍，动作本身幂等，重复触发无副作用。
-                    "float-open-main" => handle.emit("float-menu", "open-main"),
-                    "float-history" => handle.emit("float-menu", "history"),
-                    "float-hide" => handle.emit("float-menu", "hide"),
+                    id if id.starts_with("float-") => match float::handle_menu_event(handle, id) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            eprintln!("悬浮窗菜单操作失败：{error}");
+                            handle.emit("float-preferences-error", error)
+                        }
+                    },
                     _ => Ok(()),
                 };
             });
 
-            // 空闲自动锁巡检：每 30s 检查一次，锁上时广播事件给前端
+            // 过期后的首次取密钥和定时巡检都能及时锁定两个窗口。
             let vault_for_lock = vault.clone();
             let handle = app.handle().clone();
+            vault.on_expired(move || { let _ = handle.emit("vault-locked", ()); });
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    if vault_for_lock.check_auto_lock() {
-                        eprintln!("保险库：空闲超时已自动锁定");
-                        let _ = handle.emit("vault-locked", ());
-                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    vault_for_lock.check_auto_lock();
                 }
             });
 
@@ -415,6 +414,8 @@ fn main() {
             float::hide_float_window,
             float::float_context_menu,
             float::float_parking,
+            float::get_float_preferences,
+            float::set_float_preferences,
             float::get_float_enabled,
             float::set_float_enabled,
             // 审批
@@ -443,6 +444,7 @@ fn main() {
             // SFTP 文件传输
             commands::sftp_upload,
             commands::sftp_download,
+            commands::sftp_cancel,
             // 变更记录
             commands::file_backups_list,
             commands::file_backup_restore,
