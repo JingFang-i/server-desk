@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { NAlert, NButton, NCard, NEmpty, NIcon, NSpin, NTag, useMessage } from "naive-ui";
 import { CheckmarkCircleOutline, RefreshOutline, ServerOutline, TimerOutline } from "@vicons/ionicons5";
 
@@ -17,7 +17,11 @@ const deciding = reactive(new Map<string, boolean>());
 const errors = reactive(new Map<string, string>());
 const handled = new Set<string>();
 let timer: number | undefined;
-const props = defineProps<{ snapshot?: PendingApproval[] | null }>();
+const props = defineProps<{ snapshot?: PendingApproval[] | null; focusRequest?: { id: string } | null }>();
+const page = ref<HTMLElement>();
+const targetId = ref("");
+const missingTarget = ref(false);
+let located: { id: string } | null = null;
 
 function secondsLeft(expiresAt: string) {
   return Math.max(0, Math.ceil((Date.parse(expiresAt) - now.value) / 1000));
@@ -28,8 +32,16 @@ const sorted = computed(() => [...items.value].sort(
 ));
 
 // 全局提醒负责订阅与兜底轮询，审批页只消费同一份快照。
-watch(() => props.snapshot, next => {
-  if (next === undefined) return;
+watch([() => props.snapshot, () => props.focusRequest], async ([next, request]) => {
+  if (!request || request !== located) {
+    targetId.value = "";
+    missingTarget.value = false;
+  }
+  if (next === undefined) {
+    items.value = [];
+    loading.value = true;
+    return;
+  }
   loading.value = false;
   loadError.value = next === null;
   if (!next) return;
@@ -37,6 +49,19 @@ watch(() => props.snapshot, next => {
   for (const id of handled) if (!pendingIds.has(id)) handled.delete(id);
   items.value = next.filter(({ id }) => !handled.has(id));
   for (const id of errors.keys()) if (!pendingIds.has(id)) errors.delete(id);
+  if (request && request !== located) {
+    located = request;
+    now.value = Date.now();
+    const match = items.value.find(item => item.id === request.id && secondsLeft(item.expiresAt) > 0);
+    targetId.value = match?.id ?? "";
+    missingTarget.value = !match;
+    await nextTick();
+    if (request !== props.focusRequest) return;
+    // 定位到整张请求卡，避免聚焦批准按钮后按回车误提交。
+    const target = page.value?.querySelector<HTMLElement>(".approval-item.is-target, .missing-target");
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "center" });
+  }
 }, { immediate: true });
 
 function refresh() {
@@ -78,7 +103,7 @@ onUnmounted(() => window.clearInterval(timer));
 </script>
 
 <template>
-  <div class="page approvals-page">
+  <div ref="page" class="page approvals-page">
     <div class="toolbar approval-toolbar">
       <h2>待处理请求 <span class="approval-total">{{ items.length }}</span></h2>
       <n-button :loading="loading" @click="refresh">
@@ -90,6 +115,9 @@ onUnmounted(() => window.clearInterval(timer));
     <n-alert v-if="loadError" type="error" title="暂时无法刷新审批">
       请重试。请求是否仍可处理以服务器返回的状态为准。
     </n-alert>
+    <n-alert v-if="missingTarget" type="warning" class="missing-target" tabindex="-1">
+      从鹈鹕查看的请求已过期或已处理，请在审计日志中核对结果。
+    </n-alert>
     <n-card v-if="loading || (!items.length && !loadError)" class="approval-empty">
       <n-spin v-if="loading" description="正在读取审批…" />
       <n-empty v-else description="暂无待审批请求">
@@ -97,7 +125,8 @@ onUnmounted(() => window.clearInterval(timer));
         <template #extra><n-button secondary @click="emit('openAudit')">查看审计日志</n-button></template>
       </n-empty>
     </n-card>
-    <n-card v-for="it in sorted" :key="it.id" class="approval-item" size="small">
+    <n-card v-for="it in sorted" :key="it.id" class="approval-item" size="small"
+      :class="{ 'is-target': it.id === targetId }" :tabindex="it.id === targetId ? -1 : undefined">
       <template #header>
         <div class="approval-target">
           <n-icon :component="ServerOutline" color="var(--accent)" size="19" />
@@ -148,6 +177,7 @@ onUnmounted(() => window.clearInterval(timer));
 .approval-toolbar h2 { font-size: 16px; margin: 0; }
 .approval-total { padding: 0 8px; border-radius: 6px; background: var(--surface-raised); font: 13px/22px var(--mono); }
 .approval-target { overflow-wrap: anywhere; padding-right: 12px; }
+.approval-item.is-target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .approval-clock { gap: 5px; font: 13px var(--mono); color: var(--warning); white-space: nowrap; }
 .approval-clock.urgent { color: var(--danger); }
 .expiry-track { height: 3px; overflow: hidden; border-radius: 3px; background: var(--line); margin-bottom: 14px; }

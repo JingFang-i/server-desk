@@ -1,5 +1,5 @@
 //! 手动传输只保留有限缓冲，确认完整后才发布。AI 下载复用本地临时文件逻辑。
-use super::{check_file_open, ConnParams, Generation, PartialDownload, SshPool, Store};
+use super::{check_file_open, progress::Meter, ConnParams, Generation, PartialDownload, SshPool, Store};
 use crate::tool_error::ToolResult;
 use russh_sftp::client::{error::Error, RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
@@ -50,6 +50,10 @@ fn transition(stage: &watch::Sender<Stage>, next: Stage) -> bool {
 }
 
 impl Transfer {
+    pub(crate) fn cancelled(&self) -> bool {
+        *self.stage.borrow() == Stage::Cancelled
+    }
+
     fn publish(&self) -> ToolResult<()> {
         if !transition(&self.stage, Stage::Publishing) {
             return Err(CANCELLED.into());
@@ -137,7 +141,8 @@ impl SshPool {
             FileAttributes { permissions: Some(0o600), ..Default::default() },
         ).await.map_err(|_| "无法在目标目录创建上传临时文件")?;
         let result = transfer.cancellable(async {
-            let bytes = copy_verified(&mut source, &mut file, Some(total), UPLOAD_CAP, Some(transfer), &lease.generation).await?;
+            let meter = self.progress.begin(true, Some(total));
+            let bytes = copy_verified(&mut source, &mut file, &meter, UPLOAD_CAP, Some(transfer), &lease.generation).await?;
             let written = file.metadata().await.map_err(|_| "无法核对远端文件大小")?;
             if written.size != Some(bytes) {
                 return Err("远端文件大小与本地不一致，已停止发布".into());
@@ -192,7 +197,8 @@ impl SshPool {
             lease.generation.check()?;
             let mut remote = sftp.open(remote_path).await.map_err(|_| "远程文件不存在或无法读取")?;
             let total = remote.metadata().await.ok().and_then(|meta| meta.size);
-            let bytes = save_download(&mut remote, Path::new(save_path), total, max, transfer, &lease.generation, p).await?;
+            let meter = self.progress.begin(false, total);
+            let bytes = save_download(&mut remote, Path::new(save_path), meter, max, transfer, &lease.generation, p).await?;
             self.release_session(server_id, lease).await;
             Ok(bytes)
         };
@@ -233,7 +239,7 @@ async fn replace_remote(raw: &RawSftpSession, temp: &str, target: &str) -> ToolR
 async fn save_download(
     source: &mut (impl AsyncRead + Unpin),
     target: &Path,
-    total: Option<u64>,
+    meter: Meter,
     max: u64,
     transfer: Option<&Transfer>,
     generation: &Generation,
@@ -253,7 +259,7 @@ async fn save_download(
     let output = options.open(&temp).map_err(|e| format!("创建下载临时文件失败：{e}"))?;
     let partial = PartialDownload(temp);
     let mut file = tokio::fs::File::from_std(output);
-    let bytes = copy_verified(source, &mut file, total, max, transfer, generation).await?;
+    let bytes = copy_verified(source, &mut file, &meter, max, transfer, generation).await?;
     file.sync_all().await.map_err(|_| "无法同步下载文件")?;
     drop(file);
     p.check_access()?;
@@ -269,16 +275,18 @@ async fn save_download(
 async fn copy_verified(
     source: &mut (impl AsyncRead + Unpin),
     destination: &mut (impl AsyncWrite + Unpin),
-    total: Option<u64>,
+    meter: &Meter,
     max: u64,
     transfer: Option<&Transfer>,
     generation: &Generation,
 ) -> ToolResult<u64> {
+    let total = meter.total;
     let too_big = || format!("文件超过 {}MB 上限", max / 1024 / 1024);
     if total.is_some_and(|size| size > max) {
         return Err(too_big().into());
     }
     let report = |bytes| {
+        meter.report(bytes);
         if let Some(task) = transfer {
             (task.report)(&task.id, bytes, total);
         }
@@ -334,22 +342,29 @@ mod tests {
         std::fs::write(&target, b"original").unwrap();
         let generation = Generation::default();
         let p = params();
+        let pool = SshPool::new();
+        let tray = pool.transfer_updates();
         // 提前结束、超出声明大小、未知长度实际越限。
         for (total, max) in [(Some(4), 5), (Some(2), 5), (None, 2)] {
-            let result = save_download(&mut &b"new"[..], &target, total, max, None, &generation, &p).await;
+            let meter = pool.progress.begin(false, total);
+            let result = save_download(&mut &b"new"[..], &target, meter, max, None, &generation, &p).await;
             assert!(result.is_err());
+            assert!(tray.borrow().is_none());
             assert_eq!(std::fs::read(&target).unwrap(), b"original");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         }
-        let pool = SshPool::new();
         let progress = Arc::new(Mutex::new(Vec::new()));
         let events = progress.clone();
+        let readings = tray.clone();
         let task = pool.begin_transfer("t1".into(), move |id, bytes, total| {
             assert_eq!(id, "t1");
+            assert_eq!(*readings.borrow(), Some((false, Some((100 * bytes / total.unwrap()) as u8))));
             events.lock().unwrap().push((bytes, total));
         }).unwrap();
         let data = vec![8u8; 160_000];
-        let n = save_download(&mut &data[..], &target, Some(160_000), 200_000, Some(&task), &generation, &p).await.unwrap();
+        let meter = pool.progress.begin(false, Some(160_000));
+        let n = save_download(&mut &data[..], &target, meter, 200_000, Some(&task), &generation, &p).await.unwrap();
+        assert!(tray.borrow().is_none());
         assert_eq!(n, 160_000);
         assert_eq!(std::fs::read(&target).unwrap(), data);
         assert!(!pool.cancel_transfer("t1"));
@@ -372,8 +387,9 @@ mod tests {
         assert!(pool.begin_transfer("t2".into(), |_, _, _| {}).is_err());
         let (mut source, _blocked) = tokio::io::duplex(1);
         let result = tokio::time::timeout(Duration::from_secs(2), task.cancellable(save_download(
-            &mut source, &target, None, 16, Some(&task), &Generation::default(), &params(),
+            &mut source, &target, pool.progress.begin(false, None), 16, Some(&task), &Generation::default(), &params(),
         ))).await.unwrap();
+        assert!(pool.transfer_updates().borrow().is_none());
         assert_eq!(result.unwrap_err().message(), CANCELLED);
         assert!(task.publish().is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"original");

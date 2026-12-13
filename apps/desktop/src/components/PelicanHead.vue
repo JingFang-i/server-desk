@@ -22,7 +22,7 @@ const dozing = computed(() => props.resting && !props.calling &&
     <g v-else>
       <path v-if="dozing" d="M1 -3 Q4 0 7 -3" fill="none" stroke-width="1.8" />
       <g class="eye-open" :class="{ drowsing: dozing }">
-        <ellipse v-if="task === 'failure'" cx="4" cy="-2" rx="4.2" ry="4.5" fill="#fff" stroke-width="1.2" />
+        <ellipse v-if="task === 'failure' || task === 'interrupted'" cx="4" cy="-2" rx="4.2" ry="4.5" fill="#fff" stroke-width="1.2" />
         <ellipse cx="4" cy="-3" rx="2.3" ry="3" fill="#26383b" stroke="none" />
         <circle cx="4.7" cy="-4" r=".8" fill="white" stroke="none" />
       </g>
@@ -33,7 +33,13 @@ const dozing = computed(() => props.resting && !props.calling &&
     <path d="M-12 -7 Q-2 -12 11 -10 L18 -10 Q16 -7 9 -7 Q-2 -9 -11 -4Z" fill="#1f609d" />
     <path d="M-5 -16 Q0 -16 3 -12" fill="none" stroke="#caeaff" />
     <!-- 头像也用同一套工作装束，缩到屏幕边缘仍可分辨正在做什么。 -->
-    <g v-if="task === 'connect' || task === 'connected'">
+    <g v-if="task === 'interrupted'">
+      <path d="M-6-1 Q-13 7-7 9 Q-1 10-6-1Z" fill="#74ceff" stroke-width="1.2" />
+      <path d="M-14-14L-18-18M-16-10L-22-11" stroke="#ffbc77" stroke-width="2.3" />
+      <circle cx="28" cy="-12" r="8.5" fill="#dc435a" />
+      <path d="M25-15L31-9M25-9L31-15" stroke="#fff" stroke-width="2.8" />
+    </g>
+    <g v-else-if="task === 'connect' || task === 'connected'">
       <path d="M-9 0Q-9-15 2-18" fill="none" stroke-width="3" />
       <path d="M-8 2Q-7 11 4 10" fill="none" stroke-width="1.8" />
       <circle cx="-8" cy="1" r="5.5" fill="#255275" />

@@ -1,8 +1,7 @@
 //! 审批到达提醒：系统原生通知 + 声音 + 程序坞/任务栏注意力提示。
 //!
-//! 触发点只有一处：`ops` 里新登记一条待审批操作时调用 [`approval_requested`]。
-//! 通知正文只包含服务器名与命令摘要（经脱敏、截断），绝不携带凭据；
-//! 前端另外叠加应用内提示音与角标（`ApprovalAlert.vue`），两者互不依赖。
+//! 新审批仍由 `ops` 统一传入脱敏摘要。失败和断线提醒只使用固定文案。
+//! 原生端统一播放所选音效，系统通知静音。前端仅更新应用内卡片与角标。
 //!
 //! ## 为什么 macOS 上自己投递通知（而不是只用 tauri-plugin-notification）
 //!
@@ -14,11 +13,11 @@
 
 use crate::approvals::PendingApproval;
 use crate::text::{summary, SUMMARY_MAX};
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager, UserAttentionType};
 #[cfg(not(target_os = "linux"))]
 use tauri_plugin_notification::NotificationExt;
 
+pub mod chime;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]
@@ -28,6 +27,8 @@ pub mod windows;
 pub enum Destination {
     Approvals,
     Settings,
+    Tasks,
+    Servers,
 }
 
 impl Destination {
@@ -35,6 +36,8 @@ impl Destination {
         match self {
             Self::Approvals => "approvals",
             Self::Settings => "settings",
+            Self::Tasks => "tasks",
+            Self::Servers => "servers",
         }
     }
 }
@@ -68,10 +71,121 @@ pub fn open(app: &AppHandle, dest: Destination) {
 
 /// 上报窗口标题（避免两处硬编码不一致）。
 const NOTIFICATION_TITLE: &str = "ServerDesk · AI 操作待审批";
+const FAILURE_TITLE: &str = "ServerDesk · 任务执行异常";
+const DISCONNECT_TITLE: &str = "ServerDesk · SSH 连接中断";
 
-/// 前端 Web Audio 是否已能出声。能出声时不再叠加系统提示音，避免双响；
-/// 出不了声（自动播放策略 / 页面被挂起）时由 Rust 侧原生发声兜底。
-static WEB_AUDIO_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "macos", windows))]
+fn clicked(title: &str) -> Option<Destination> {
+    match title {
+        NOTIFICATION_TITLE => Some(Destination::Approvals),
+        TEST_TITLE => Some(Destination::Settings),
+        FAILURE_TITLE => Some(Destination::Tasks),
+        DISCONNECT_TITLE => Some(Destination::Servers),
+        _ => None,
+    }
+}
+
+// 同一类异常密集出现时只提醒一次，避免批量操作反复打断用户。审批独立投递。
+#[derive(Default)]
+pub struct RoutineAlerts {
+    failure: std::sync::Mutex<Option<std::time::Instant>>,
+    disconnect: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl RoutineAlerts {
+    fn accept(&self, kind: chime::AlertKind, now: std::time::Instant) -> bool {
+        let slot = match kind {
+            chime::AlertKind::Failure => &self.failure,
+            chime::AlertKind::Disconnect => &self.disconnect,
+            chime::AlertKind::Approval => return false,
+        };
+        let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if last
+            .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(3))
+        {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+// 拒绝、主动取消和未下发都不触发执行失败提醒。批量任务只消费最终回执。
+fn needs_failure_alert(status: &str) -> bool {
+    matches!(status, "failed" | "partial" | "timeout" | "unknown")
+}
+
+pub(crate) fn task_ended(app: &AppHandle, status: &str) {
+    if needs_failure_alert(status) {
+        routine(app, chime::AlertKind::Failure);
+    }
+}
+
+pub(crate) fn connection_interrupted(app: &AppHandle) {
+    routine(app, chime::AlertKind::Disconnect);
+}
+
+fn routine(app: &AppHandle, kind: chime::AlertKind) {
+    let (title, body, page) = match kind {
+        chime::AlertKind::Failure => (
+            FAILURE_TITLE,
+            "有任务未正常完成，请在任务中心核对结果。",
+            Destination::Tasks,
+        ),
+        chime::AlertKind::Disconnect => (
+            DISCONNECT_TITLE,
+            "已有连接意外中断，请在服务器列表中查看连接异常。",
+            Destination::Servers,
+        ),
+        chime::AlertKind::Approval => return,
+    };
+    if !app
+        .state::<RoutineAlerts>()
+        .accept(kind, std::time::Instant::now())
+    {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        match chime::routine_alert(&app, kind).await {
+            Ok(true) => {
+                if let Err(error) = deliver(&app, title, body, page, None).await {
+                    eprintln!("普通通知投递失败：{error}");
+                }
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("读取普通提醒设置失败：{error}"),
+        }
+    });
+}
+
+#[test]
+fn failure_alerts_only_follow_abnormal_execution_receipts() {
+    for status in [
+        "success",
+        "running",
+        "rejected",
+        "cancelled",
+        "not_dispatched",
+    ] {
+        assert!(!needs_failure_alert(status), "{status}");
+    }
+    for status in ["failed", "partial", "timeout", "unknown"] {
+        assert!(needs_failure_alert(status), "{status}");
+    }
+}
+
+#[test]
+fn rate_limits_are_independent_and_never_include_approvals() {
+    use chime::AlertKind::*;
+    let alerts = RoutineAlerts::default();
+    let now = std::time::Instant::now();
+    assert!(alerts.accept(Failure, now));
+    assert!(!alerts.accept(Failure, now));
+    assert!(alerts.accept(Disconnect, now));
+    assert!(!alerts.accept(Approval, now));
+    assert!(alerts.accept(Failure, now + std::time::Duration::from_secs(3)));
+}
 
 fn plugin_preview() -> bool {
     #[cfg(target_os = "macos")]
@@ -92,10 +206,12 @@ pub fn init_clicks(app: &AppHandle) {
         let handle = app.clone();
         if let Err(e) = app.notification().on_action(move |action| {
             if action.action_id() == "tap" {
-                match action.notification().and_then(|n| n.title()) {
-                    Some(NOTIFICATION_TITLE) => open(&handle, Destination::Approvals),
-                    Some(TEST_TITLE) => open(&handle, Destination::Settings),
-                    _ => {}
+                if let Some(dest) = action
+                    .notification()
+                    .and_then(|n| n.title())
+                    .and_then(clicked)
+                {
+                    open(&handle, dest);
                 }
             }
         }) {
@@ -135,20 +251,17 @@ pub fn check_startup_permission(app: &AppHandle) {
     });
 }
 
-/// 新审批到达：任务栏/程序坞提示 + 系统通知（带声音）。
+/// 新审批到达时分别触发提示音、任务栏提示和静音通知。
 ///
 /// 传入的 `command` 必须已经是**脱敏后**的摘要（由 `ops::register_approval` 统一产出）；
 /// 这里只做单行折叠与长度预算，不再拼装原始命令。
 /// 失败不影响审批流程本身（写 stderr），审批仍可在应用内处理。
 pub fn approval_requested(app: &AppHandle, pending: &PendingApproval) {
-    let focused = match app.get_webview_window("main") {
-        Some(win) => {
-            // macOS 程序坞跳动 / Windows 任务栏闪烁；窗口已在前台时系统会自动忽略
-            let _ = win.request_user_attention(Some(UserAttentionType::Critical));
-            win.is_focused().unwrap_or(false)
-        }
-        None => false,
-    };
+    // 不等待横幅授权或投递回调。后台、锁定、拒绝通知时均使用同一条音频路径。
+    chime::arrived(app);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.request_user_attention(Some(UserAttentionType::Critical));
+    }
 
     let body = format!(
         "「{}」请求执行：{}",
@@ -165,14 +278,8 @@ pub fn approval_requested(app: &AppHandle, pending: &PendingApproval) {
             None,
         )
         .await;
-        let confirmed = matches!(result, Ok(Delivery::Accepted));
         if let Err(error) = result {
             eprintln!("审批通知投递失败: {error}");
-        }
-        if (focused || !confirmed) && !WEB_AUDIO_READY.load(Ordering::Relaxed) {
-            if let Err(e) = play_alert_sound(app).await {
-                eprintln!("系统提示音播放失败: {e}");
-            }
         }
     });
 }
@@ -221,46 +328,6 @@ async fn deliver(
     }
 }
 
-/// 原生系统提示音（不依赖 WebView 的音频上下文）。
-///
-/// 审批到达时如果提示音通道可能失效（窗口前台 / 系统通知没弹 / Web Audio 被挂起），
-/// 由 Rust 直接播放系统音：声音走系统音频通道，不受自动播放策略与页面生命周期影响。
-#[tauri::command]
-pub async fn play_alert_sound(app: AppHandle) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let _ = tx.send(macos::play_sound());
-        })
-        .map_err(|e| e.to_string())?;
-        rx.await.map_err(|_| "系统提示音调度中断".to_string())?
-    }
-    #[cfg(windows)]
-    {
-        let _ = app;
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn MessageBeep(kind: u32) -> i32;
-        }
-        if unsafe { MessageBeep(0x40) } == 0 {
-            return Err("Windows 未能播放系统提示音".into());
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = app;
-        linux::play_sound().await
-    }
-}
-
-/// 前端上报「Web Audio 是否已能出声」，供 [`approval_requested`] 决定是否原生兜底。
-#[tauri::command]
-pub fn alert_audio_ready(ready: bool) {
-    WEB_AUDIO_READY.store(ready, Ordering::Relaxed);
-}
-
 /// 设置页「发送测试通知」：走正式投递路径，当场验证系统通知通不通。
 ///
 /// 为什么需要它：系统通知失败是**静默**的（没授权 / 请求被拒 → 直接丢弃），
@@ -284,11 +351,23 @@ pub async fn approval_notification_test(app: AppHandle) -> Result<String, String
         .unwrap_or(false);
     let delay = (focused && cfg!(target_os = "macos") && !plugin_preview()).then_some(5.0);
     let body = "如果你看到这条通知，说明系统通知通道正常——AI 请求审批时也会这样提醒";
+    let play_at =
+        tokio::time::Instant::now() + std::time::Duration::from_secs_f64(delay.unwrap_or_default());
     let result = if status == "denied" {
         Err("系统通知已关闭，请在系统通知设置中允许 ServerDesk".into())
     } else {
         deliver(&app, TEST_TITLE, body, Destination::Settings, delay).await
     };
+    if result.is_ok() {
+        // 与 macOS 测试横幅使用同一延迟。到点再读取偏好，避免播放切换前的旧音色。
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep_until(play_at).await;
+            if let Err(e) = chime::play_alert_sound(handle).await {
+                eprintln!("测试通知提示音播放失败：{e}");
+            }
+        });
+    }
     let outcome = match &result {
         Ok(Delivery::Accepted) => "accepted",
         Ok(Delivery::Submitted) => "submitted",
@@ -393,8 +472,8 @@ fn macos_permission(request: bool, tx: tokio::sync::oneshot::Sender<&'static str
                 "denied"
             });
         });
-        // UserNotifications 的 badge、sound、alert 权限位。
-        let options = 0b111usize;
+        // 仅请求角标和横幅，声音由应用自身播放。
+        let options = 0b101usize;
         let _: () = unsafe {
             msg_send![center, requestAuthorizationWithOptions: options, completionHandler: &*callback]
         };
@@ -417,7 +496,7 @@ fn macos_permission(request: bool, tx: tokio::sync::oneshot::Sender<&'static str
     }
 }
 
-/// macOS 原生通知投递与系统音（UserNotifications / AppKit 的极薄封装）。
+/// macOS 静音通知投递与内置 WAV 播放。
 #[cfg(target_os = "macos")]
 mod macos {
     use objc2::{
@@ -443,6 +522,8 @@ mod macos {
 
     use objc2::runtime::NSObjectProtocol;
     objc2::extern_protocol!(
+        /// # Safety
+        /// 实现类必须遵循系统通知委托的 Objective-C 方法签名，每次回调只调用一次完成块。
         unsafe trait UNUserNotificationCenterDelegate: NSObjectProtocol {}
     );
 
@@ -472,12 +553,8 @@ mod macos {
                         let request: *mut AnyObject = msg_send![notification, request];
                         let content: *mut AnyObject = msg_send![request, content];
                         let title = ns_to_string(msg_send![content, title]);
-                        if let Some(app) = APP.get() {
-                            match title.as_str() {
-                                super::NOTIFICATION_TITLE => super::open(app, super::Destination::Approvals),
-                                super::TEST_TITLE => super::open(app, super::Destination::Settings),
-                                _ => {}
-                            }
+                        if let (Some(app), Some(dest)) = (APP.get(), super::clicked(&title)) {
+                            super::open(app, dest);
                         }
                     }
                     done.call(());
@@ -569,22 +646,8 @@ mod macos {
             if center.is_null() {
                 return Err("通知中心不可用".into());
             }
-            let ns_title = nsstring(title);
-            let ns_body = nsstring(body);
-            if ns_title.is_null() || ns_body.is_null() {
-                return Err("通知文本转换失败".into());
-            }
-
-            let content: Option<Retained<AnyObject>> =
-                msg_send![class!(UNMutableNotificationContent), new];
-            let content = content.ok_or("UNMutableNotificationContent 创建失败")?;
+            let content = notification_content(title, body)?;
             let content = &*content;
-            let _: () = msg_send![content, setTitle: ns_title];
-            let _: () = msg_send![content, setBody: ns_body];
-            let sound: *mut AnyObject = msg_send![class!(UNNotificationSound), defaultSound];
-            if !sound.is_null() {
-                let _: () = msg_send![content, setSound: sound];
-            }
 
             let delay_secs = delay_secs.filter(|secs| *secs > 0.0);
             let trigger: *mut AnyObject = match delay_secs {
@@ -637,24 +700,89 @@ mod macos {
         Ok(())
     }
 
-    /// 播放系统提示音（Glass，即通知音）。必须在主线程调用。
-    pub fn play_sound() -> Result<(), String> {
-        let name = CString::new("Glass").map_err(|_| "系统音名称非法".to_string())?;
-        unsafe {
-            let ns_name: *mut AnyObject =
-                msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
-            if ns_name.is_null() {
-                return Err("系统音名称转换失败".into());
-            }
-            let sound: *mut AnyObject = msg_send![class!(NSSound), soundNamed: ns_name];
-            if sound.is_null() {
-                return Err("系统音 Glass 不存在".into());
-            }
-            let played: Bool = msg_send![sound, play];
-            if !played.as_bool() {
-                return Err("系统音播放被拒绝（可能没有输出设备）".into());
-            }
+    fn notification_content(title: &str, body: &str) -> Result<Retained<AnyObject>, String> {
+        let ns_title = nsstring(title);
+        let ns_body = nsstring(body);
+        if ns_title.is_null() || ns_body.is_null() {
+            return Err("通知文本转换失败".into());
         }
-        Ok(())
+        unsafe {
+            let content: Option<Retained<AnyObject>> =
+                msg_send![class!(UNMutableNotificationContent), new];
+            let content = content.ok_or("UNMutableNotificationContent 创建失败")?;
+            let _: () = msg_send![&*content, setTitle: ns_title];
+            let _: () = msg_send![&*content, setBody: ns_body];
+            // 新建通知的 sound 为空，横幅和通知中心都不附带第二种声音。
+            Ok(content)
+        }
+    }
+
+    // NSSound 异步播放。由主线程持有播放器，避免局部对象提前释放。
+    thread_local! {
+        static PLAYER: std::cell::RefCell<Option<Retained<AnyObject>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn decode_sound(wav: &[u8]) -> Result<Retained<AnyObject>, String> {
+        unsafe {
+            let data: *mut AnyObject = msg_send![class!(NSData),
+                dataWithBytes: wav.as_ptr().cast::<std::ffi::c_void>(), length: wav.len()];
+            if data.is_null() {
+                return Err("提示音数据不可用".into());
+            }
+            let sound: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSSound), alloc];
+            let sound: Option<Retained<AnyObject>> = msg_send![sound, initWithData: data];
+            sound.ok_or_else(|| "无法解码所选提示音".to_string())
+        }
+    }
+
+    pub fn play_sound(wav: &[u8]) -> Result<(), String> {
+        let sound = decode_sound(wav)?;
+        PLAYER.with(|slot| unsafe {
+            if let Some(previous) = slot.take() {
+                let _: Bool = msg_send![&*previous, stop];
+            }
+            let played: Bool = msg_send![&*sound, play];
+            if !played.as_bool() {
+                return Err("无法播放所选提示音，请检查音频输出设备".into());
+            }
+            slot.replace(Some(sound));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn every_banner_is_silent_and_routes_to_its_own_page() {
+        autoreleasepool(|_| {
+            for (title, page) in [
+                (super::NOTIFICATION_TITLE, "approvals"),
+                (super::TEST_TITLE, "settings"),
+                (super::FAILURE_TITLE, "tasks"),
+                (super::DISCONNECT_TITLE, "servers"),
+            ] {
+                let content = notification_content(title, "测试").unwrap();
+                let sound: *mut AnyObject = unsafe { msg_send![&*content, sound] };
+                assert!(sound.is_null());
+                assert_eq!(super::clicked(title).unwrap().page(), page);
+            }
+            assert!(super::clicked("其他通知").is_none());
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn decoded_duration(wav: &[u8]) -> f64 {
+        autoreleasepool(|_| {
+            let sound = decode_sound(wav).unwrap();
+            unsafe { msg_send![&*sound, duration] }
+        })
+    }
+
+    #[test]
+    fn appkit_can_decode_each_bundled_chime() {
+        for (name, wav) in super::chime::CHIMES {
+            assert!(
+                (0.1..2.0).contains(&decoded_duration(wav)),
+                "{name} 音频时长异常"
+            );
+        }
     }
 }

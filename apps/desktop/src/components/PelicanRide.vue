@@ -6,7 +6,7 @@ import HarborScene from "./HarborScene.vue";
 
 export type PelicanTask =
   | "idle" | "locked" | "connect" | "connected" | "terminal"
-  | "upload" | "download" | "observe" | "success" | "failure";
+  | "upload" | "download" | "observe" | "success" | "failure" | "interrupted";
 
 const props = defineProps<{
   task?: PelicanTask;
@@ -126,7 +126,7 @@ const job = computed(() => props.answering ? "idle" : props.task ?? "idle");
       <g v-if="job === 'success'" class="spark" fill="#ffe391">
         <path d="M51 13l1.5 5L57 20l-4.5 1.5L51 27l-1.5-5.5L45 20l4.5-2Z M72 7l1 3 3 1-3 1-1 3-1-3-3-1 3-1Z"/>
       </g>
-      <path v-else-if="job === 'failure'" class="surprise" d="M88 18l-7-1 M90 13l-6-5 M95 10l-1-5"
+      <path v-else-if="job === 'failure' || job === 'interrupted'" class="surprise" d="M88 18l-7-1 M90 13l-6-5 M95 10l-1-5"
         stroke="#ffbf83" stroke-width="2.6" stroke-linecap="round" />
       <g :class="{ ringing }" class="bell-drawing">
         <path d="M123 44 Q123 36 129 38 Q133 39 132 44Z" fill="#f2bc5c" stroke="#35424c"/>
@@ -167,7 +167,7 @@ const job = computed(() => props.answering ? "idle" : props.task ?? "idle");
 @keyframes salute { 50% { transform: rotate(-26deg); } }
 .spark, .surprise { transform-box: fill-box; transform-origin: center; animation: pop .42s ease-out; }
 @keyframes pop { from { transform: scale(.45); } 65% { transform: scale(1.25); } }
-[data-task="failure"] .rider-bob { animation: startle .42s ease-out; }
+[data-task="failure"] .rider-bob, [data-task="interrupted"] .rider-bob { animation: startle .42s ease-out; }
 @keyframes startle { 30% { transform: translate(-3px, -1px) rotate(-2deg); } }
 .phone-pose { animation: lift-phone .18s ease-out; }
 @keyframes lift-phone { from { opacity: 0; transform: translateY(5px); } }

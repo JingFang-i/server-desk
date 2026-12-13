@@ -3,11 +3,13 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  AlertOutline, ArrowBackOutline, CheckmarkOutline, ChevronForwardOutline,
+  AlertOutline, ArrowBackOutline, CheckmarkOutline, ChevronForwardOutline, CloseOutline,
   OpenOutline, PulseOutline, TimeOutline,
 } from "@vicons/ionicons5";
 import PelicanRide, { type PelicanTask } from "./components/PelicanRide.vue";
 import PelicanHead from "./components/PelicanHead.vue";
+import PelicanPet from "./components/PelicanPet.vue";
+import PelicanApprovals from "./components/PelicanApprovals.vue";
 import { useFloatPreferences } from "./floatPreferences";
 import bellUrl from "./assets/bicycle-bell.wav";
 import { callOutcome } from "./api/callOutcome";
@@ -19,8 +21,12 @@ const activity = useActivityStore();
 const { preferences } = useFloatPreferences();
 const preferenceError = ref(false);
 const connected = ref(0);
+const interrupted = ref(0);
 const unlocked = ref(false);
+const verifying = ref(false);
 const historyOpen = ref(false);
+const approvalListOpen = ref(false);
+let checkOnOpen = false;
 const historyButton = ref<HTMLButtonElement | null>(null);
 const backButton = ref<HTMLButtonElement | null>(null);
 const pelicanAudio = ref<HTMLAudioElement | null>(null);
@@ -29,7 +35,15 @@ const vocalizing = ref(false);
 const bellAudio = ref<HTMLAudioElement | null>(null);
 const parked = ref(false);
 const compact = ref(false);
-const visible = ref(true);
+// 总开关独立于面板可见性。收起到托盘后仍要更新任务与审批状态。
+const enabled = ref(false);
+const classic = computed(() => preferences.value.mode === "classic");
+const panelOpen = ref(false);
+const panel = computed(() => !classic.value && panelOpen.value);
+const pet = computed(() => preferences.value.mode === "pet" && !panelOpen.value);
+const showDetails = computed(() => enabled.value && (classic.value || panel.value));
+const petNear = ref(false);
+let layoutRevision = 0;
 const hover = ref(false);
 let lastInteraction = Date.now();
 function touch() { lastInteraction = Date.now(); }
@@ -43,11 +57,13 @@ const changingSize = ref(false);
 const selectedId = ref<string | null>(null);
 const seenFailures = ref(new Set<string>());
 const now = ref(Date.now());
-const deadlines = ref<number[]>([]);
-const pending = computed(() => deadlines.value.filter(time => time > now.value));
+// 常驻状态只保留编号和期限。脱敏摘要随审批面板挂载、卸载。
+const deadlines = ref<{ id: string; at: number }[]>([]);
+const pending = computed(() => deadlines.value.filter(item => item.at > now.value));
 const approvals = computed(() => pending.value.length);
-const seconds = computed(() => approvals.value ? Math.ceil((Math.min(...pending.value) - now.value) / 1000) : 0);
+const seconds = computed(() => approvals.value ? Math.ceil((Math.min(...pending.value.map(item => item.at)) - now.value) / 1000) : 0);
 const answering = computed(() => approvals.value > 0);
+watch(answering, waiting => { if (!waiting) approvalListOpen.value = false; });
 const riding = computed(() => !answering.value && activity.runningCount > 0);
 const recent = computed(() => activity.entries);
 const failures = computed(() => recent.value.filter(item => item.ok === false && !seenFailures.value.has(item.id)));
@@ -58,6 +74,7 @@ const urgent = computed(() => answering.value && seconds.value <= 20);
 const current = computed(() => {
   if (answering.value) return null;
   if (active.value) return active.value;
+  if (interrupted.value) return null;
   const last = recent.value[0];
   if (last && last.ok !== false && (last.manual || !failures.value.length)
     && now.value - Date.parse(last.ts) < 5000) return last;
@@ -74,6 +91,7 @@ const task = computed<PelicanTask>(() => {
   if (!unlocked.value) return "locked";
   if (answering.value) return "idle";
   const item = current.value;
+  if (!item && interrupted.value) return "interrupted";
   if (!item || item.cancelled) return connected.value ? "connected" : "idle";
   if (!item.running) return item.ok ? "success" : "failure";
   switch (item.tool.replace(/^mcp_/, "")) {
@@ -87,14 +105,28 @@ const task = computed<PelicanTask>(() => {
 
 const signal = computed(() => {
   if (answering.value) return urgent.value ? "error" : "warning";
+  if (task.value === "interrupted") return "error";
   return current.value ? tone(current.value) : connected.value ? "success" : "idle";
 });
 
-const parkingCount = computed(() => approvals.value || failures.value.length || activity.runningCount);
+const parkingCount = computed(() => approvals.value || interrupted.value || failures.value.length || activity.runningCount);
 const parkingLabel = computed(() => {
   if (answering.value) return `${approvals.value} 条待审批`;
+  if (interrupted.value) return `${interrupted.value} 台连接中断`;
   if (failures.value.length) return `${failures.value.length} 条未读异常`;
   return riding.value ? `${activity.runningCount} 项执行中` : "";
+});
+
+// 原生托盘仅接收枚举和数量，不传主机名、命令、路径或历史内容。
+// 断线数以原生连接池为准，避免迟到的窗口回执覆盖刚恢复的连接。
+const mood = computed(() => answering.value ? (urgent.value ? "urgent" : "approval")
+  : task.value === "interrupted" ? "idle" : task.value);
+const moodCount = computed(() => {
+  if (answering.value) return approvals.value;
+  if (!unlocked.value) return 0;
+  if (riding.value) return activity.runningCount;
+  if (task.value === "failure") return failures.value.length;
+  return task.value === "connected" ? connected.value : 0;
 });
 
 function countLabel(n: number) { return n > 99 ? "99+" : String(n); }
@@ -108,6 +140,37 @@ let disposed = false;
 let approvalVersion = 0;
 let timer: number | undefined;
 
+// 串行提交，密集传输时合并为最新状态，避免旧请求覆盖锁定和审批状态。
+let publishing = false;
+let publishAgain = false;
+let publishFailed = false;
+async function publishStatus() {
+  if (publishing) {
+    publishAgain = true;
+    return;
+  }
+  publishing = true;
+  do {
+    publishAgain = false;
+    if (!enabled.value || verifying.value || disposed) break;
+    try {
+      await api.setPelicanStatus(mood.value, moodCount.value);
+      publishFailed = false;
+    } catch {
+      // 保留重发意图，不缓存过期的图标。下一次轮询重发届时的状态。
+      publishFailed = true;
+    }
+  } while (publishAgain);
+  publishing = false;
+}
+watch([enabled, mood, moodCount, verifying], publishStatus, { flush: "post" });
+
+function nod() {
+  nodding.value = true;
+  window.clearTimeout(nodTimer);
+  nodTimer = window.setTimeout(() => { nodding.value = false; }, 650);
+}
+
 watch(() => recent.value.find(item => item.ok === true), (done) => {
   if (!done) return;
   // 重新连接或测试通过后不再用旧错误覆盖当前连接状态。命令和传输仍需单独查看失败结果。
@@ -116,9 +179,7 @@ watch(() => recent.value.find(item => item.ok === true), (done) => {
       if (item.tool === done.tool && item.serverId === done.serverId) seenFailures.value.add(item.id);
     }
   }
-  nodding.value = true;
-  window.clearTimeout(nodTimer);
-  nodTimer = window.setTimeout(() => { nodding.value = false; }, 650);
+  nod();
 });
 watch(() => activity.entries.map(item => item.id), ids => {
   for (const id of seenFailures.value) if (!ids.includes(id)) seenFailures.value.delete(id);
@@ -127,11 +188,12 @@ watch(() => activity.entries.map(item => item.id), ids => {
 // 只读连接池，不建立 SSH 连接。锁定、卸载或新请求到来时作废旧结果。
 let connectionVersion = 0;
 async function refreshConnections() {
-  if (!unlocked.value || !visible.value) return;
+  if (!unlocked.value || !enabled.value) return;
   const version = ++connectionVersion;
   const rows = await api.sshStatus().catch(() => null);
   if (version === connectionVersion && rows) {
     connected.value = rows.filter(row => row.status === "connected").length;
+    interrupted.value = rows.filter(row => row.status === "interrupted").length;
   }
 }
 watch(unlocked, ready => { if (ready) void refreshConnections(); });
@@ -140,17 +202,20 @@ watch(() => activity.runningCount, (count, before) => {
 });
 
 async function setParking(mode: "auto" | "park" | "restore" | "compact" | "expand") {
-  if (changingSize.value || (parked.value && mode !== "restore")) return;
+  if (!classic.value || !enabled.value || changingSize.value || (parked.value && mode !== "restore")) return;
+  const revision = layoutRevision;
   window.clearTimeout(moveTimer);
   changingSize.value = true;
   try {
     const small = await api.floatParking(mode);
+    if (revision !== layoutRevision) return;
     compact.value = small && mode === "compact";
     parked.value = small && !compact.value;
-    if (small) historyOpen.value = false;
+    if (small) historyOpen.value = approvalListOpen.value = false;
     touch();
   } catch {
-    // 窗口系统不支持定位时，保留完整骑行与历史界面。
+    // 保留当前尺寸。收起失败后重新计算空闲时长，避免每秒发起一次窗口操作。
+    if (revision === layoutRevision && mode === "compact") touch();
   } finally {
     changingSize.value = false;
   }
@@ -159,19 +224,57 @@ async function setParking(mode: "auto" | "park" | "restore" | "compact" | "expan
 // 手动靠边停车保持原有行为，自动收起仅改变尺寸。
 const keepExpanded = computed(() => !preferences.value.autoCompact || hover.value || historyOpen.value ||
   answering.value || riding.value || !!failures.value.length || vocalizing.value || ringing.value);
-watch([compact, keepExpanded, changingSize, visible], () => {
+// 展开失败后等待下一次实际触发，不能监听 changingSize，否则 finally 会形成重试循环。
+watch([compact, keepExpanded], () => {
+  if (!classic.value) return;
   touch();
-  if (visible.value && compact.value && keepExpanded.value && !changingSize.value) void setParking("expand");
+  if (compact.value && keepExpanded.value) void setParking("expand");
 });
 function moved() {
+  if (!classic.value || !enabled.value) return;
   touch();
-  if (compact.value || parked.value || changingSize.value || historyOpen.value) return;
+  if (compact.value || parked.value || changingSize.value || historyOpen.value || approvalListOpen.value) return;
   window.clearTimeout(moveTimer);
   moveTimer = window.setTimeout(() => { void setParking("auto"); }, 350);
 }
 
+function resetLayout() {
+  layoutRevision++;
+  window.clearTimeout(moveTimer);
+  parked.value = false;
+  compact.value = false;
+  historyOpen.value = false;
+  checkOnOpen = approvalListOpen.value = false;
+  selectedId.value = null;
+  pelicanAudio.value?.pause();
+  bellAudio.value?.pause();
+  leave();
+}
+watch(() => preferences.value.mode, mode => {
+  resetLayout();
+  if (mode !== "pet") petNear.value = false;
+});
+watch([enabled, panel, classic], ([on, open, full], [wasOn, wasOpen, wasFull]) => {
+  if (!on) return;
+  if (open && (!wasOpen || !wasOn)) checkOnOpen = true;
+  if (open && !wasOpen && !riding.value && !answering.value) nod();
+  if (!wasOn || (open && !wasOpen) || (full && !wasFull)) void syncWindow();
+});
+
+function dismissPanel() {
+  void api.dismissFloatPanel().catch(() => {});
+}
+
+function handleEscape(event: KeyboardEvent) {
+  if (event.key !== "Escape") return;
+  if (panel.value) dismissPanel();
+  else if (approvalListOpen.value) approvalListOpen.value = false;
+  else if (classic.value && historyOpen.value) void toggleHistory();
+}
+
 async function toggleHistory() {
   window.clearTimeout(moveTimer);
+  checkOnOpen = approvalListOpen.value = false;
   historyOpen.value = !historyOpen.value;
   selectedId.value = null;
   await nextTick();
@@ -180,6 +283,7 @@ async function toggleHistory() {
 
 async function showEntry(item: ActivityItem) {
   window.clearTimeout(moveTimer);
+  checkOnOpen = approvalListOpen.value = false;
   selectedId.value = selectedId.value === item.id && historyOpen.value ? null : item.id;
   historyOpen.value = true;
   if (item.ok === false) seenFailures.value.add(item.id);
@@ -231,12 +335,14 @@ const statusLabel = computed(() => {
     return activityLabel(item);
   }
   if (!unlocked.value) return "保险库已锁定";
+  if (interrupted.value) return `${countLabel(interrupted.value)} 台连接中断`;
   return connected.value ? `${countLabel(connected.value)} 台已连接` : "鹈鹕待命";
 });
 
 const actionLabel = computed(() => {
-  if (answering.value) return "打开审批中心";
+  if (answering.value) return unlocked.value ? "查看待审批" : "解锁后查看审批";
   if (current.value) return `${current.value.server || "全局"} · ${toolLabel(current.value)}`;
+  if (interrupted.value) return "查看连接异常";
   if (connected.value) return "查看已连接服务器";
   return "打开 ServerDesk";
 });
@@ -244,6 +350,7 @@ const actionLabel = computed(() => {
 function openStatus() {
   if (answering.value) openApprovals();
   else if (current.value) void showEntry(current.value);
+  else if (interrupted.value) void api.showMainWindow("interrupted").catch(() => {});
   else if (connected.value) void api.showMainWindow("connected").catch(() => {});
   else openApp();
 }
@@ -257,21 +364,30 @@ function locateServer(item: ActivityItem) {
 
 function lockActivity() {
   unlocked.value = false;
+  verifying.value = false;
   connectionVersion++;
   connected.value = 0;
+  interrupted.value = 0;
   historyOpen.value = false;
+  checkOnOpen = approvalListOpen.value = false;
   selectedId.value = null;
   seenFailures.value.clear();
   activity.clear();
 }
 
 async function refreshApprovals() {
+  if (!enabled.value) return;
   const version = ++approvalVersion;
   try {
     const pending = await api.approvalsPending();
     if (version === approvalVersion) {
       now.value = Date.now();
-      deadlines.value = pending.map(item => Date.parse(item.expiresAt)).filter(Number.isFinite);
+      deadlines.value = pending.map(item => ({ id: item.id, at: Date.parse(item.expiresAt) }))
+        .filter(item => Number.isFinite(item.at));
+      if (checkOnOpen && panel.value && !verifying.value) {
+        checkOnOpen = false;
+        approvalListOpen.value = unlocked.value && answering.value;
+      }
     }
   } catch {
     /* 主应用还没就绪 / 已退出：保持上一次的值 */
@@ -289,9 +405,13 @@ function openApp() {
   void api.showMainWindow().catch(() => {});
 }
 
-/** 打开主界面的审批中心 */
+/** 只有用户查看时才取审批摘要。锁定时直接回主窗口解锁。 */
 function openApprovals() {
-  void api.showMainWindow("approvals").catch(() => {});
+  if (!unlocked.value) return void api.showMainWindow("approvals").catch(() => {});
+  window.clearTimeout(moveTimer);
+  historyOpen.value = false;
+  selectedId.value = null;
+  approvalListOpen.value = true;
 }
 
 /** 隐藏整个悬浮窗（持久化）：托盘或设置页开关可再打开 */
@@ -310,27 +430,57 @@ async function refreshVault() {
   const status = await api.vaultStatus().catch(() => null);
   if (disposed || version !== vaultVersion) return;
   if (status?.unlocked) unlocked.value = true;
-  else if (unlocked.value) lockActivity();
+  else lockActivity();
+  verifying.value = false;
 }
 
 let visibilityRevision = 0;
+let panelRevision = 0;
+let nearRevision = 0;
 async function syncWindow() {
+  // 保险库可能已到期但定时巡检尚未广播。核验完成前不挂载任何上一轮活动详情。
+  verifying.value = true;
   touch();
   now.value = Date.now();
+  const wasUnlocked = unlocked.value;
   await refreshVault();
-  if (disposed || !visible.value) return;
+  if (disposed || !enabled.value) return;
   void refreshApprovals();
-  void refreshConnections();
+  // 刚解锁时由 unlocked 监听器刷新。
+  if (wasUnlocked) void refreshConnections();
 }
 onMounted(() => {
+  window.addEventListener("keydown", handleEscape);
+  // 停用时保留同次解锁的活动订阅，以便恢复后能接上执行中的任务。
   void activity.init(() => unlocked.value).catch(() => {});
   void Promise.allSettled([
     getCurrentWindow().onMoved(moved),
+    listen<boolean>("float-panel", ({ payload }) => {
+      panelRevision++;
+      panelOpen.value = payload;
+      // 切换失败回退到经典模式时，原生窗口也会恢复为完整尺寸。
+      if (!payload) resetLayout();
+    }),
+    listen<boolean>("float-pet-near", ({ payload }) => {
+      nearRevision++;
+      petNear.value = payload;
+    }),
     listen<boolean>("float-enabled", ({ payload }) => {
       visibilityRevision++;
-      visible.value = payload;
-      if (payload) void syncWindow();
-      else leave();
+      enabled.value = payload;
+      if (!payload) {
+        panelRevision++;
+        nearRevision++;
+        approvalVersion++;
+        connectionVersion++;
+        panelOpen.value = false;
+        petNear.value = false;
+        verifying.value = false;
+        deadlines.value = [];
+        connected.value = 0;
+        interrupted.value = 0;
+        resetLayout();
+      }
     }),
     listen("float-preferences-error", () => {
       preferenceError.value = true;
@@ -338,6 +488,7 @@ onMounted(() => {
       preferenceTimer = window.setTimeout(() => { preferenceError.value = false; }, 3000);
     }),
     listen("approvals-updated", refreshApprovals),
+    listen("connection-health", refreshConnections),
     listen("vault-unlocked", refreshVault),
     listen("vault-locked", () => {
       vaultVersion++;
@@ -353,6 +504,10 @@ onMounted(() => {
           break;
         case "park":
           await setParking("park");
+          break;
+        case "restore":
+          if (compact.value) await setParking("expand");
+          else if (parked.value) await setParking("restore");
           break;
         case "history":
           if (compact.value) await setParking("expand");
@@ -370,33 +525,49 @@ onMounted(() => {
     }
     if (!disposed) {
       const version = visibilityRevision;
-      void api.getFloatEnabled().then(enabled => {
-        if (version === visibilityRevision) visible.value = enabled !== false;
-      }).catch(() => {}).finally(() => { if (!disposed && visible.value) void syncWindow(); });
+      const panelVersion = panelRevision;
+      const nearVersion = nearRevision;
+      void api.floatPetNear().then(near => {
+        if (!disposed && nearVersion === nearRevision) petNear.value = near;
+      }).catch(() => {});
+      void api.floatPanelOpen().then(open => {
+        if (!disposed && panelVersion === panelRevision) panelOpen.value = open;
+      }).catch(() => {});
+      void api.getFloatEnabled().then(value => {
+        if (disposed || version !== visibilityRevision) return;
+        enabled.value = value;
+        if (!value) void refreshVault();
+      }).catch(() => {});
     }
   });
 });
 
-watch(visible, shown => {
+watch(enabled, shown => {
   window.clearInterval(timer);
   if (!shown) return;
   let ticks = 0;
   timer = window.setInterval(() => {
     now.value = Date.now();
     ticks++;
-    if (!compact.value && !parked.value && !keepExpanded.value && now.value - lastInteraction >= 30000) {
+    // 系统拒绝激活后台窗口时不会再有失焦事件，鼠标离开且无人操作后收起临时面板。
+    if (panel.value && !hover.value && !document.hasFocus() && now.value - lastInteraction >= 12000) {
+      dismissPanel();
+    }
+    if (classic.value && !compact.value && !parked.value && !keepExpanded.value && now.value - lastInteraction >= 30000) {
       void setParking("compact");
     }
     if (ticks % 10 === 0) {
       void refreshApprovals();
       void refreshVault();
+      if (publishFailed && !publishing) void publishStatus();
     }
     if (ticks % 15 === 0) void refreshConnections();
   }, 1000);
-}, { immediate: true });
+});
 
 onUnmounted(() => {
   disposed = true;
+  window.removeEventListener("keydown", handleEscape);
   approvalVersion++;
   connectionVersion++;
   vaultVersion++;
@@ -409,9 +580,9 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="float-root" :data-tone="signal" :data-task="task"
-    :style="{ '--opacity': preferences.opacity / 100 }"
-    :class="{ 'is-running': riding, 'is-busy': busy, 'is-parked': parked || compact, 'is-compact': compact, 'is-urgent': urgent, 'is-answering': answering }"
+  <div class="float-root" :data-tone="signal" :data-task="task" :data-mode="preferences.mode"
+    :style="{ '--opacity': panel ? 1 : preferences.opacity / 100 }"
+    :class="{ 'is-panel': panel, 'is-pet': pet, 'is-running': riding, 'is-busy': busy, 'is-parked': parked || compact, 'is-compact': compact, 'is-urgent': urgent, 'is-answering': answering }"
     @mouseenter="enter" @mouseleave="leave" @focusin="touch" @pointerdown="touch"
     @contextmenu.prevent.stop="openMenu"
   >
@@ -420,7 +591,11 @@ onUnmounted(() => {
     <audio ref="bellAudio" :src="bellUrl" preload="auto" hidden
       @playing="ringing = true" @ended="ringing = false" @pause="ringing = false" />
 
-    <button v-if="parked || compact" class="parking-tab" type="button" :aria-label="parkingLabel + ' 展开鹈鹕悬浮窗'"
+    <div v-if="showDetails && verifying" class="verifying" role="status">正在核对保险库状态…</div>
+    <PelicanPet v-else-if="enabled && pet && !verifying" :task="task" :answering="answering" :urgent="urgent"
+      :near="petNear" :count="task === 'interrupted' ? interrupted : moodCount" :riding="riding" :aria-label="statusLabel" />
+
+    <button v-else-if="enabled && (parked || compact)" class="parking-tab" type="button" :aria-label="parkingLabel + ' 展开鹈鹕悬浮窗'"
       :title="parkingLabel || '展开鹈鹕悬浮窗'" @click="setParking(compact ? 'expand' : 'restore')">
       <svg viewBox="-16 -22 70 52" width="46" aria-hidden="true">
         <path d="M-13 30 Q-10 22 -9 10 L7 12 Q7 24 0 31" fill="#ffefd1" stroke="#283b40" stroke-width="2" />
@@ -432,8 +607,12 @@ onUnmounted(() => {
       </span>
     </button>
 
-    <section v-else-if="historyOpen" class="history" aria-label="近期活动" @keydown.esc.stop="toggleHistory">
-      <header data-tauri-drag-region>
+    <PelicanApprovals v-else-if="showDetails && unlocked && approvalListOpen && answering"
+      :deadlines="deadlines" :count="approvals" :now="now" :panel="panel"
+      @back="approvalListOpen = false" @dismiss="dismissPanel" />
+
+    <section v-else-if="showDetails && historyOpen" class="history" aria-label="近期活动">
+      <header :data-tauri-drag-region="classic ? '' : undefined">
         <button ref="backButton" type="button" class="icon-button" title="返回" aria-label="返回" @click="toggleHistory">
           <ArrowBackOutline />
         </button>
@@ -442,6 +621,9 @@ onUnmounted(() => {
           {{ countLabel(approvals) }} 条待审批
         </button>
         <span v-else class="history-total">{{ recent.length }} 条</span>
+        <button v-if="panel" type="button" class="icon-button panel-close" aria-label="收起面板" title="收起面板 (Esc)" @click="dismissPanel">
+          <CloseOutline />
+        </button>
       </header>
       <div v-if="!recent.length" class="history-empty">
         <TimeOutline />
@@ -475,22 +657,26 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <div v-else class="rider" data-tauri-drag-region>
-      <div class="scene" data-tauri-drag-region title="拖动可移动位置，右键打开菜单">
+    <div v-else-if="showDetails" class="rider" :data-tauri-drag-region="classic ? '' : undefined">
+      <div class="scene" :data-tauri-drag-region="classic ? '' : undefined"
+        :title="classic ? '拖动可移动位置，右键打开菜单' : '点鹈鹕听叫声，点车铃打招呼，按 Esc 收起'">
         <PelicanRide :task="task" :riding="riding" :busy="busy" :answering="answering" :urgent="urgent"
           :nodding="nodding" :vocalizing="vocalizing" :ringing="ringing" />
         <button ref="historyButton" type="button" class="icon-button history-open"
           title="近期活动" aria-label="近期活动" @click="toggleHistory">
           <TimeOutline />
         </button>
-        <button v-if="answering" type="button" class="badge" :aria-label="`${approvals} 条待审批，打开审批中心`"
-          title="打开审批中心" @click="openApprovals">
+        <button v-if="answering" type="button" class="badge" :aria-label="`${approvals} 条待审批，${actionLabel}`"
+          :title="actionLabel" @click="openApprovals">
           {{ countLabel(approvals) }}
         </button>
-        <button v-else type="button" class="icon-button park-button" title="靠边停车" aria-label="靠边停车" @click="setParking('park')">
+        <button v-else-if="classic" type="button" class="icon-button park-button" title="靠边停车" aria-label="靠边停车" @click="setParking('park')">
           <svg viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m3 5 5 5-5 5m6-10 5 5-5 5m8-12v14" />
           </svg>
+        </button>
+        <button v-if="panel" type="button" class="icon-button panel-close" aria-label="收起面板" title="收起面板 (Esc)" @click="dismissPanel">
+          <CloseOutline />
         </button>
         <button v-if="failures.length && !answering" type="button" class="receipt"
           :title="toolLabel(failures[0]) + ' · ' + activityLabel(failures[0])"
@@ -511,7 +697,7 @@ onUnmounted(() => {
           <span class="status-detail">
             <template v-if="answering">
               <span class="countdown">剩余 {{ seconds }} 秒</span>
-              <strong>去审批</strong>
+              <strong>{{ unlocked ? "查看请求" : "去解锁" }}</strong>
             </template>
             <template v-else-if="current">
               <span class="server">{{ current.server || "全局" }}</span>
@@ -546,7 +732,9 @@ onUnmounted(() => {
   font: 12px/1.35 var(--sans);
   color: var(--text);
 }
-.float-root:hover, .float-root:has(:focus-visible) { opacity: 1; }
+.float-root:not(.is-pet):hover, .float-root:has(:focus-visible) { opacity: 1; }
+.float-root.is-pet { padding: 0; pointer-events: none; }
+.verifying { display: grid; place-items: center; height: 100%; background: #101d30; border-radius: 17px; }
 .save-error {
   position: absolute; bottom: 8px; inset-inline: 5px; text-align: center;
   background: #772b39; padding: 5px; border-radius: 8px; color: white; pointer-events: none;
@@ -568,9 +756,9 @@ button:focus-visible, summary:focus-visible { outline-color: white; }
   box-shadow: 0 1px 2px #060f2066;
 }
 .rider, .history { display: flex; flex-direction: column; }
-.rider { cursor: grab; }
+[data-tauri-drag-region] { cursor: grab; }
 .scene { flex: 1; min-height: 0; position: relative; overflow: hidden; }
-.scene:active { cursor: grabbing; }
+.scene[data-tauri-drag-region]:active { cursor: grabbing; }
 .scene button { position: absolute; border-radius: 50%; }
 .icon-button, .badge, .receipt {
   width: 24px; height: 24px; border-radius: 50%; color: #f1f6ff;
@@ -578,7 +766,8 @@ button:focus-visible, summary:focus-visible { outline-color: white; }
 }
 .icon-button:hover { background: #26456d; border-color: #baddff; }
 .history-open { top: 6px; left: 6px; }
-.park-button, .badge { top: 6px; right: 6px; }
+.park-button, .badge, .scene .panel-close { top: 6px; right: 6px; }
+.is-panel .badge { top: 34px; left: 6px; right: auto; }
 .scene .badge, .scene .receipt {
   width: auto; min-width: 24px; padding: 0 4px; border-radius: 12px; background: #a72943;
   color: #fff; border-color: #ffc2b6; font-weight: 700; font-variant-numeric: tabular-nums;
@@ -623,7 +812,7 @@ button:focus-visible, summary:focus-visible { outline-color: white; }
 .history { background: var(--sidebar); }
 .history header {
   flex: none; height: 34px; padding: 0 8px 0 5px; display: flex; align-items: center; gap: 6px;
-  border-bottom: 1px solid var(--line); background: var(--surface-raised); cursor: grab;
+  border-bottom: 1px solid var(--line); background: var(--surface-raised);
 }
 .history header strong { pointer-events: none; }
 .history header .icon-button { background: transparent; border: 0; }

@@ -640,7 +640,9 @@ pub async fn ssh_connect_cancel(
 
 #[tauri::command]
 pub async fn ssh_status(state: State<'_, Arc<AppState>>) -> Result<Vec<crate::ssh::ConnInfo>, String> {
-    Ok(state.ssh.status().await)
+    let rows = state.ssh.status().await;
+    if !state.vault.is_unlocked() { return Ok(Vec::new()); }
+    Ok(rows)
 }
 
 /// 手动命令执行：不经过 AI 拦截/审批，但写审计（detail 脱敏）。
@@ -654,8 +656,11 @@ pub async fn ssh_exec(
 ) -> Result<crate::ssh::ExecResult, String> {
     crate::ipc::with_desktop_task(task_id, async {
         let timeout = timeout_secs.unwrap_or(30);
-        ops::run_command(&state, &server_id, &command, timeout, "manual").await
-            .map_err(|e| crate::review::display_text(&state, e.message()))
+        let result = ops::run_command(&state, &server_id, &command, timeout, "manual").await;
+        if let Ok(completed) = &result {
+            crate::notify::task_ended(&state.handle, completed.status);
+        }
+        result.map_err(|e| crate::review::display_text(&state, e.message()))
     }).await
 }
 
@@ -1088,7 +1093,11 @@ pub async fn sftp_upload(
     }
     let transfer = begin_transfer(&state, &transfer_id)?;
     crate::ipc::with_desktop_task(transfer_id, async {
-        ops::sftp_upload_manual(&state, &server_id, &local_path, &remote_path, &transfer).await
+        let result = ops::sftp_upload_manual(&state, &server_id, &local_path, &remote_path, &transfer).await;
+        if result.is_err() && !transfer.cancelled() {
+            crate::notify::task_ended(&state.handle, "failed");
+        }
+        result
     }).await
 }
 
@@ -1105,7 +1114,11 @@ pub async fn sftp_download(
     }
     let transfer = begin_transfer(&state, &transfer_id)?;
     crate::ipc::with_desktop_task(transfer_id, async {
-        ops::sftp_download_manual(&state, &server_id, &remote_path, &save_path, &transfer).await
+        let result = ops::sftp_download_manual(&state, &server_id, &remote_path, &save_path, &transfer).await;
+        if result.is_err() && !transfer.cancelled() {
+            crate::notify::task_ended(&state.handle, "failed");
+        }
+        result
     }).await
 }
 

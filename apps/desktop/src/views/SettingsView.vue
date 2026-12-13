@@ -13,7 +13,6 @@ import {
   NSwitch,
   NTag,
   useMessage,
-  type SelectOption,
 } from "naive-ui";
 import {
   CodeSlashOutline, GitNetworkOutline, LockClosedOutline, NotificationsOutline,
@@ -24,7 +23,8 @@ import ReviewDebugger from "../components/ReviewDebugger.vue";
 import SettingHelp from "../components/SettingHelp.vue";
 import UpdatePrompt from "../components/UpdatePrompt.vue";
 import { api, type GuardInfo, type GuardRules, type McpInfo, type ReviewConfig, type ReviewEntry, type ReviewInfo, type ReviewProtocol, type VaultStatus } from "../api";
-import { CHIME_OPTIONS, currentChime, alertAudioState, ensureAudio, setChime } from "../alert";
+import { alertChime, chimeBusy } from "../alert";
+import AlertSoundSettings from "../components/AlertSoundSettings.vue";
 import { notifyPermission, notifyPermissionState } from "../notifyStatus";
 import { useServersStore } from "../stores/servers";
 
@@ -50,8 +50,8 @@ const mcpInfo = ref<McpInfo | null>(null);
 // ---------- 设置项目录（左侧锚点导航） ----------
 const sections = [
   { id: "sec-vault", label: "保险库安全" },
-  { id: "sec-alerts", label: "审批提醒与声音" },
-  { id: "sec-float", label: "鹈鹕悬浮窗" },
+  { id: "sec-alerts", label: "提醒与声音" },
+  { id: "sec-float", label: "鹈鹕显示" },
   { id: "sec-mcp", label: "MCP 接入" },
   { id: "sec-policy", label: "AI 高级策略" },
   { id: "sec-review", label: "AI 智能审查" },
@@ -72,31 +72,11 @@ function jumpTo(id: string) {
   target.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
 }
 
-// ---------- 审批提醒与声音 ----------
-// 「提示音一定会响」的两个前提都在这里显式管理：
-// 1) 应用内提示音：受自动播放策略约束，需一次用户手势（点击启用并试听）
-// 2) 系统通知（后台可达、带声音）：macOS 需用户授权，未授权时给出申请入口
+// ---------- 提醒与声音 ----------
 const notifyPerm = notifyPermissionState;
-const audio = alertAudioState;
-const chime = ref(currentChime());
-const chimeOptions: SelectOption[] = CHIME_OPTIONS.map((o) => ({
-  label: o.label,
-  value: o.value,
-}));
-
-/** 切换提示音风格：立即生效并试听一声 */
-function changeChime(v: string) {
-  setChime(v);
-  void ensureAudio();
-}
 
 async function loadAlertStatus() {
   await notifyPermission();
-}
-
-async function enableSound() {
-  if (await ensureAudio()) message.success("提示音已启用（刚才那声就是试听）");
-  else message.error("启用失败：请检查系统音量与输出设备后重试");
 }
 
 async function requestPerm() {
@@ -104,16 +84,6 @@ async function requestPerm() {
   if (status === "granted") message.success("系统通知已授权");
   else if (status === "denied")
     message.warning("授权被拒绝：请到系统设置 → 通知 → ServerDesk 手动允许");
-}
-
-/** 试听原生系统音：不经过 WebView 音频上下文，验证系统输出通道 */
-async function playSystemSound() {
-  try {
-    await api.playAlertSound();
-    message.info("已请求播放系统提示音，音量由系统控制");
-  } catch (e) {
-    message.error(String(e));
-  }
 }
 
 const testingNotify = ref(false);
@@ -575,53 +545,26 @@ async function copy(text: string, label: string) {
       <template #header>
         <h2 class="section-title">
           <n-icon :component="NotificationsOutline" aria-hidden="true" />
-          审批提醒与声音
-          <SettingHelp label="审批提醒">
-            应用内提示音在窗口内响（未处理每 30 秒重复）；
-            系统通知在后台也可达（带系统音效 + 程序坞/任务栏提醒）。
+          提醒与声音
+          <SettingHelp label="提醒与声音">
+            切换音效会立即保存并试听。系统通知横幅保持静音，前台和后台都由应用播放所选音效。
           </SettingHelp>
         </h2>
       </template>
+      <AlertSoundSettings />
       <div class="row">
         <div class="label">
           <div class="field-title">
-            提示音（应用内）
-            <SettingHelp label="提示音（应用内）">
-              受浏览器自动播放策略约束：需要点击「启用」完成一次授权并试听；切换风格会立即播一声当前音色
-            </SettingHelp>
-          </div>
-        </div>
-        <div class="controls">
-          <n-tag size="small" :type="audio === 'running' ? 'success' : 'warning'" :bordered="false">
-            {{ audio === "running" ? "已启用" : "未启用" }}
-          </n-tag>
-          <n-select
-            v-model:value="chime"
-            aria-label="应用内提示音"
-            :options="chimeOptions"
-            size="small"
-            style="width: 170px"
-            @update:value="changeChime"
-          />
-          <n-button size="small" @click="enableSound">{{ audio === "running" ? "试听" : "启用并试听" }}</n-button>
-        </div>
-      </div>
-      <div class="row">
-        <div class="label">
-          <div class="field-title">
-            系统通知（后台可达）
-            <SettingHelp label="系统通知（后台可达）">
+            系统通知横幅
+            <SettingHelp label="系统通知横幅">
               <template v-if="isMac">
-              启动时会在「未授权」状态下自动申请一次系统通知权限；投递走 macOS
-              UserNotifications（通知中心里能看到 ServerDesk 这个应用）。
-              窗口在前台时系统会抑制横幅（这是 macOS 的行为），此时只响提示音；
-              请切到其他应用后再验证横幅。
+              ServerDesk 在前台时显示应用内提醒。切到其他应用后，可在 macOS 通知中心查看通知。
               <template v-if="notifyPerm === 'dev'">
-              当前为<strong>开发模式</strong>——没有应用包身份，系统通知走回退通道，请以打包版验证。
+              当前为开发模式，请使用安装版验证通知。
               </template>
               </template>
               <template v-else>
-              通过系统通知中心投递后台提醒；如未收到横幅，请检查系统通知权限以及专注助手/勿扰模式。
+              如果没有看到横幅，请检查系统通知权限和勿扰模式。
               </template>
             </SettingHelp>
           </div>
@@ -661,11 +604,9 @@ async function copy(text: string, label: string) {
           <div class="field-title">
             验证提醒通道
             <SettingHelp label="验证提醒通道">
-              「试听系统音」直接播放 OS 提示音（不经过 WebView 音频上下文，可用来排除浏览器自动播放策略）；
-              「发送测试通知」走正式投递路径并把系统的报错带回来。
+              测试通知使用当前审批提示音。
               <template v-if="isMac">
-              窗口在前台时 ServerDesk 在 macOS 使用应用内提醒，
-              所以前台点击会<strong>延迟 5 秒投递</strong>——请在这 5 秒内切到别的应用（或桌面）看右上角
+              窗口在前台时，测试通知会<strong>延迟 5 秒发送</strong>，请在此期间切到其他应用查看横幅。
               </template>
               <template v-else>
               点击后请留意屏幕通知横幅。
@@ -674,8 +615,7 @@ async function copy(text: string, label: string) {
           </div>
         </div>
         <div class="controls">
-          <n-button size="small" @click="playSystemSound">试听系统音</n-button>
-          <n-button size="small" :loading="testingNotify" @click="testNotification">
+          <n-button size="small" :disabled="chimeBusy || !alertChime" :loading="testingNotify" @click="testNotification">
             发送测试通知
           </n-button>
         </div>

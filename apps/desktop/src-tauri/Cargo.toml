@@ -37,6 +37,7 @@ thiserror = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+libloading = "0.7"
 notify-rust = "4.19"
 
 [target.'cfg(windows)'.dependencies]

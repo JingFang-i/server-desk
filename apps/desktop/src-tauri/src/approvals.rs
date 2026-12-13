@@ -121,6 +121,19 @@ impl Approvals {
         }
     }
 
+    /// 托盘只读有效数量和最早期限，不复制命令、目标等内容，也不改变审批队列。
+    pub(crate) fn pending_timer(&self) -> Option<(u32, Instant)> {
+        let entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let mut deadlines = entries.values()
+            .filter(|entry| !entry.tx.is_closed() && entry.deadline > now)
+            .map(|entry| entry.deadline);
+        let first = deadlines.next()?;
+        Some(deadlines.fold((1, first), |(count, earliest), time| {
+            (count + 1, earliest.min(time))
+        }))
+    }
+
     /// 当前待审批列表（惰性清理过期项：丢弃 tx → 等待方按拒绝处理）。
     pub fn pending(&self) -> Vec<PendingApproval> {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -131,6 +144,28 @@ impl Approvals {
         list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         list
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tray_counts_only_requests_that_can_still_be_decided() {
+    let queue = Approvals::default();
+    let request = || {
+        let (tx, rx) = oneshot::channel();
+        let item = queue.create_with_preview("id", "测试", "测试", None, tx, Default::default());
+        (item.id, rx)
+    };
+    assert!(queue.pending_timer().is_none());
+    let (first, _first_rx) = request();
+    let (_, second_rx) = request();
+    let (third, _third_rx) = request();
+    assert_eq!(queue.pending_timer().unwrap().0, 3);
+    drop(second_rx);
+    queue.inner.lock().unwrap().get_mut(&first).unwrap().deadline = Instant::now();
+    assert_eq!(queue.pending_timer().unwrap().0, 1);
+    assert_eq!(queue.inner.lock().unwrap().len(), 3);
+    assert!(queue.decide(&third, false));
+    assert!(queue.pending_timer().is_none());
 }
 
 #[cfg(test)]

@@ -314,6 +314,9 @@ async fn run_tracked_call(
         "serverId": server_id,
         "ok": resp.status.as_deref() == Some("success"), "status": resp.status,
     }));
+    if !query {
+        crate::notify::task_ended(&state.handle, resp.status.as_deref().unwrap_or("unknown"));
+    }
     resp
 }
 

@@ -199,7 +199,9 @@ impl server::Handler for CommandServer {
     }
 }
 
-async fn local_session(server: CommandServer) -> (Arc<Store>, Handle<HostKeyVerifier>) {
+async fn local_session(
+    server: CommandServer,
+) -> (Arc<Store>, Handle<HostKeyVerifier>, server::Handle) {
     let key = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[8; 32]);
     let config = server::Config {
         keys: vec![russh::keys::PrivateKey::from(key)],
@@ -208,10 +210,12 @@ async fn local_session(server: CommandServer) -> (Arc<Store>, Handle<HostKeyVeri
         ..Default::default()
     };
     let (local, remote) = tokio::io::duplex(128 * 1024);
+    let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let running = server::run_stream(Arc::new(config), remote, server)
             .await
             .unwrap();
+        let _ = tx.send(running.handle());
         let _ = running.await;
     });
     let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
@@ -224,7 +228,7 @@ async fn local_session(server: CommandServer) -> (Arc<Store>, Handle<HostKeyVeri
     let session = russh::client::connect_stream(make_config(), local, handler)
         .await
         .unwrap();
-    (store, session)
+    (store, session, rx.await.unwrap())
 }
 
 #[tokio::test]
@@ -236,7 +240,7 @@ async fn wrong_password_reaches_remote_auth_rejection() {
         allowed: Arc::new(AtomicBool::new(true)),
         executed: Arc::new(AtomicUsize::new(0)),
     };
-    let (_, mut session) = local_session(server).await;
+    let (_, mut session, _) = local_session(server).await;
     let p = ConnParams {
         host: String::new(),
         port: 0,
@@ -264,7 +268,7 @@ async fn ssh_checks_revocation_after_open_and_reports_missing_exit_once() {
             allowed: allowed.clone(),
             executed: executed.clone(),
         };
-        let (store, mut session) = local_session(server).await;
+        let (store, mut session, _) = local_session(server).await;
         let p = ConnParams {
             host: "127.0.0.1".into(),
             port: 0,
@@ -431,8 +435,11 @@ impl russh_sftp::server::Handler for TransferFiles {
     }
 }
 
-async fn transfer_fixture(files: &TransferFiles) -> (Arc<Store>, SshPool, ConnParams) {
-    let (store, mut session) = local_session(CommandServer {
+async fn transfer_fixture(
+    ssh: &SshPool,
+    files: &TransferFiles,
+) -> (Arc<Store>, ConnParams, server::Handle) {
+    let (store, mut session, peer) = local_session(CommandServer {
         channel: None,
         files: Some(files.clone()),
         revoke_on_open: false,
@@ -449,10 +456,49 @@ async fn transfer_fixture(files: &TransferFiles) -> (Arc<Store>, SshPool, ConnPa
         check: None,
     };
     authenticate_session(&mut session, &p).await.unwrap();
-    let ssh = SshPool::new();
     let generation = ssh.pool.lock().await.bind("fixture", &p.revision);
     ssh.pool.lock().await.sessions.insert("fixture".into(), Lease { session, generation });
-    (store, ssh, p)
+    (store, p, peer)
+}
+
+#[tokio::test]
+async fn server_disconnect_marks_idle_and_returned_sessions_until_reconnected() {
+    for busy in [false, true] {
+        let ssh = SshPool::new();
+        let files = TransferFiles::default();
+        let (store, p, peer) = transfer_fixture(&ssh, &files).await;
+        let borrowed = if busy {
+            Some(ssh.acquire_session(&store, "fixture", &p).await.unwrap())
+        } else {
+            None
+        };
+        assert_eq!(ssh.status().await[0].status, ConnStatus::Connected);
+        peer.disconnect(Disconnect::ByApplication, "测试对端关闭".into(), "zh".into())
+            .await
+            .unwrap();
+        // 等待 SSH 收到断开消息，再归还借出的会话，避免依赖机器速度。
+        tokio::time::timeout(Duration::from_secs(3), async {
+            if let Some(lease) = borrowed {
+                while !lease.session.is_closed() {
+                    tokio::task::yield_now().await;
+                }
+                ssh.release_session("fixture", lease).await;
+            } else {
+                while ssh.status().await[0].status == ConnStatus::Connected {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ssh.status().await[0].status, ConnStatus::Interrupted);
+
+        // 同一资产重新建立会话后恢复在线，主动断开不应留下异常标记。
+        transfer_fixture(&ssh, &files).await;
+        assert_eq!(ssh.status().await[0].status, ConnStatus::Connected);
+        assert!(ssh.disconnect("fixture").await);
+        assert!(ssh.status().await.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -463,12 +509,19 @@ async fn upload_replaces_only_after_confirmation_and_cleans_cancelled_temp() {
     for cancel in [true, false] {
         let files = TransferFiles::default();
         files.0.lock().unwrap().insert("/目标".into(), b"old".to_vec());
-        let (store, ssh, p) = transfer_fixture(&files).await;
+        let ssh = SshPool::new();
+        let (store, p, _) = transfer_fixture(&ssh, &files).await;
         let pool = ssh.clone();
-        let task = ssh.begin_transfer("upload".into(), move |id, n, _| {
+        let tray = ssh.transfer_updates();
+        let readings = tray.clone();
+        let task = ssh.begin_transfer("upload".into(), move |id, n, total| {
+            let percent = (100 * n / total.unwrap()) as u8;
+            assert_eq!(*readings.borrow(), Some((true, Some(percent))));
             if cancel && n == 0 { assert!(pool.cancel_transfer(id)); }
         }).unwrap();
         let result = ssh.sftp_upload(&store, "fixture", &p, source.to_str().unwrap(), "/目标", &task).await;
+        assert!(tray.has_changed().unwrap());
+        assert!(tray.borrow().is_none());
         let files = files.0.lock().unwrap();
         assert_eq!(files.len(), 1);
         if cancel {
@@ -483,11 +536,37 @@ async fn upload_replaces_only_after_confirmation_and_cleans_cancelled_temp() {
 }
 
 #[tokio::test]
+async fn download_without_desktop_callback_clears_progress_on_finish_or_error() {
+    for path in ["/normal", "/short"] {
+        let files = TransferFiles::default();
+        files.0.lock().unwrap().insert(path.into(), b"data".to_vec());
+        let ssh = SshPool::new();
+        let (store, p, _) = transfer_fixture(&ssh, &files).await;
+        let tray = ssh.transfer_updates();
+        let target = PartialDownload(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        // MCP 下载没有桌面传输回调，也应上报进度，并在数据不足时撤下进度环。
+        let result = ssh
+            .sftp_download(&store, "fixture", &p, path, target.0.to_str().unwrap(), 32, None)
+            .await;
+        assert!(tray.has_changed().unwrap());
+        assert!(tray.borrow().is_none());
+        if path == "/short" {
+            assert!(result.is_err());
+            assert!(!target.0.exists());
+        } else {
+            assert_eq!(result.unwrap(), 4);
+            assert_eq!(std::fs::read(&target.0).unwrap(), b"data");
+        }
+    }
+}
+
+#[tokio::test]
 async fn backup_refuses_short_or_clipped_reads() {
     for (path, cap) in [("/short", 16), ("/normal", 2), ("/normal", 3)] {
         let files = TransferFiles::default();
         files.0.lock().unwrap().insert(path.into(), b"old".to_vec());
-        let (store, ssh, p) = transfer_fixture(&files).await;
+        let ssh = SshPool::new();
+        let (store, p, _) = transfer_fixture(&ssh, &files).await;
         let result = ssh.sftp_read_backup(&store, "fixture", &p, path, cap).await;
         if cap == 3 {
             assert_eq!(result.unwrap(), b"old");

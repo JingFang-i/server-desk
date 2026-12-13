@@ -13,6 +13,7 @@ import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, type VaultStatus, type PendingApproval } from "./api";
 import logoUrl from "./assets/logo.png";
 import ApprovalAlert from "./components/ApprovalAlert.vue";
+import PelicanLauncher from "./components/PelicanLauncher.vue";
 import WindowsAppMenu from "./components/WindowsAppMenu.vue";
 import UpdatePrompt from "./components/UpdatePrompt.vue";
 
@@ -48,6 +49,7 @@ let vaultVersion = 0;
 const unlocked = computed(() => vault.value?.unlocked === true);
 const approvalCount = ref(0);
 const approvalSnapshot = ref<PendingApproval[] | null>();
+const approvalFocus = ref<{ id: string } | null>(null);
 function updateApprovals(list: PendingApproval[] | null) {
   if (!unlocked.value) return;
   approvalSnapshot.value = list;
@@ -77,7 +79,7 @@ const searchOpen = ref(false);
 const query = ref("");
 const activeResult = ref(0);
 const searchInput = ref<InputInst | null>(null);
-const focusRequest = ref<{ id: string } | { connected: true } | null>(null);
+const focusRequest = ref<{ id: string } | { connected: true } | { interrupted: true } | null>(null);
 
 const rootStyle = getComputedStyle(document.documentElement);
 const isWindows = /^Win/i.test(navigator.platform);
@@ -158,6 +160,7 @@ watch(unlocked, (ready) => {
     selectedSearchResult = null;
     approvalCount.value = 0;
     approvalSnapshot.value = undefined;
+    approvalFocus.value = null;
     query.value = "";
     focusRequest.value = null;
   }
@@ -168,7 +171,7 @@ const pageBindings = computed(() => {
   if (page.value === "tasks") return { taskId: taskId.value, onOpenBackup: openBackup, onApprovals: () => navigate("approvals"), onAudit: () => navigate("audit"), onServer: (id: string) => { focusRequest.value = { id }; navigate("servers"); } };
   if (page.value === "changes") return { backupId: backupId.value, onTask: openTask };
   if (page.value === "audit") return { onTask: openTask };
-  if (page.value === "approvals") return { snapshot: approvalSnapshot.value, onTask: openTask, onUpdated: () => approvalAlert.value?.refresh(), onOpenAudit: () => navigate("audit") };
+  if (page.value === "approvals") return { snapshot: approvalSnapshot.value, focusRequest: approvalFocus.value, onTask: openTask, onUpdated: () => approvalAlert.value?.refresh(), onOpenAudit: () => navigate("audit") };
   return {};
 });
 
@@ -178,6 +181,7 @@ function clearFocusRequest() {
 
 function navigate(key: PageKey) {
   taskId.value = backupId.value = "";
+  approvalFocus.value = null;
   page.value = key;
 }
 
@@ -259,7 +263,9 @@ async function lockVault() {
 
 async function openNotificationPage() {
   const target = await api.takeNotificationPage().catch(() => null);
-  if (target && !disposed) navigate(target);
+  if (!target || disposed) return;
+  if (target === "servers") focusRequest.value = { interrupted: true };
+  navigate(target);
 }
 
 const listeners: UnlistenFn[] = [];
@@ -279,6 +285,22 @@ onMounted(() => {
     listen("menu-lock-vault", lockVault),
     listen<string>("navigate", ({ payload }) => {
       if (payload.startsWith("task:")) return openTask(payload.slice(5));
+      if (payload.startsWith("approval:")) {
+        navigate("approvals");
+        const id = payload.slice("approval:".length);
+        if (unlocked.value && id) {
+          // 重新读取完整预览，即使已经停留在审批页也不能用旧快照定位。
+          approvalSnapshot.value = undefined;
+          approvalFocus.value = { id };
+          void approvalAlert.value?.refresh();
+        }
+        return;
+      }
+      if (unlocked.value && payload === "interrupted") {
+        focusRequest.value = { interrupted: true };
+        navigate("servers");
+        return;
+      }
       if (unlocked.value && (payload === "connected" || payload.startsWith("server:"))) {
         focusRequest.value = payload === "connected" ? { connected: true } : { id: payload.slice(7) };
         navigate("servers");
@@ -361,6 +383,7 @@ onUnmounted(() => {
                 {{ auditFailures }} 条审计未写入
               </button>
               <div class="header-actions">
+                <PelicanLauncher />
                 <button class="search-trigger" aria-label="搜索服务器或页面" @click="openSearch">
                   <n-icon :component="SearchOutline" size="18" />
                   <span>全局搜索</span>

@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt as FuturesRead, AsyncWriteExt as FuturesWrite};
 use tokio::sync::Mutex as AsyncMutex;
 
+mod progress;
 mod transfer;
 pub use transfer::Transfer;
 
@@ -24,9 +25,8 @@ const RECONNECT_MAX: usize = 2;
 #[serde(rename_all = "camelCase")]
 pub enum ConnStatus {
     Connected,
-    /// 由「不在连接池中」推断，非池内显式状态（供前端/契约使用）
-    #[allow(dead_code)]
-    Disconnected,
+    /// 已建立的会话意外关闭。主动断开、没有连接过的资产不会出现在状态列表中。
+    Interrupted,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -180,6 +180,7 @@ impl russh::client::Handler for HostKeyVerifier {
 struct Generation {
     invalid: Arc<std::sync::atomic::AtomicBool>,
     in_use: Arc<std::sync::atomic::AtomicUsize>,
+    interrupted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Generation {
@@ -198,6 +199,21 @@ impl Generation {
     fn busy(&self) -> bool {
         self.in_use.load(std::sync::atomic::Ordering::Acquire) != 0
     }
+
+    fn status(&self, idle: Option<&Lease>) -> Option<ConnStatus> {
+        use std::sync::atomic::Ordering;
+        if self.busy() {
+            return Some(ConnStatus::Connected);
+        }
+        if let Some(lease) = idle.filter(|lease| lease.generation.check().is_ok()) {
+            return Some(if lease.session.is_closed() {
+                ConnStatus::Interrupted
+            } else {
+                ConnStatus::Connected
+            });
+        }
+        self.interrupted.load(Ordering::Acquire).then_some(ConnStatus::Interrupted)
+    }
 }
 
 #[derive(Default)]
@@ -209,6 +225,16 @@ struct Pool {
 struct Lease {
     session: Handle<HostKeyVerifier>,
     generation: Generation,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // 借出的连接可能因网络中断而无法归还。只记下传输层已关闭的事实，
+        // 不能把正常取消、丢弃空闲连接、配置变更误判为网络故障。
+        if self.session.is_closed() && self.generation.check().is_ok() {
+            self.generation.interrupted.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 /// 借出的连接不在空闲池里。计数绑定到连接代，任务早退、取消时也会自动释放。
@@ -228,6 +254,7 @@ struct BorrowedLease {
 impl Lease {
     fn checkout(self) -> BorrowedLease {
         self.generation.in_use.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.generation.interrupted.store(false, std::sync::atomic::Ordering::Release);
         BorrowedLease { _usage: InUse(self.generation.clone()), lease: self }
     }
 }
@@ -265,6 +292,7 @@ pub struct SshPool {
     pool: Arc<AsyncMutex<Pool>>,
     cancels: Arc<AsyncMutex<CancelMap>>,
     transfers: transfer::Registry,
+    progress: progress::Progress,
     /// 连接代号发号器（AtomicU64 不便 derive Default，由 new() 初始化）
     seq: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -371,6 +399,7 @@ impl SshPool {
             pool: Arc::new(AsyncMutex::new(Pool::default())),
             cancels: Arc::new(AsyncMutex::new(CancelMap::new())),
             transfers: Default::default(),
+            progress: Default::default(),
             seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
     }
@@ -504,19 +533,14 @@ impl SshPool {
         }
     }
 
-    /// 所有已建立连接的状态。
+    /// 只读现有连接池，不新建会话、不访问服务器。
     pub async fn status(&self) -> Vec<ConnInfo> {
         let pool = self.pool.lock().await;
         pool.generations
             .iter()
-            .filter(|(id, (_, generation))| {
-                generation.busy() || pool.sessions.get(*id).is_some_and(|lease| {
-                    lease.generation.check().is_ok() && !lease.session.is_closed()
-                })
-            })
-            .map(|(id, _)| ConnInfo {
-                server_id: id.clone(),
-                status: ConnStatus::Connected,
+            .filter_map(|(id, (_, generation))| {
+                let status = generation.status(pool.sessions.get(id))?;
+                Some(ConnInfo { server_id: id.clone(), status })
             })
             .collect()
     }
@@ -595,6 +619,7 @@ impl SshPool {
     }
 
     async fn sftp_write_bytes(
+        &self,
         session: &mut Lease,
         p: &ConnParams,
         remote_path: &str,
@@ -613,6 +638,7 @@ impl SshPool {
             .open_with_flags(remote_path, flags)
             .await
             .map_err(|e| format!("创建远程文件失败（路径不存在或无权限）：{e}"))?;
+        let meter = self.progress.begin(true, Some(data.len() as u64));
         let mut off = 0usize;
         while off < data.len() {
             let end = (off + 32768).min(data.len());
@@ -620,6 +646,7 @@ impl SshPool {
                 .await
                 .map_err(|e| format!("写入远程文件失败：{e}"))?;
             off = end;
+            meter.report(off as u64);
         }
         FuturesWrite::flush(&mut file)
             .await
@@ -640,7 +667,7 @@ impl SshPool {
         content: &[u8],
     ) -> ToolResult<u64> {
         let mut session = self.acquire_session(store, server_id, p).await?;
-        match Self::sftp_write_bytes(&mut session, p, remote_path, content).await {
+        match self.sftp_write_bytes(&mut session, p, remote_path, content).await {
             Ok(n) => {
                 self.release_session(server_id, session).await;
                 Ok(n)

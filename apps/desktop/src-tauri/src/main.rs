@@ -14,6 +14,7 @@ mod ipc;
 mod notify;
 mod observe;
 mod ops;
+mod pelican_icon;
 mod review;
 mod ssh;
 mod state;
@@ -26,6 +27,7 @@ mod vault;
 use tauri::menu::SubmenuBuilder;
 #[cfg(not(any(target_os = "macos", windows)))]
 use tauri::menu::PredefinedMenuItem;
+#[cfg(not(windows))]
 use tauri::menu::MenuBuilder;
 #[cfg(not(windows))]
 use tauri::menu::MenuItem;
@@ -149,7 +151,10 @@ fn main() {
                 #[cfg(not(target_os = "macos"))]
                 if let Some(main) = app.get_webview_window("main") {
                     // 应用级菜单会被后续创建的悬浮窗继承，占用它的绘制区域。
-                    let quit_item = PredefinedMenuItem::quit(app, None)?;
+                    // GNOME 未启用托盘宿主时也要能真正退出，GTK 不提供预定义 Quit。
+                    let quit_item = MenuItem::with_id(
+                        app, "menu-quit", "退出 ServerDesk", true, Some("Ctrl+Q"),
+                    )?;
                     let sep_item = PredefinedMenuItem::separator(app)?;
                     let menu = MenuBuilder::new(app)
                         .items(&[&check_item, &lock_item, &sep_item, &quit_item])
@@ -161,6 +166,12 @@ fn main() {
                 let _ = match event.id().as_ref() {
                     "menu-check-update" => handle.emit("menu-check-update", ()),
                     "menu-lock-vault" => handle.emit("menu-lock-vault", ()),
+                    #[cfg(target_os = "linux")]
+                    "menu-quit" => { handle.exit(0); Ok(()) }
+                    id if id.starts_with("float-mode-") => {
+                        float::tray::report(handle, float::handle_menu_event(handle, id));
+                        Ok(())
+                    }
                     id if id.starts_with("float-") => match float::handle_menu_event(handle, id) {
                         Ok(()) => Ok(()),
                         Err(error) => {
@@ -267,96 +278,40 @@ fn main() {
                 audit_failures: std::sync::atomic::AtomicU64::new(0),
             });
             app.manage(state.clone());
+            app.manage(notify::RoutineAlerts::default());
+            notify::chime::install(app.handle());
             if let Some(error) = state.guard.access_error() {
                 ops::audit(&state, "system", None, "guard_load", &error, "failed");
             }
             notify::check_startup_permission(app.handle());
 
-            // AI 实时活动悬浮窗：与主窗口同生共死的对等窗口，启动即常驻显示。
-            // 必须放在 manage 之后：创建结果要写审计（`try_state` 才能拿到 AppState），
-            // 而 stderr 在打包版里是看不见的——建没建出来只能靠这条记录区分。
-            let float_result = float::create(app.handle());
-            {
-                let (detail, outcome) = match &float_result {
-                    Ok(_) => ("AI 实时活动悬浮窗创建成功".to_string(), "ok"),
-                    Err(e) => (format!("AI 实时活动悬浮窗创建失败：{e}"), "failed"),
-                };
-                ops::audit(&state, "user", None, "float_window", &detail, outcome);
+            // 一个托盘、一个鹈鹕窗口。托盘不可用时仍可从主界面查看活动。
+            let tray = float::tray::install(app.handle());
+            float::observe_activity(app.handle());
+            if let Err(error) = &tray {
+                ops::audit(&state, "user", None, "tray_icon", &format!("托盘创建失败：{error}"), "failed");
             }
-            match float_result {
-                Ok(_) => {
-                    // 开关持久化：用户关掉悬浮窗后，下次启动不再自动出现
-                    if float::enabled(&state.store) {
-                        float::show_on_start(app.handle().clone());
-                    }
-                }
-                Err(e) => eprintln!("悬浮窗创建失败（将看不到实时活动）: {e}"),
-            }
-
-            // 菜单栏常驻图标：主窗口关掉之后靠它回来；真正退出也在这里。
-            let tray_available = match app.default_window_icon().cloned() {
-                Some(icon) => {
-                    let tray_menu = MenuBuilder::new(app)
-                        .text("tray-open-main", "打开主界面")
-                        .separator()
-                        .text("tray-show-float", "显示 AI 活动悬浮窗")
-                        .text("tray-hide-float", "隐藏 AI 活动悬浮窗")
-                        .separator()
-                        .text("tray-quit", "退出 ServerDesk")
-                        .build()?;
-                    if let Err(e) = tauri::tray::TrayIconBuilder::new()
-                        .icon(icon)
-                        .menu(&tray_menu)
-                        .show_menu_on_left_click(true)
-                        .on_menu_event(|app, event| match event.id().as_ref() {
-                            "tray-open-main" => {
-                                if let Err(e) = float::show_main_window(app.clone(), None) {
-                                    eprintln!("托盘唤起主窗口失败: {e}");
-                                }
-                            }
-                            "tray-show-float" => {
-                                if let Err(e) = float::set_enabled(app, true) {
-                                    eprintln!("托盘显示悬浮窗失败: {e}");
-                                }
-                            }
-                            "tray-hide-float" => {
-                                if let Err(e) = float::set_enabled(app, false) {
-                                    eprintln!("托盘隐藏悬浮窗失败: {e}");
-                                }
-                            }
-                            "tray-quit" => app.exit(0),
-                            _ => {}
-                        })
-                        .build(app)
-                    {
-                        eprintln!("托盘图标创建失败: {e}");
-                        ops::audit(
-                            &state,
-                            "user",
-                            None,
-                            "tray_icon",
-                            &format!("托盘图标创建失败：{e}"),
-                            "failed",
-                        );
-                        false
-                    } else {
-                        true
-                    }
-                }
-                None => {
-                    eprintln!("没有可用的应用图标，托盘不可用");
-                    false
-                }
+            let float_result = float::create(app.handle())
+                .map_err(|e| e.to_string())
+                .and_then(|_| float::show_on_start(app.handle()));
+            let (detail, outcome) = match float_result {
+                Ok(()) => ("鹈鹕活动窗口已就绪".to_string(), "ok"),
+                Err(error) => (format!("鹈鹕活动窗口初始化失败：{error}"), "failed"),
             };
+            ops::audit(&state, "user", None, "float_window", &detail, outcome);
             if let Some(main) = app.get_webview_window("main") {
                 let win = main.clone();
+                let tray_available = tray.is_ok();
                 main.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         if tray_available {
                             api.prevent_close();
+                            // Linux 创建指示器成功不保证桌面有托盘宿主，保留任务栏入口。
+                            #[cfg(target_os = "linux")]
+                            let _ = win.minimize();
+                            #[cfg(not(target_os = "linux"))]
                             let _ = win.hide();
                         } else {
-                            // 没有托盘入口时，关闭窗口应一并退出后台进程和悬浮窗。
                             win.app_handle().exit(0);
                         }
                     }
@@ -410,8 +365,12 @@ fn main() {
             commands::ai_review_recent,
             // 悬浮窗 ↔ 主窗口
             float::show_main_window,
-            float::show_float_window,
-            float::hide_float_window,
+            float::panel::toggle_float_panel,
+            float::panel::dismiss_float_panel,
+            float::panel::float_panel_open,
+            float::panel::pelican_approvals,
+            float::panel::float_pet_near,
+            float::tray::set_pelican_status,
             float::float_context_menu,
             float::float_parking,
             float::get_float_preferences,
@@ -422,8 +381,15 @@ fn main() {
             notify::take_notification_page,
             notify::approval_notification_permission,
             notify::approval_notification_test,
-            notify::alert_audio_ready,
-            notify::play_alert_sound,
+            notify::chime::get_alert_chime,
+            notify::chime::get_alert_preferences,
+            notify::chime::set_routine_chime,
+            notify::chime::play_routine_sound,
+            notify::chime::set_quiet_hours,
+            notify::chime::import_alert_chime,
+            notify::chime::remove_alert_chime,
+            notify::chime::set_alert_chime,
+            notify::chime::play_alert_sound,
             commands::approvals_pending,
             commands::approval_decide,
             // 审计
@@ -451,6 +417,15 @@ fn main() {
             // 私钥文件导入
             commands::read_key_file
         ])
-        .run(tauri::generate_context!())
-        .expect("ServerDesk 启动失败");
+        .build(tauri::generate_context!())
+        .expect("ServerDesk 启动失败")
+        .run(|_app, _event| {
+            // 透明桌宠也会被算作可见窗口。点程序坞时始终恢复真正的工作区。
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                if let Err(error) = float::show_main_window(_app.clone(), None) {
+                    eprintln!("从程序坞恢复主界面失败：{error}");
+                }
+            }
+        });
 }

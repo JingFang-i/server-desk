@@ -48,7 +48,7 @@ defineProps<{ task: PelicanTask }>();
         <rect x="29" y="37" width="16" height="13" rx="3" fill="#ffc958" />
         <path d="M37 42v4" stroke-width="2.6" />
       </g>
-      <g v-else-if="task === 'success' || task === 'failure'">
+      <g v-else-if="task === 'success' || task === 'failure' || task === 'interrupted'">
         <circle cx="37" cy="41" r="9" :fill="task === 'success' ? '#128063' : '#c33f4d'" />
         <path v-if="task === 'success'" d="M32.5 41l3.5 3.5 6-7" stroke="#fff8dd" stroke-width="2.4" />
         <path v-else d="M37 36v5.5m0 4v.1" stroke="#fff8dd" stroke-width="2.8" />

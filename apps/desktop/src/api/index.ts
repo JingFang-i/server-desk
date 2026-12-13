@@ -62,14 +62,17 @@ export interface VaultStatus {
   keychainAutoUnlock: boolean;
 }
 
-export type ConnStatus = "connected" | "disconnected";
+export type ConnStatus = "connected" | "disconnected" | "interrupted";
 
 export interface ConnInfo {
   serverId: string;
   status: ConnStatus;
 }
 
+export type FloatMode = "tray" | "pet" | "classic";
+
 export interface FloatPreferences {
+  mode: FloatMode;
   opacity: number;
   alwaysOnTop: boolean;
   autoCompact: boolean;
@@ -104,6 +107,9 @@ export interface PendingApproval {
   createdAt: string;
   expiresAt: string;
 }
+
+/** 鹈鹕只读审批摘要，不含完整命令、变更预览或审批决定。 */
+export type PelicanApproval = Pick<PendingApproval, "id" | "serverName" | "command" | "expiresAt">;
 
 /** 列表拖拽结果的一行：服务器 id + 目标分组 + 组内顺序 */
 export interface LayoutItem {
@@ -375,6 +381,7 @@ export const api = {
     invoke<GuardInfo>("guard_set_rules", { rules, scope }),
   mcpSetEnabled: (enabled: boolean) => invoke<GuardInfo>("mcp_set_enabled", { enabled }),
   approvalsPending: () => invoke<PendingApproval[]>("approvals_pending"),
+  pelicanApprovals: () => invoke<PelicanApproval[]>("pelican_approvals"),
   approvalDecide: (id: string, approve: boolean) =>
     invoke<void>("approval_decide", { id, approve }),
   auditList: (limit?: number, source?: string, session?: string, action?: string) =>
@@ -384,26 +391,33 @@ export const api = {
   auditSessions: () => invoke<string[]>("audit_sessions"),
   auditFailures: () => invoke<number>("audit_failures"),
   mcpInfo: () => invoke<McpInfo>("mcp_info"),
-  // 悬浮窗 ↔ 主窗口
+  // 托盘、桌宠和悬浮窗 ↔ 主窗口
   /** 打开主窗口（悬浮窗调用）；page 可指定落地页，如 "approvals" */
   showMainWindow: (page?: string) => invoke<void>("show_main_window", { page: page ?? null }),
-  /** 在悬浮窗上弹出原生右键菜单（选项通过 float-menu 事件回到前端） */
+  toggleFloatPanel: () => invoke<void>("toggle_float_panel"),
+  floatPanelOpen: () => invoke<boolean>("float_panel_open"),
+  floatPetNear: () => invoke<boolean>("float_pet_near"),
+  dismissFloatPanel: () => invoke<void>("dismiss_float_panel"),
+  /** 托盘仅接收状态代号和数量，不传服务器、命令或文件名。 */
+  setPelicanStatus: (mood: string, count: number) =>
+    invoke<void>("set_pelican_status", { mood, count }),
   floatParking: (mode: "auto" | "park" | "restore" | "compact" | "expand") => invoke<boolean>("float_parking", { mode }),
+  /** 在悬浮窗上弹出原生右键菜单（选项通过 float-menu 事件回到前端） */
   floatContextMenu: () => invoke<void>("float_context_menu"),
-  /** 悬浮窗开关的持久化状态（默认开启） */
+  /** 鹈鹕显示开关的持久化状态（默认开启） */
   getFloatEnabled: () => invoke<boolean>("get_float_enabled"),
   getFloatPreferences: () => invoke<FloatPreferences>("get_float_preferences"),
   setFloatPreferences: (patch: Partial<FloatPreferences>) =>
     invoke<FloatPreferences>("set_float_preferences", { ...patch }),
-  /** 开关悬浮窗并持久化：关闭后下次启动不再自动出现 */
+  /** 开关鹈鹕并持久化，不改变用户已选的显示模式 */
   setFloatEnabled: (enabled: boolean) =>
     invoke<void>("set_float_enabled", { enabled }),
   // 审批提醒通道（声音 / 系统通知）
-  /** 上报应用内提示音是否已能出声（后端据此决定是否用原生系统音兜底） */
-  alertAudioReady: (ready: boolean) => invoke<void>("alert_audio_ready", { ready }),
-  /** 试听原生系统提示音（不依赖 WebView 音频上下文） */
+  getAlertChime: () => invoke<string | null>("get_alert_chime"),
+  setAlertChime: (chime: string) => invoke<void>("set_alert_chime", { chime }),
+  /** 试听与审批、重复提醒共用原生播放器和已保存的音色。 */
   playAlertSound: () => invoke<void>("play_alert_sound"),
-  takeNotificationPage: () => invoke<"approvals" | "settings" | null>("take_notification_page"),
+  takeNotificationPage: () => invoke<"approvals" | "settings" | "tasks" | "servers" | null>("take_notification_page"),
   /** 发送一条测试系统通知，返回投递说明；失败时抛出可直接展示的中文原因 */
   approvalNotificationTest: () => invoke<string>("approval_notification_test"),
   // AI 智能审查（R8）

@@ -45,7 +45,7 @@ const message = useMessage();
 const dialog = useDialog();
 
 
-const props = defineProps<{ focusRequest?: { id: string } | { connected: true } | null }>();
+const props = defineProps<{ focusRequest?: { id: string } | { connected: true } | { interrupted: true } | null }>();
 const emit = defineEmits<{ focusHandled: [] }>();
 const detailTitle = ref<HTMLElement | null>(null);
 
@@ -85,7 +85,7 @@ const disconnectingIds = reactive(new Set<string>());
 const justConnected = ref<string | null>(null);
 const connLabels = {
   connected: "已连接",
-  error: "连接失败",
+  error: "连接异常",
   disconnected: "未连接",
   connecting: "连接中",
 };
@@ -99,7 +99,7 @@ async function refreshConnStatus() {
     if (version !== statusVersion) return;
     const map: Record<string, ConnState> = {};
     for (const c of list) {
-      map[c.serverId] = c.status === "connected" ? "connected" : "disconnected";
+      map[c.serverId] = c.status === "interrupted" ? "error" : c.status;
       if (c.status === "connected") connectFailures.delete(c.serverId);
     }
     for (const id of connectFailures.keys()) {
@@ -356,8 +356,8 @@ watch(() => props.focusRequest, (request) => {
   if (!request) return;
   emit("focusHandled");
   clearFilters();
-  if ("connected" in request) {
-    statusFilter.value = "connected";
+  if ("connected" in request || "interrupted" in request) {
+    statusFilter.value = "connected" in request ? "connected" : "error";
     void refreshConnStatus();
     return;
   }
@@ -1104,8 +1104,9 @@ onBeforeUnmount(() => {
             </div>
           </header>
           <div class="asset-info">
-            <n-alert v-if="selectedConnState === 'error'" class="connection-error" type="error" title="连接失败">
-              {{ connectFailures.get(selectedServer.id) }}
+            <n-alert v-if="selectedConnState === 'error'" class="connection-error" type="error"
+              :title="connectFailures.has(selectedServer.id) ? '连接失败' : 'SSH 连接中断'">
+              {{ connectFailures.get(selectedServer.id) || '已建立的会话意外结束。请检查网络或服务器状态，再重试连接。' }}
             </n-alert>
             <div class="detail-section-heading">
               <h3>资产信息</h3>

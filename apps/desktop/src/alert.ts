@@ -1,145 +1,9 @@
-import { readonly, shallowRef } from "vue";
+import { readonly, ref, shallowRef } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import bicycleBellUrl from "./assets/bicycle-bell.wav";
+import { api } from "./api";
+import { prepareChime } from "./chimeImport";
 
-// 审批提示音由 Web Audio 播放。默认使用车铃录音，其他音色实时合成。
-// 浏览器自动播放策略要求「先有用户交互」才允许出声：首次指针/键盘操作时解锁音频上下文。
-
-let ctx: AudioContext | null = null;
-let bicycleBell: Promise<AudioBuffer | null> | null = null;
-const audioState = shallowRef<AudioState>("suspended");
-export const alertAudioState = readonly(audioState);
-let lastPlayedAt = 0;
-/** 一次审批可能同时触发事件与轮询，1.2 秒内合并，避免叠音。 */
-const MIN_INTERVAL_MS = 1200;
-let reportedReady: boolean | null = null;
-
-/**
- * 把「应用内提示音是否真的能出声」上报给桌面端。
- * Rust 侧据此决定审批到达时要不要用原生系统音兜底：能出声就只响一次，不能就补一声。
- */
-function reportAudioReady(ready: boolean) {
-  if (reportedReady === ready) return;
-  reportedReady = ready;
-  void invoke("alert_audio_ready", { ready }).catch(() => {
-    /* 纯浏览器预览没有 Tauri IPC：忽略 */
-  });
-}
-
-function loadBicycleBell(context: AudioContext) {
-  bicycleBell ??= fetch(bicycleBellUrl)
-    .then((response) => {
-      if (!response.ok) throw new Error("无法读取自行车铃录音");
-      return response.arrayBuffer();
-    })
-    .then((data) => context.decodeAudioData(data))
-    .catch(() => {
-      bicycleBell = null;
-      return null;
-    });
-  return bicycleBell;
-}
-
-function audioContext(): AudioContext | null {
-  if (ctx) return ctx;
-  const Ctor =
-    window.AudioContext ??
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctor) return null;
-  try {
-    const context = new Ctor();
-    ctx = context;
-    const syncState = () => {
-      const running = context.state === "running";
-      audioState.value = running ? "running" : "suspended";
-      reportAudioReady(running);
-    };
-    context.addEventListener("statechange", syncState);
-    syncState();
-    if (currentChime() === DEFAULT_CHIME) void loadBicycleBell(context);
-  } catch {
-    return null;
-  }
-  return ctx;
-}
-
-/** 首次用户交互时创建/恢复音频上下文（避免自动播放限制导致静音）。 */
-export function primeAlertSound() {
-  const c = audioContext();
-  if (c && c.state === "suspended") void c.resume().catch(() => {});
-}
-
-/** 是否已 armed（幂等，多个组件同时调用只挂一套监听） */
-let armed = false;
-
-/**
- * 持续监听用户手势，直到音频上下文真正进入 running。
- *
- * 之前用 `{ once: true }` 只尝试解锁一次：一旦那次解锁失败（页面还在加载、
- * WebView 判定手势不合格、系统输出设备刚切换），之后所有审批都永远静音，
- * 而且界面上没有任何补救入口。现在改为「一直重试到成功」。
- */
-export function armAlertSound() {
-  if (armed) return;
-  armed = true;
-  const stop = () => {
-    window.removeEventListener("pointerdown", attempt, true);
-    window.removeEventListener("keydown", attempt, true);
-    window.removeEventListener("focus", attempt);
-  };
-  const attempt = () => {
-    primeAlertSound();
-    if (audioState.value === "running") stop();
-  };
-  window.addEventListener("pointerdown", attempt, { capture: true });
-  window.addEventListener("keydown", attempt, { capture: true });
-  window.addEventListener("focus", attempt);
-}
-
-export type AudioState = "running" | "suspended" | "unavailable";
-
-/**
- * 显式启用提示音（用户点击后调用）：恢复上下文并播放一声确认音，
- * 返回是否已可出声。自动播放策略要求这一步必须在用户手势的调用栈里。
- */
-export async function ensureAudio(): Promise<boolean> {
-  const c = audioContext();
-  if (!c) {
-    audioState.value = "unavailable";
-    return false;
-  }
-  if (c.state === "suspended") {
-    try {
-      await c.resume();
-    } catch {
-      return false;
-    }
-  }
-  if (c.state !== "running") return false;
-  audioState.value = "running";
-  playApprovalChime(true);
-  return true;
-}
-
-// ---------- 提示音风格 ----------
-
-/** 单个音符：波形、频率（可滑频）、起始偏移、时长、峰值音量。 */
-interface Tone {
-  type: OscillatorType;
-  freq: number;
-  freqTo?: number;
-  offset: number;
-  dur: number;
-  gain: number;
-}
-
-export interface ChimeOption {
-  value: string;
-  label: string;
-}
-
-/** 可选提示音风格，选择存入 localStorage。 */
-export const CHIME_OPTIONS: ChimeOption[] = [
+export const CHIME_OPTIONS = [
   { value: "bell", label: "自行车铃（默认）" },
   { value: "dingdong", label: "经典叮咚" },
   { value: "coin", label: "街机金币" },
@@ -148,126 +12,121 @@ export const CHIME_OPTIONS: ChimeOption[] = [
   { value: "tada", label: "胜利号角" },
 ];
 
-/** 默认音色：自行车铃 */
-export const DEFAULT_CHIME = "bell";
-
-/** 存储键带了版本后缀：默认音色换成车铃后，旧版记下的选择（如 coin）不再覆盖默认，
- *  老用户也能听到新默认音；之后在设置里再选会写到新键上。 */
-const CHIME_STORAGE_KEY = "serverdesk.alertChime.v2";
-
-/** 当前选择的提示音风格；非法/未设置回退默认。 */
-export function currentChime(): string {
-  const v = localStorage.getItem(CHIME_STORAGE_KEY);
-  return CHIME_OPTIONS.some((o) => o.value === v) ? (v as string) : DEFAULT_CHIME;
+export type AlertKind = "approval" | "failure" | "disconnect";
+export interface QuietHours { enabled: boolean; start: string; end: string }
+interface AlertPreferences {
+  failure: string;
+  disconnect: string;
+  quiet: QuietHours;
+  custom: Record<AlertKind, boolean>;
 }
 
-/** 保存提示音风格（立即生效，下次审批即用新音色）。 */
-export function setChime(value: string) {
-  if (CHIME_OPTIONS.some((o) => o.value === value)) {
-    localStorage.setItem(CHIME_STORAGE_KEY, value);
-  }
-}
+const selected = shallowRef<string | null>(null);
+const preferences = ref<AlertPreferences | null>(null);
+const busy = shallowRef(false);
+export const alertChime = readonly(selected);
+export const chimeBusy = readonly(busy);
+export const alertPreferences = readonly(preferences);
 
-/** 各风格的音符编排（时长都控制在 ~1s 内，30 秒重复提醒也不烦人）。 */
-function chimeTones(name: string): Tone[] {
-  switch (name) {
-    case "coin":
-      // 街机金币：短促 B5 跳到明亮 E6 长音（复古游戏「吃金币」）
-      return [
-        { type: "square", freq: 987.77, offset: 0, dur: 0.09, gain: 0.16 },
-        { type: "square", freq: 1318.51, offset: 0.09, dur: 0.4, gain: 0.16 },
-      ];
-    case "scifi":
-      // 科幻通讯：两声锯齿波滑音上行，像星际舰桥的电传
-      return [
-        { type: "sawtooth", freq: 320, freqTo: 1250, offset: 0, dur: 0.3, gain: 0.14 },
-        { type: "sawtooth", freq: 420, freqTo: 1680, offset: 0.28, dur: 0.34, gain: 0.14 },
-      ];
-    case "bubble":
-      // 水下气泡：三个快速上滑的正弦短泡，咕噜咕噜
-      return [
-        { type: "sine", freq: 580, freqTo: 940, offset: 0, dur: 0.1, gain: 0.22 },
-        { type: "sine", freq: 700, freqTo: 1120, offset: 0.13, dur: 0.1, gain: 0.22 },
-        { type: "sine", freq: 520, freqTo: 860, offset: 0.27, dur: 0.12, gain: 0.22 },
-      ];
-    case "tada":
-      // 胜利号角：C6/E6 和弦铺底 + 滑向 G6 的亮音
-      return [
-        { type: "triangle", freq: 1046.5, offset: 0, dur: 0.45, gain: 0.14 },
-        { type: "triangle", freq: 1318.5, offset: 0, dur: 0.45, gain: 0.12 },
-        { type: "sine", freq: 1567.98, freqTo: 2093, offset: 0.12, dur: 0.4, gain: 0.16 },
-      ];
-    case "dingdong":
-    default:
-      // 经典叮咚：上行两音 + 回落（D6 → G6 → D6）
-      return [
-        { type: "sine", freq: 1174.66, offset: 0, dur: 0.18, gain: 0.22 },
-        { type: "sine", freq: 1567.98, offset: 0.18, dur: 0.18, gain: 0.22 },
-        { type: "sine", freq: 1174.66, offset: 0.36, dur: 0.18, gain: 0.22 },
-      ];
-  }
-}
-
-/** 播放当前提示音（force 用于到点提醒与试听）。 */
-export function playApprovalChime(force = false) {
-  const now = Date.now();
-  if (!force && now - lastPlayedAt < MIN_INTERVAL_MS) return;
-  lastPlayedAt = now;
-
-  const c = audioContext();
-  if (!c) return;
-  // 上下文还没解锁时不能直接排音：先 resume，确认 running 后再排，
-  // 否则振荡器被排进一个永远不前进的时间轴，表现就是「没声音」。
-  if (c.state !== "running") {
-    void c
-      .resume()
-      .then(() => {
-        if (c.state === "running") {
-          audioState.value = "running";
-          reportAudioReady(true);
-          scheduleChime(c);
-        }
-      })
-      .catch(() => {
-        /* 解锁失败：Rust 侧会用原生系统音兜底 */
-      });
-    return;
-  }
-  scheduleChime(c);
-}
-
-/** 在已解锁的上下文上排一段提示音。 */
-function scheduleChime(c: AudioContext, name = currentChime()) {
-  if (name === DEFAULT_CHIME) {
-    void loadBicycleBell(c).then((buffer) => {
-      if (c.state !== "running" || currentChime() !== name) return;
-      if (!buffer) {
-        scheduleChime(c, "dingdong");
-        return;
-      }
-      const sound = c.createBufferSource();
-      sound.buffer = buffer;
-      sound.connect(c.destination);
-      sound.start();
-    });
-    return;
-  }
-
-  const start = c.currentTime;
-  for (const t of chimeTones(name)) {
-    const osc = c.createOscillator();
-    const gain = c.createGain();
-    osc.type = t.type;
-    osc.frequency.setValueAtTime(t.freq, start + t.offset);
-    if (t.freqTo !== undefined) {
-      osc.frequency.exponentialRampToValueAtTime(t.freqTo, start + t.offset + t.dur);
+// 主窗口首次启动时迁移旧偏好。原生端已有设置时，旧网页存储不再参与选音。
+export async function loadAlertChime() {
+  if (busy.value || selected.value !== null) return;
+  busy.value = true;
+  try {
+    const saved = await api.getAlertChime();
+    if (saved !== null) {
+      if (saved === "custom" || CHIME_OPTIONS.some(option => option.value === saved)) selected.value = saved;
+      return;
     }
-    gain.gain.setValueAtTime(0.0001, start + t.offset);
-    gain.gain.exponentialRampToValueAtTime(t.gain, start + t.offset + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, start + t.offset + t.dur);
-    osc.connect(gain);
-    gain.connect(c.destination);
-    osc.start(start + t.offset);
-    osc.stop(start + t.offset + t.dur + 0.02);
+    const legacy = localStorage.getItem("serverdesk.alertChime.v2");
+    const initial = CHIME_OPTIONS.find(option => option.value === legacy)?.value ?? "bell";
+    await api.setAlertChime(initial);
+    selected.value = initial;
+  } catch {
+    // 读取失败不覆盖原生设置。保留空值，允许在设置页重试。
+    selected.value = null;
+  } finally {
+    busy.value = false;
   }
+}
+
+export async function loadAlertPreferences() {
+  if (preferences.value) return;
+  preferences.value = await invoke<AlertPreferences>("get_alert_preferences").catch(() => null);
+}
+
+export function selectedChime(kind: AlertKind) {
+  return kind === "approval" ? selected.value : preferences.value?.[kind] ?? null;
+}
+
+function updateChoice(kind: AlertKind, id: string) {
+  if (kind === "approval") selected.value = id;
+  else if (preferences.value) preferences.value[kind] = id;
+}
+
+// 保存、试听、导入共用一个锁，避免离开设置页后迟到的回执覆盖新选择。
+async function change(work: () => Promise<void>) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await work();
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function play(kind: AlertKind, changed: boolean) {
+  try {
+    if (kind === "approval") await api.playAlertSound();
+    else await invoke("play_routine_sound", { kind });
+  } catch {
+    throw new Error(changed ? "提示音已保存，但试听失败，请检查音频输出设备" : "试听失败，请检查音频输出设备");
+  }
+}
+
+export function previewAlertChime(next?: string, kind: AlertKind = "approval") {
+  return change(async () => {
+    const previous = selectedChime(kind);
+    if (!previous) return;
+    const changed = next !== undefined && next !== previous;
+    if (changed) {
+      try {
+        if (kind === "approval") await api.setAlertChime(next);
+        else await invoke("set_routine_chime", { kind, chime: next });
+        updateChoice(kind, next);
+      } catch {
+        throw new Error(kind === "approval" ? "审批提示音未保存，请重试" : "提醒设置未保存，请重试");
+      }
+    }
+    if (selectedChime(kind) !== "off") await play(kind, changed);
+  });
+}
+
+export function importChime(kind: AlertKind, file: File) {
+  return change(async () => {
+    if (!preferences.value) return;
+    const pcm = await prepareChime(file);
+    await invoke("import_alert_chime", { kind, pcm });
+    preferences.value.custom[kind] = true;
+    updateChoice(kind, "custom");
+    await play(kind, true);
+  });
+}
+
+export function removeChime(kind: AlertKind) {
+  return change(async () => {
+    if (!preferences.value) return;
+    await invoke("remove_alert_chime", { kind });
+    preferences.value.custom[kind] = false;
+    if (selectedChime(kind) === "custom") updateChoice(kind, kind === "approval" ? "bell" : "off");
+  });
+}
+
+export function setQuietHours(patch: Partial<QuietHours>) {
+  return change(async () => {
+    if (!preferences.value) return;
+    const quiet = { ...preferences.value.quiet, ...patch };
+    await invoke("set_quiet_hours", { quiet });
+    preferences.value.quiet = quiet;
+  });
 }
