@@ -147,7 +147,7 @@ impl Default for ReviewConfig {
             base_url: String::new(),
             model: String::new(),
             protocol: Protocol::default(),
-            timeout_ms: 10_000,
+            timeout_ms: 15_000,
             max_input_bytes: 8192,
             max_tokens: 1024,
             retry_truncated: true,
@@ -488,7 +488,7 @@ mod tests {
     fn missing_fields_fall_back_to_defaults() {
         let back: ReviewConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
         assert!(back.enabled);
-        assert_eq!(back.timeout_ms, 10_000);
+        assert_eq!(back.timeout_ms, 15_000);
         assert_eq!(back.max_tokens, 1024);
         assert!(back.retry_truncated);
         assert_eq!(back.deny_mode, DenyMode::Escalate);

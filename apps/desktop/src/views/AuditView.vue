@@ -18,7 +18,8 @@ import {
 } from "naive-ui";
 import { CopyOutline, DocumentTextOutline, RefreshOutline } from "@vicons/ionicons5";
 import SettingHelp from "../components/SettingHelp.vue";
-import { api, type AuditEntry } from "../api";
+import { api, type AuditEntry, type HistoryScope } from "../api";
+import HistoryCleanup from "../components/HistoryCleanup.vue";
 import { useServersStore } from "../stores/servers";
 import { auditDates } from "../api/auditDates";
 import { reviewOutcome } from "../api/review";
@@ -53,6 +54,8 @@ const sourceOptions = [
 const actionFilter = ref<string>("all");
 const actionOptions = [
   { label: "全部动作", value: "all" },
+  { label: "清理记录", value: "history_cleanup" },
+  { label: "修改主密码", value: "vault_change_password" },
   { label: "AI 审查", value: "ai_review" },
   { label: "AI 命令执行", value: "mcp_exec_command" },
   { label: "AI 批量执行", value: "mcp_exec_batch" },
@@ -254,6 +257,17 @@ function clearFilters() {
   onFilterChange();
 }
 
+const cleanupScope = ref<HistoryScope>({ changesOnly: false });
+
+function afterCleanup() {
+  detailModal.value = false;
+  detailEntry.value = null;
+  rows.value = [];
+  sessionList.value = [];
+  pagination.itemCount = 0;
+  onFilterChange();
+}
+
 async function refresh() {
   const version = ++refreshVersion;
   loading.value = true;
@@ -262,14 +276,12 @@ async function refresh() {
     if (version === refreshVersion) auditFailures.value = count;
   }).catch(() => {});
   try {
-    const res = await api.auditPage(
-      pagination.page,
-      pagination.pageSize,
-      sourceFilter.value,
-      sessionFilter.value,
-      actionFilter.value,
-      { serverId: serverFilter.value ?? undefined, requestId: requestFilter.value.trim() || undefined, ...auditDates(dateRange.value) }
-    );
+    const scope = {
+      source: sourceFilter.value, session: sessionFilter.value, action: actionFilter.value,
+      serverId: serverFilter.value ?? undefined, requestId: requestFilter.value.trim() || undefined,
+      ...auditDates(dateRange.value), changesOnly: false,
+    };
+    const res = await api.auditPage(pagination.page, pagination.pageSize, scope.source, scope.session, scope.action, scope);
     if (version !== refreshVersion) return;
     const lastPage = Math.max(1, Math.ceil(res.total / pagination.pageSize));
     if (pagination.page > lastPage) {
@@ -277,6 +289,7 @@ async function refresh() {
       void refresh();
       return;
     }
+    cleanupScope.value = scope;
     rows.value = res.entries;
     pagination.itemCount = res.total;
     const sessions = await api.auditSessions();
@@ -325,6 +338,8 @@ onDeactivated(() => {
         <span>{{ loadError ? "读取失败" : loading ? "正在读取…" : `共 ${pagination.itemCount} 条记录` }}</span>
         <SettingHelp label="审计记录">记录包含 AI 操作、人工命令和安全事件。点击详情查看脱敏内容。服务器名取操作发生时的名称。</SettingHelp>
       </div>
+      <HistoryCleanup :scope="cleanupScope" @cleared="afterCleanup"
+        :disabled="loading || loadError || !pagination.itemCount || (cleanupScope.requestId ?? '') !== requestFilter.trim()" />
       <n-button :loading="loading" @click="refresh">
         <template #icon><n-icon :component="RefreshOutline" /></template>
         刷新

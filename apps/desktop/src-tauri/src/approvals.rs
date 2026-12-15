@@ -26,7 +26,7 @@ pub struct ApprovalReview {
     pub cached: bool,
 }
 
-/// 审批中心专用的脱敏预览；通知只使用简短摘要。
+/// 已解锁的审批界面共用脱敏预览，通知只使用简短摘要。
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalPreview {
@@ -38,6 +38,8 @@ pub struct ApprovalPreview {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingApproval {
+    /// 主窗口与气泡提交决定时都要带回看到的意见版本。
+    pub(crate) revision: u32,
     pub request_id: Option<String>,
     pub id: String,
     pub server_id: String,
@@ -56,6 +58,7 @@ pub struct PendingApproval {
 impl PendingApproval {
     pub fn notification_summary(&self) -> Self {
         Self {
+            revision: 0,
             id: self.id.clone(),
             request_id: None,
             server_id: self.server_id.clone(),
@@ -96,6 +99,7 @@ impl Approvals {
         let now = chrono::Utc::now();
         let ttl = crate::ipc::remaining_budget().unwrap_or(APPROVAL_TTL).min(APPROVAL_TTL);
         let pending = PendingApproval {
+            revision: 0,
             request_id: crate::ipc::request_id(),
             id: id.clone(),
             server_id: server_id.to_string(),
@@ -123,15 +127,36 @@ impl Approvals {
             return false;
         };
         entry.pending.ai_note = note;
+        entry.pending.revision += 1;
         true
     }
 
-    /// 用户决定；返回是否成功送达（不存在/已过期 → false）。
-    pub fn decide(&self, id: &str, approve: bool) -> bool {
-        match self.inner.lock().unwrap_or_else(|p| p.into_inner()).remove(id) {
-            Some(entry) if entry.deadline > Instant::now() => entry.tx.send(approve).is_ok(),
-            _ => false,
+    pub fn decide(&self, id: &str, approve: bool, revision: u32) -> Result<(), &'static str> {
+        self.deliver(id, approve, revision, false)
+    }
+
+    /// 只有主窗口可以决定预览被截断的审批。
+    pub(crate) fn decide_from_pet(&self, id: &str, approve: bool, revision: u32) -> bool {
+        self.deliver(id, approve, revision, true).is_ok()
+    }
+
+    /// 版本核对和取出发送端在同一把锁下完成。意见更新后，旧点击不能移除等待中的请求。
+    fn deliver(&self, id: &str, approve: bool, revision: u32, from_pet: bool) -> Result<(), &'static str> {
+        const EXPIRED: &str = "审批不存在或已过期";
+        let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = entries.get(id).ok_or(EXPIRED)?;
+        if entry.deadline <= Instant::now() || entry.tx.is_closed() {
+            entries.remove(id);
+            return Err(EXPIRED);
         }
+        if revision != entry.pending.revision {
+            return Err("审批内容已更新，请重新核对");
+        }
+        if from_pet && approve && entry.pending.preview.truncated {
+            return Err("预览已截断，请在审批中心核对");
+        }
+        let entry = entries.remove(id).ok_or(EXPIRED)?;
+        entry.tx.send(approve).map_err(|_| EXPIRED)
     }
 
     /// 托盘只读有效数量和最早期限，不复制命令、目标等内容，也不改变审批队列。
@@ -161,6 +186,33 @@ impl Approvals {
 
 #[cfg(test)]
 #[test]
+fn pet_decisions_require_the_current_preview_and_are_single_use() {
+    let queue = Approvals::default();
+    let request = |truncated| {
+        let (tx, rx) = oneshot::channel();
+        let pending = queue.create_with_preview("id", "测试", "测试", None, tx,
+            ApprovalPreview { truncated, ..Default::default() });
+        (pending.id, rx)
+    };
+    let (id, mut rx) = request(false);
+    assert!(queue.set_ai_note(&id, Some(ApprovalReview {
+        verdict: "review", risk: Some("medium"), reason: "模拟更新".into(), cached: false,
+    })));
+    assert!(!queue.decide_from_pet(&id, true, 0));
+    assert!(queue.decide_from_pet(&id, true, 1));
+    assert_eq!(rx.try_recv(), Ok(true));
+    assert!(queue.decide(&id, false, 1).is_err());
+    let (short, mut short_rx) = request(true);
+    assert!(!queue.decide_from_pet(&short, true, 0));
+    assert!(queue.decide_from_pet(&short, false, 0));
+    assert_eq!(short_rx.try_recv(), Ok(false));
+    let (expired, _rx) = request(false);
+    queue.inner.lock().unwrap().get_mut(&expired).unwrap().deadline = Instant::now();
+    assert!(!queue.decide_from_pet(&expired, true, 0));
+}
+
+#[cfg(test)]
+#[test]
 fn tray_counts_only_requests_that_can_still_be_decided() {
     let queue = Approvals::default();
     let request = || {
@@ -177,7 +229,7 @@ fn tray_counts_only_requests_that_can_still_be_decided() {
     queue.inner.lock().unwrap().get_mut(&first).unwrap().deadline = Instant::now();
     assert_eq!(queue.pending_timer().unwrap().0, 1);
     assert_eq!(queue.inner.lock().unwrap().len(), 3);
-    assert!(queue.decide(&third, false));
+    assert!(queue.decide(&third, false, 0).is_ok());
     assert!(queue.pending_timer().is_none());
 }
 
@@ -203,7 +255,11 @@ fn review_note_updates_pending_entry_only() {
     assert!(approvals.set_ai_note(&pending.id, Some(note.clone())));
     assert_eq!(approvals.pending()[0].ai_note.as_ref().map(|note| note.reason.as_str()), Some("建议人工确认"));
     assert_eq!(approvals.pending()[0].approval_reason, "严格分组");
-    assert!(approvals.decide(&pending.id, true));
+    assert_eq!(approvals.decide(&pending.id, true, pending.revision), Err("审批内容已更新，请重新核对"));
+    assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    let current = approvals.pending().pop().unwrap();
+    assert_eq!(serde_json::to_value(&current).unwrap()["revision"], 1);
+    assert!(approvals.decide(&pending.id, true, current.revision).is_ok());
     assert_eq!(rx.try_recv(), Ok(true));
     assert!(!approvals.set_ai_note(&pending.id, Some(note)));
 }

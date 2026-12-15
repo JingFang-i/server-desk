@@ -1,10 +1,19 @@
 <script setup lang="ts">
-defineProps<{ riding: boolean; answering: boolean }>();
+import { computed } from "vue";
+import type { PelicanTask } from "./PelicanRide.vue";
+
+const props = defineProps<{ task: PelicanTask; riding: boolean; answering: boolean }>();
+// 不同任务走过同一片港湾，哪怕看不到文字，也可以从天色和道具识别任务。
+const sky = computed(() => {
+  if (props.answering || props.task === "upload") return "sunset";
+  if (props.task === "terminal" || props.task === "observe") return "moonlight";
+  return "morning";
+});
 </script>
 
 <!-- 与车轮共用 216 × 104 坐标系。路标可循环平移，远处的灯塔始终靠右。 -->
 <template>
-  <g class="coast" :class="{ riding, answering }">
+  <g class="coast" :class="[sky, { riding, answering }]" :data-sky="sky">
     <defs>
       <linearGradient id="night" x2="0" y2="1">
         <stop stop-color="#122343" />
@@ -44,9 +53,20 @@ defineProps<{ riding: boolean; answering: boolean }>();
       <use href="#star" x="182" y="31" />
       <path d="M9 44h.1m19-7h.1m9-26h.1m28 14h.1m-6 9h.1M89 7h.1m12 14h.1m7-10h.1m39 3h.1m28-4h.1m-9 28h.1m42-3h.1" stroke="#c7e5ff" stroke-width="1.7" stroke-linecap="round" />
     </g>
-    <circle cx="54" cy="19" r="14" fill="#fff0c3" opacity=".07" />
-    <circle v-if="riding || answering" cx="54" cy="19" r="8" fill="#fff0bc" />
-    <path v-else d="M53 10a9 9 0 1 0 10 13A9 9 0 0 1 53 10" fill="#ffe8a4" />
+    <g transform="translate(14 6)">
+      <circle cx="54" cy="19" r="14" fill="#fff0c3" opacity=".1" />
+      <circle v-if="sky !== 'moonlight'" cx="54" cy="19" r="8" fill="#fff0bc" />
+      <path v-else d="M53 10a9 9 0 1 0 10 13A9 9 0 0 1 53 10" fill="#ffe8a4" />
+    </g>
+    <g v-if="task === 'observe'" class="trace" stroke="#87ffe0" stroke-linecap="round" opacity=".85">
+      <path d="M106 16h11l4-6 5 13 4-7h22" stroke-width="1.4" />
+      <circle cx="153" cy="16" r="2" fill="#e3fff1" />
+    </g>
+    <g v-if="task === 'upload' || task === 'download'" class="airmail" :class="{ down: task === 'download' }">
+      <path d="M8 49q17-22 35-17" stroke-dasharray="3 3" stroke="#fff1c5" stroke-width="1.5" />
+      <path d="M41 29l15-3-7 11-2-5Z" fill="#fff6ca" stroke="#875244" />
+      <path d="M47 32l8-5-5 6Z" fill="#eca360" />
+    </g>
     <g class="clouds" fill="#ffedef" opacity=".3">
       <path d="M-6 44q3-4 9-3c2-7 12-8 15 0 6-1 8 0 10 3zm147 4q3-4 8-3 4-9 12-3 4-1 9 6zM67 26q2-3 6-2c2-5 9-6 12 0q5-1 8 2Z" />
       <path d="M29 47h11m117 4h16m-99-22h6" stroke="#fff" stroke-linecap="round" />
@@ -77,12 +97,22 @@ defineProps<{ riding: boolean; answering: boolean }>();
 <style scoped>
 .dawn, .dusk { opacity: 0; }
 .dawn, .dusk, .stars { transition: opacity .45s ease; }
-.riding .dawn, .answering .dusk { opacity: 1; }
-.riding .stars { opacity: 0; }
+.morning .dawn, .sunset .dusk { opacity: 1; }
+.morning .stars { opacity: 0; }
+.moonlight .stars { animation: shimmer 2.2s ease-in-out alternate infinite; }
+.trace { animation: shimmer 1.1s ease-in-out alternate infinite; }
+.airmail { animation: flight 3s ease-in-out infinite; }
+.airmail.down { animation-direction: reverse; }
 /* 护栏每段长 48，车轮一周约前进 126 个单位。 */
 .riding .rail { animation: pass calc(var(--cycle) * .38) linear infinite; }
 .riding .clouds { animation: drift 6s ease-in-out alternate infinite; }
-.answering .beam { transform-origin: 194px 45px; animation: signal 2s ease-in-out alternate infinite; }
+.answering .beam, .morning .beam { transform-origin: 194px 45px; animation: signal 2s ease-in-out alternate infinite; }
+@keyframes shimmer { to { opacity: .35; } }
+@keyframes flight {
+  0% { opacity: 0; transform: translate(-10px, 7px); }
+  28%, 67% { opacity: 1; }
+  100% { opacity: 0; transform: translate(36px, -9px); }
+}
 @keyframes pass { to { transform: translateX(-48px); } }
 @keyframes drift { to { transform: translateX(-24px); } }
 @keyframes signal { to { transform: rotate(14deg); opacity: .55; } }

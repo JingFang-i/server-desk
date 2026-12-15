@@ -27,6 +27,13 @@ let refreshVersion = 0;
 const pending = shallowRef(new Map<string, PendingApproval>());
 let lastIds = new Set<string>();
 
+watch(() => props.unlocked, ready => {
+  if (ready) return;
+  // 失效的查询不能在锁定后写回正文。重新解锁时只展示新快照。
+  ++refreshVersion;
+  pending.value = new Map();
+});
+
 function clearAlerts() {
   for (const alert of alerts.values()) alert.destroy();
   alerts.clear();
@@ -43,16 +50,17 @@ async function refresh() {
     if (disposed || version !== refreshVersion) return;
     // 保险库锁定事件可能晚于受限快照返回。仅有截止时间的记录不能用于主窗口审批。
     if (props.unlocked && list.some(item => !item.command?.trim())) throw new Error("审批预览暂不可用");
-    pending.value = new Map(list.map((item) => [item.id, item]));
+    const ids = new Set(list.map(item => item.id));
+    pending.value = props.unlocked ? new Map(list.map(item => [item.id, item])) : new Map();
     emit("snapshot", list);
     for (const [id, alert] of alerts) {
-      if (!pending.value.has(id)) {
+      if (!ids.has(id)) {
         alert.destroy();
         alerts.delete(id);
       }
     }
     for (const { id } of list) if (!lastIds.has(id)) alertOnce(id);
-    lastIds = new Set(pending.value.keys());
+    lastIds = ids;
   } catch {
     if (disposed || version !== refreshVersion) return;
     // 只保留去重用的编号。刷新恢复后不为同一批请求重复弹卡。
@@ -78,9 +86,9 @@ function alertOnce(id: string) {
     keepAliveOnHover: true,
     onAfterLeave: () => { if (alerts.get(id) === alert) alerts.delete(id); },
     content: () => {
+      if (!props.unlocked) return "解锁保险库后可查看待审批操作。";
       const item = pending.value.get(id);
       if (!item) return null;
-      if (!props.unlocked) return "解锁保险库后可查看待审批操作。";
       return h("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
         item.approvalReason ? h(ApprovalReason, { reason: item.approvalReason }) : null,
         h(

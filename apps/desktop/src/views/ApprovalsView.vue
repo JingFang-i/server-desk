@@ -4,6 +4,7 @@ import { NAlert, NButton, NCard, NEmpty, NIcon, NSpin, NTag, useMessage } from "
 import { CheckmarkCircleOutline, RefreshOutline, ServerOutline, TimerOutline } from "@vicons/ionicons5";
 
 import { api, type PendingApproval } from "../api";
+import { useApprovalPause } from "../composables/useApprovalPause";
 import ApprovalReason from "../components/ApprovalReason.vue";
 import ApprovalReviewNote from "../components/ApprovalReviewNote.vue";
 
@@ -15,6 +16,7 @@ const loading = ref(true);
 const loadError = ref(false);
 const now = ref(Date.now());
 const deciding = reactive(new Map<string, boolean>());
+const { paused, pause } = useApprovalPause();
 const errors = reactive(new Map<string, string>());
 const handled = new Set<string>();
 let timer: number | undefined;
@@ -75,11 +77,12 @@ function refresh() {
 }
 
 async function decide(item: PendingApproval, approved: boolean) {
-  if (deciding.has(item.id) || Date.parse(item.expiresAt) <= Date.now()) return;
+  if (paused.value || deciding.has(item.id) || Date.parse(item.expiresAt) <= Date.now()) return;
+  pause();
   deciding.set(item.id, approved);
   errors.delete(item.id);
   try {
-    await api.approvalDecide(item.id, approved);
+    await api.approvalDecide(item.id, approved, item.revision);
     lastTask.value = item.requestId ?? "";
     handled.add(item.id);
     items.value = items.value.filter(({ id }) => id !== item.id);
@@ -90,7 +93,8 @@ async function decide(item: PendingApproval, approved: boolean) {
       items.value = items.value.filter(({ id }) => id !== item.id);
       message.warning("该请求已过期或已被处理，请查看审计日志");
     } else if (items.value.some(({ id }) => id === item.id)) {
-      errors.set(item.id, "未能提交审批决定，请重试");
+      errors.set(item.id, String(e).includes("审批内容已更新")
+        ? "审批内容已更新，请重新核对" : "未能提交审批决定，请重试");
     } else {
       message.warning("该请求已过期或已被处理，请查看审计日志");
     }
@@ -161,12 +165,12 @@ onUnmounted(() => window.clearInterval(timer));
       <ApprovalReviewNote v-if="it.aiNote" class="approval-review" :note="it.aiNote" :approval-reason="it.approvalReason" />
       <n-alert v-if="errors.has(it.id)" type="error" class="approval-error">{{ errors.get(it.id) }}</n-alert>
       <template #footer>
-        <div class="approval-actions">
+        <div :key="it.revision" class="approval-actions">
           <n-button v-if="it.requestId" text type="primary" @click="emit('task', it.requestId)">查看本次任务</n-button>
           <span class="hint">倒计时结束后自动拒绝</span>
-          <n-button :disabled="deciding.has(it.id) || !secondsLeft(it.expiresAt)"
+          <n-button :disabled="paused || deciding.has(it.id) || !secondsLeft(it.expiresAt)"
             :loading="deciding.get(it.id) === false" @click="decide(it, false)">拒绝</n-button>
-          <n-button type="warning" secondary :disabled="deciding.has(it.id) || !secondsLeft(it.expiresAt)"
+          <n-button type="warning" secondary :disabled="paused || deciding.has(it.id) || !secondsLeft(it.expiresAt)"
             :loading="deciding.get(it.id) === true" @click="decide(it, true)">批准执行</n-button>
         </div>
       </template>

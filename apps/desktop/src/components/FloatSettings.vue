@@ -19,8 +19,8 @@ const windows = /^Win/i.test(navigator.platform);
 const trayHint = mac ? "点击菜单栏里的鹈鹕" : windows ? "点击任务栏通知区域里的鹈鹕" : "从托盘菜单选择「查看鹈鹕动态」";
 const modes: { id: FloatMode; title: string; detail: string }[] = [
   { id: "tray", title: "系统托盘", detail: "只显示状态图标" },
-  { id: "pet", title: "透明桌宠", detail: "只留头像，点击穿透" },
-  { id: "classic", title: "经典悬浮窗", detail: "常驻骑行场景和动态" },
+  { id: "pet", title: "透明桌宠", detail: "平时穿透，审批时可点" },
+  { id: "classic", title: "经典悬浮窗", detail: "可拖动的互动桌宠" },
 ];
 
 async function update(patch: Partial<FloatPreferences> | boolean) {
@@ -85,7 +85,8 @@ async function openPanel() {
 
     <div class="line help">
       <p v-if="enabled === false">已关闭鹈鹕。可预先选择显示模式，下次开启时生效。</p>
-      <p v-else-if="preferences.mode === 'classic'">右键可调整显示。点车后包定位服务器，拖到屏幕边缘可收起。</p>
+      <p v-else-if="preferences.mode === 'classic'">点鹈鹕打招呼，拖到屏幕边缘收起。执行任务时它会骑车出发，点嘴边的气泡可直接审批。</p>
+      <p v-else-if="preferences.mode === 'pet'">任务到来时自动播放场景。点嘴边的气泡核对命令并审批，收起后恢复穿透。</p>
       <p v-else>{{ trayHint }}，查看任务、审批和近期活动。</p>
       <n-button size="small" secondary type="primary" :loading="opening" :disabled="saving || !enabled"
         @click="openPanel">查看鹈鹕动态</n-button>
@@ -102,7 +103,7 @@ async function openPanel() {
           @input="draft = ($event.target as HTMLInputElement).valueAsNumber"
           @change="update({ opacity: ($event.target as HTMLInputElement).valueAsNumber })" />
         <p v-if="preferences.mode === 'pet'">
-          点击会落在下方窗口。{{ mac || windows ? '鼠标靠近时，鹈鹕会淡出。' : '桌面环境允许读取鼠标位置时，鹈鹕会在鼠标靠近时淡出。' }}
+          没有审批气泡时，点击会落在下方窗口。{{ mac || windows ? '靠近时鹈鹕会淡出。' : '桌面环境允许读取鼠标位置时，靠近会淡出。' }}
         </p>
         <p v-else>数值越小，越能看清下方窗口。鼠标移入时暂时恢复清晰。</p>
       </div>
@@ -113,10 +114,10 @@ async function openPanel() {
       </div>
       <div v-if="preferences.mode === 'classic'" class="line setting">
         <div>
-          空闲 30 秒后收起背景
-          <p>只留鹈鹕头像，鼠标移入、执行任务或收到审批时自动展开。</p>
+          空闲 30 秒后缩小桌宠
+          <p>平时背景透明，鼠标移入、执行任务或收到审批时恢复大小。</p>
         </div>
-        <n-switch :value="preferences.autoCompact" aria-label="空闲 30 秒后收起背景" :disabled="saving"
+        <n-switch :value="preferences.autoCompact" aria-label="空闲 30 秒后缩小桌宠" :disabled="saving"
           @update:value="update({ autoCompact: $event })" />
       </div>
       <n-button size="small" class="reset" quaternary :disabled="saving || (preferences.opacity === 100 &&

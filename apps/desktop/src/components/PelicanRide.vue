@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, useId } from "vue";
 import PelicanCargo from "./PelicanCargo.vue";
 import PelicanHead from "./PelicanHead.vue";
 import HarborScene from "./HarborScene.vue";
@@ -21,13 +21,21 @@ const props = defineProps<{
 
 // 审批插队时先放下手上的工具，接完电话再按最新状态还原。
 const job = computed(() => props.answering ? "idle" : props.task ?? "idle");
+const coast = "coast-" + useId();
 </script>
 
 <template>
   <svg class="ride" :data-task="job"
     :class="{ riding, busy, nodding: nodding && !answering, resting: !riding && !answering }"
     viewBox="0 0 216 104" preserveAspectRatio="xMidYMax slice" fill="none" aria-hidden="true">
-    <HarborScene :riding="riding" :answering="answering" />
+    <g v-if="riding || answering" class="arrival">
+      <defs>
+        <clipPath :id="coast">
+          <path d="M4 83Q-2 58 21 48Q18 21 53 23Q78 -6 118 8Q151 -4 175 24Q207 20 208 56Q226 90 196 98Q119 107 33 99Q9 99 4 83Z" />
+        </clipPath>
+      </defs>
+      <g :clip-path="`url(#${coast})`"><HarborScene :task="job" :riding="riding" :answering="answering" /></g>
+    </g>
     <g transform="translate(24 4) scale(.93)">
       <g v-if="busy" class="streaks" stroke="#d7f7ff" stroke-linecap="round" stroke-width="1.5">
         <path d="M7 40h13M-4 47h23M7 54h7" />
@@ -140,6 +148,8 @@ const job = computed(() => props.answering ? "idle" : props.task ?? "idle");
 <style scoped>
 .ride { display: block; width: 100%; height: 100%; pointer-events: none; --cycle: 1.3s; }
 .busy { --cycle: .64s; }
+.arrival { transform-origin: 108px 92px; animation: arrive .32s ease-out; }
+@keyframes arrive { from { opacity: 0; transform: scale(.75); } }
 .riding :is(.wheel, .crank, .pedal) { animation: spin var(--cycle) linear infinite; }
 .riding .pedal { animation-direction: reverse; }
 @keyframes spin { to { transform: rotate(360deg); } }

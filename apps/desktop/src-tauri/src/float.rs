@@ -3,6 +3,7 @@
 //! macOS 的窗口操作必须在主线程执行。
 
 pub mod panel;
+pub mod layout;
 pub mod tray;
 
 use crate::{state::AppState, store::Store};
@@ -49,8 +50,9 @@ pub fn observe_activity(app: &AppHandle) {
     });
 }
 
-/// 悬浮窗尺寸（无边框；骑行场景与固定状态栏全部由前端画）
+/// 只有任务、历史面板才需要展开。平时直接缩小原生窗口，减少透明区域拦截的点击。
 const SIZE_ORB: (f64, f64) = (216.0, 156.0);
+const SIZE_DESK: (f64, f64) = (132., 112.);
 
 /// 距屏幕右边缘的边距
 const MARGIN: f64 = 18.0;
@@ -209,6 +211,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         FloatPreferences::default()
     });
     app.manage(panel::PanelState::default());
+    app.manage(layout::LayoutState::default());
     let win = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
         .title("ServerDesk · AI 实时活动")
         .inner_size(SIZE_ORB.0, SIZE_ORB.1)
@@ -265,7 +268,7 @@ fn record_position(
     scale: f64,
 ) {
     // 切换模式和停车可能紧邻发生，不能把小窗坐标当成用户拖动后的位置。
-    if size.to_logical::<f64>(scale).width < SIZE_ORB.0 - 2. {
+    if size.to_logical::<f64>(scale).width < SIZE_DESK.0 - 2. {
         return;
     }
     let raw = if cfg!(windows) {
@@ -284,7 +287,7 @@ fn save_pos(app: &AppHandle, win: &WebviewWindow) {
         return;
     };
     if let Some(state) = app.try_state::<Arc<AppState>>() {
-        record_position(&state.store, pos, size, scale);
+        record_position(&state.store, layout::home_position(app, pos, scale), size, scale);
     }
 }
 
@@ -317,7 +320,7 @@ fn saved_pos(app: &AppHandle) -> Option<(tauri::PhysicalPosition<i32>, f64)> {
     let area = monitor.work_area();
     let scale = monitor.scale_factor();
     let point = saved.to_physical::<i32>(scale);
-    let size = tauri::LogicalSize::<f64>::from(SIZE_ORB).to_physical::<u32>(scale);
+    let size = tauri::LogicalSize::<f64>::from(SIZE_DESK).to_physical::<u32>(scale);
     Some((tauri::PhysicalPosition::new(
         fit_axis(point.x, area.position.x, area.size.width, size.width),
         fit_axis(point.y, area.position.y, area.size.height, size.height),
@@ -328,7 +331,7 @@ fn saved_pos(app: &AppHandle) -> Option<(tauri::PhysicalPosition<i32>, f64)> {
 fn position_window(app: &AppHandle, win: &WebviewWindow) {
     match saved_pos(app) {
         Some((pos, scale)) => move_to(win, pos, scale),
-        None => place(app, win, SIZE_ORB),
+        None => place(app, win, SIZE_DESK),
     }
 }
 
@@ -431,13 +434,18 @@ pub async fn float_parking(app: AppHandle, mode: String) -> Result<bool, String>
     let win = app.get_webview_window(LABEL).ok_or("悬浮窗不存在")?;
     on_ui(app, move |app| {
         let store = &app.state::<Arc<AppState>>().store;
-        if !enabled(store)? || FloatPreferences::load(store)?.mode != FloatMode::Classic {
+        if !enabled(store)? || FloatPreferences::load(store)?.mode != FloatMode::Classic
+            || layout::speaking(app) {
             return Ok(false);
         }
         let monitor = win.current_monitor().map_err(|e| e.to_string())?.ok_or("无法确定显示器")?;
         let area = monitor.work_area();
         let scale = monitor.scale_factor();
         let pos = win.outer_position().map_err(|e| e.to_string())?;
+        // 自动展开在屏幕边缘也会产生移动事件，只有用户拖动才触发靠边停车。
+        if mode == "auto" && layout::positioned_by_scene(app, pos) {
+            return Ok(false);
+        }
         let old = win.outer_size().map_err(|e| e.to_string())?;
         let left = pos.x - area.position.x;
         let right = area.position.x + area.size.width as i32 - pos.x - old.width as i32;
@@ -445,7 +453,7 @@ pub async fn float_parking(app: AppHandle, mode: String) -> Result<bool, String>
         // 自动贴边时保留上次稳定位置，避免下次切回经典刚展开就再次吸附。
         let at_edge = left.min(right) <= (8.0 * scale) as i32;
         if matches!(mode.as_str(), "compact" | "park") || (mode == "auto" && !at_edge) {
-            record_position(store, pos, old, scale);
+            record_position(store, layout::home_position(app, pos, scale), old, scale);
         }
         // 空闲收起保留左上角，实际缩小原生窗口，防止透明区域拦截下层点击。
         let in_place = matches!(mode.as_str(), "compact" | "expand");
@@ -455,7 +463,7 @@ pub async fn float_parking(app: AppHandle, mode: String) -> Result<bool, String>
             "restore" | "expand" => false,
             _ => return Err("未知的停车操作".into()),
         };
-        let (w, h) = if park { (48.0, 52.0) } else { SIZE_ORB };
+        let (w, h) = if park { (48.0, 52.0) } else { SIZE_DESK };
         let target = tauri::LogicalSize::new(w, h).to_physical::<u32>(scale);
         let inset = if park { 0 } else { (MARGIN * scale).round() as i32 };
         let x = if in_place { pos.x } else if left < right { area.position.x + inset } else {
@@ -471,6 +479,7 @@ pub async fn float_parking(app: AppHandle, mode: String) -> Result<bool, String>
             let _ = win.set_position(pos);
             return Err(e.to_string());
         }
+        layout::reset(app);
         Ok(park)
     }).await
 }

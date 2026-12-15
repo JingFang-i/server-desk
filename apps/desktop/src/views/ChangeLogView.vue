@@ -16,6 +16,7 @@ import {
 } from "naive-ui";
 import { DocumentsOutline, GitCompareOutline, RefreshOutline } from "@vicons/ionicons5";
 import { auditDates } from "../api/auditDates";
+import HistoryCleanup from "../components/HistoryCleanup.vue";
 import { api, type AuditEntry, type FileBackupMeta, type ServerConfig } from "../api";
 
 const message = useMessage();
@@ -152,14 +153,25 @@ const changeColumns: DataTableColumns<AuditEntry> = [
   },
 ];
 
+const historyScope = computed(() => ({
+  changesOnly: true, serverId: serverFilter.value ?? undefined, ...auditDates(dateRange.value),
+}));
+const loadError = ref(false);
+
+function afterCleanup() {
+  page.value = 1;
+  changes.value = [];
+  total.value = 0;
+  void refresh();
+}
+
 async function refresh() {
   const current = ++version;
   loading.value = true;
+  loadError.value = false;
   try {
     const [history, assets, files] = await Promise.all([
-      api.auditPage(page.value, pageSize, undefined, undefined, undefined, {
-        changesOnly: true, serverId: serverFilter.value ?? undefined, ...auditDates(dateRange.value),
-      }),
+      api.auditPage(page.value, pageSize, undefined, undefined, undefined, historyScope.value),
       api.listServers(),
       api.fileBackupsList().catch(e => {
         if (current === version) message.error(String(e));
@@ -172,7 +184,10 @@ async function refresh() {
     backups.value = files;
     servers.value = assets.servers;
   } catch (e) {
-    if (current === version) message.error(String(e));
+    if (current === version) {
+      loadError.value = true;
+      message.error(String(e));
+    }
   } finally {
     if (current === version) loading.value = false;
   }
@@ -212,6 +227,7 @@ onMounted(refresh);
         class="server-filter"
       />
       <n-button v-if="backupFilter" secondary @click="backupFilter = ''">显示全部备份</n-button>
+      <HistoryCleanup :scope="historyScope" :disabled="loading || loadError || !total" @cleared="afterCleanup" />
       <n-button :loading="loading" @click="refresh">
         <template #icon><n-icon :component="RefreshOutline" /></template>
         刷新

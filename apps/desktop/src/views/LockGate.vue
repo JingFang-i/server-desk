@@ -26,7 +26,7 @@ async function submit() {
   try {
     if (!props.status.initialized) {
       // 首次设置主密码
-      if (password.value.length < 8) {
+      if (Array.from(password.value).length < 8) {
         message.error("主密码至少 8 位");
         return;
       }

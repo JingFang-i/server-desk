@@ -318,8 +318,7 @@ async fn smoke_local_review_provider() {
         timeout_ms: std::env::var("SERVERDESK_REVIEW_SMOKE_TIMEOUT_MS")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(8000),
-        max_tokens: 1024,
+            .unwrap_or_else(|| ReviewConfig::default().timeout_ms),
         ..ReviewConfig::default()
     }
     .normalized();

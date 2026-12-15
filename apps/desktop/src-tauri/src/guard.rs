@@ -1365,7 +1365,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let pending = q.create_with_preview("s1", "srv-01", "测试命令", None, tx, Default::default());
         assert_eq!(q.pending().len(), 1);
-        assert!(q.decide(&pending.id, true));
+        assert!(q.decide(&pending.id, true, pending.revision).is_ok());
         assert_eq!(rx.await, Ok(true));
         assert!(q.pending().is_empty());
     }
@@ -1375,14 +1375,14 @@ mod tests {
         let q = Approvals::default();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let pending = q.create_with_preview("s1", "srv-01", "测试命令", None, tx, Default::default());
-        assert!(q.decide(&pending.id, false));
+        assert!(q.decide(&pending.id, false, pending.revision).is_ok());
         assert_eq!(rx.await, Ok(false));
     }
 
     #[tokio::test]
     async fn approval_unknown_id_fails() {
         let q = Approvals::default();
-        assert!(!q.decide("nonexistent", true));
+        assert!(q.decide("nonexistent", true, 0).is_err());
     }
 }
 

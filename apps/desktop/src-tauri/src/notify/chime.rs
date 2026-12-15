@@ -376,7 +376,7 @@ mod tests {
         let (id, _rx) = request();
         wait(None).await.unwrap();
         wait(Some(Instant::now())).await.unwrap();
-        assert!(queue.decide(&id, false));
+        assert!(queue.decide(&id, false, 0).is_ok());
         assert!(wait(Some(Instant::now())).await.is_err());
         let (_, cancelled) = request();
         drop(cancelled);

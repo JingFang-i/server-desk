@@ -1,6 +1,6 @@
 import type { ReviewAttempts, ReviewEntry } from "./index";
 
-export const reviewDefaults = { timeoutMs: 10_000, maxTokens: 1024, retryTruncated: true };
+export const reviewDefaults = { timeoutMs: 15_000, maxTokens: 1024, retryTruncated: true };
 
 // 设置、调试、任务与审计统一使用同一组文案。未知的状态码仍可在详情里复制。
 const verdicts = {

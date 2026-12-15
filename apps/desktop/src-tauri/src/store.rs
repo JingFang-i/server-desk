@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::Mutex;
 
 mod health;
+pub(crate) mod history;
 mod workbench;
 
 const SCHEMA_V1: &str = "
@@ -126,6 +127,45 @@ pub struct AuditFilter<'a> {
     pub changes_only: bool,
     pub start_at: Option<&'a str>,
     pub end_at: Option<&'a str>,
+}
+
+impl AuditFilter<'_> {
+    fn sql(self) -> Result<(String, Vec<rusqlite::types::Value>), String> {
+        use rusqlite::types::Value;
+        let start = audit_boundary(self.start_at)?;
+        let end = audit_boundary(self.end_at)?;
+        if matches!((&start, &end), (Some(s), Some(e)) if s >= e) {
+            return Err("审计开始时间必须早于结束时间".into());
+        }
+        // 只拼接固定条件，值统一绑定。计数、翻页与清理复用同一组条件。
+        let mut conditions = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+        for (condition, value) in [
+            ("a.source = ?", self.source.filter(|s| *s != "all")),
+            ("a.session = ?", self.session.filter(|s| *s != "all")),
+            ("a.action = ?", self.action.filter(|s| *s != "all")),
+            ("a.request_id = ?", self.request_id),
+            ("a.server_id = ?", self.server_id),
+            ("a.ts >= ?", start.as_deref()),
+            ("a.ts < ?", end.as_deref()),
+        ] {
+            if let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) {
+                conditions.push(condition.to_owned());
+                values.push(Value::Text(s.to_owned()));
+            }
+        }
+        if self.changes_only {
+            let placeholders = vec!["?"; FILE_CHANGES.len()].join(",");
+            conditions.push(format!("a.action IN ({placeholders})"));
+            values.extend(FILE_CHANGES.iter().map(|s| Value::Text((*s).to_owned())));
+        }
+        let clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+        Ok((clause, values))
+    }
 }
 
 const FILE_CHANGES: &[&str] = &[
@@ -874,41 +914,10 @@ impl Store {
         page_size: i64,
         filter: AuditFilter<'_>,
     ) -> Result<AuditPage, String> {
-        use rusqlite::{params_from_iter, types::Value};
+        use rusqlite::params_from_iter;
         let page = page.max(1);
         let page_size = page_size.clamp(10, 500);
-        let start = audit_boundary(filter.start_at)?;
-        let end = audit_boundary(filter.end_at)?;
-        if matches!((&start, &end), (Some(s), Some(e)) if s >= e) {
-            return Err("审计开始时间必须早于结束时间".into());
-        }
-        // 只拼接固定条件，值统一绑定。计数和翻页复用同一组条件。
-        let mut conditions = Vec::new();
-        let mut values: Vec<Value> = Vec::new();
-        for (condition, value) in [
-            ("a.source = ?", filter.source.filter(|s| *s != "all")),
-            ("a.session = ?", filter.session.filter(|s| *s != "all")),
-            ("a.action = ?", filter.action.filter(|s| *s != "all")),
-            ("a.request_id = ?", filter.request_id),
-            ("a.server_id = ?", filter.server_id),
-            ("a.ts >= ?", start.as_deref()),
-            ("a.ts < ?", end.as_deref()),
-        ] {
-            if let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) {
-                conditions.push(condition.to_owned());
-                values.push(Value::Text(s.to_owned()));
-            }
-        }
-        if filter.changes_only {
-            let placeholders = vec!["?"; FILE_CHANGES.len()].join(",");
-            conditions.push(format!("a.action IN ({placeholders})"));
-            values.extend(FILE_CHANGES.iter().map(|s| Value::Text((*s).to_owned())));
-        }
-        let clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", conditions.join(" AND "))
-        };
+        let (clause, mut values) = filter.sql()?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<AuditEntry> {
             let action: String = r.get(5)?;
             let outcome: String = r.get(7)?;

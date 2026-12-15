@@ -1489,7 +1489,14 @@ onBeforeUnmount(() => {
 .tree-scroll :deep(.n-tree-node--selected) { background: var(--accent-soft); }
 .tree-scroll :deep(.n-tree-node--selected .tree-identity) { color: var(--accent); }
 .tree-scroll :deep(.tree-status) { display: flex; gap: 5px; align-items: center; font-size: 11px; white-space: nowrap; }
-.tree-scroll :deep(.tree-grip) { color: var(--muted); }
+.tree-scroll :deep(.tree-server .n-tree-node-content__suffix) {
+  display: flex; align-items: center; align-self: center; gap: 3px; line-height: 1;
+}
+.tree-scroll :deep(.tree-grip) {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 21px; height: 21px; margin: 0; color: var(--muted); line-height: 1;
+}
+.tree-scroll :deep(.tree-grip svg) { display: block; width: 16px; height: 16px; }
 .tree-scroll :deep(.tree-copy-btn) {
   display: inline-flex; align-items: center; justify-content: center; padding: 4px;
   border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer;

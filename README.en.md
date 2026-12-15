@@ -10,7 +10,7 @@ ServerDesk manages servers from your desktop. Check a group of Linux hosts yours
 >
 > Start in the Operations Center to find affected hosts. Open the AI Workbench to compare root filesystem usage and inode counts. After the change, check against the original sample to see which metrics recovered, which are still abnormal, and which need more evidence.
 
-This guide covers the **0.3.0 source tree**. Desktop targets include macOS 14+ on Apple Silicon, Windows 10/11 on x64, and Linux on x64 (Debian 12 and Ubuntu 22.04+). Check the version and architecture on the release page before downloading.
+This guide covers the **0.3.1 source tree**. Desktop targets include macOS 14+ on Apple Silicon, Windows 10/11 on x64, and Linux on x64 (Debian 12 and Ubuntu 22.04+). Check the version and architecture on the release page before downloading.
 
 ## Quick start
 
@@ -77,7 +77,7 @@ Keep SSH passwords, private keys, the vault password, and local connection token
 
 ### Verify the connection
 
-1. Reconnect the ServerDesk MCP server in your client. In 0.3.0, `tools/list` should return **23 tools**, including `inspect_health` and `investigate`. Tool discovery does not contact your hosts.
+1. Reconnect the ServerDesk MCP server in your client. In 0.3.1, `tools/list` should return **23 tools**, including `inspect_health` and `investigate`. Tool discovery does not contact your hosts.
 2. Ask the client to call `inspect_health` with `{"mode":"inbox"}`. This reads local records and checks that the client can reach the unlocked desktop app. An empty list may simply mean no samples have been collected.
 3. For fresh measurements, specify a host or group. Try a request like this in your AI client.
 
@@ -131,11 +131,14 @@ flowchart TD
 
 In the Approval Center, check the reason for the request separately from the AI recommendation. With review enabled, `credential_input` means the command may contain credentials. ServerDesk keeps it local and asks for human review. Older records with `call_failed` indicate a failed model request. Settings → AI review (设置 → AI 智能审查) shows recent review times and failure reasons for up to 100 reviews, including authentication errors, rate limits, timeouts, and response format issues.
 
-By default, a review failure triggers human approval. After changing the model settings, use 打开调试面板 → 配置验证 to test the draft with the fixed sample `uptime`. Save after validation. The test contacts the configured model without connecting to a managed host or executing a command. See [review troubleshooting](docs/r21-acceptance.md) and [approval reasons](docs/r22-acceptance.md).
+Reviews default to a **15,000 ms** timeout and **1,024 output tokens** for the first attempt. Failed reviews request human approval by default. Existing custom budgets are preserved. To restore the default budget, select 应用建议值, then use 打开调试面板 → 配置验证 to test the draft with the fixed sample `uptime`. Save after validation. The test contacts the configured model without connecting to a managed host or executing a command. See [review troubleshooting](docs/r21-acceptance.md) and [approval reasons](docs/r22-acceptance.md).
 
 ## Desktop features and migration
 
-- **Pelican.** Check pending approvals, transfer progress, and SSH interruptions in the macOS menu bar or system tray. On Linux desktops without a tray, click the pelican beside the main search button. Settings → Pelican display (设置 → 鹈鹕显示) also offers a transparent click-through pet and a classic floating window with opacity, always-on-top, and idle collapse controls.
+- **Desktop pet.** The macOS menu bar or system tray shows activity by default. On Linux desktops without a tray, click the pelican beside the main search button. In 设置 → 鹈鹕显示, choose a transparent pet or a draggable floating window. The pelican rides through a harbor while tasks run, then the scenery fades away.
+- **Approval bubble.** Unlock the vault and click the countdown beside the pelican’s beak. Review the redacted command, targets, and changes. Reject directly or confirm approval in a second step. Losing focus or locking hides the details. Truncated previews require the Approval Center. The transparent pet returns to click-through mode when the bubble closes.
+- **Change your master password.** In 设置 → 保险库安全设置 → 修改主密码, verify the current password and enter the new one twice. Use at least eight characters. Credentials, keychain preferences, and existing backups are preserved. The separate backup passphrase stays the same.
+- **Clear history.** Filter the audit log (审计日志) or change history (变更记录), then select 清理 to preview the count across all matching pages. Both views share change events, so removing an event affects both. File backups and remote files are preserved.
 - **Alerts and sounds.** Choose separate sounds for approvals, failed operations, and SSH interruptions, or import MP3 and WAV files. The latter two alert categories are off by default. Pending approvals repeat about every 30 seconds, including during quiet hours.
 - **Manual transfers.** SFTP transfers support progress reporting and cancellation. Replacing a file on upload requires OpenSSH atomic rename support on the server.
 - **Vault and migration.** ServerDesk derives a key from your master password with Argon2 and encrypts stored credentials with AES-256-GCM. It supports the system keychain, automatic locking, and scheduled backups. Before moving to another computer, export a v2 backup manually in 备份恢复. Use the backup passphrase to merge or replace assets in a new vault. Legacy v1 and automatic backups still require the original vault.
@@ -186,5 +189,6 @@ Both `pnpm tauri dev` and `pnpm tauri build` compile and stage the matching MCP 
 The project guides below are in Chinese.
 
 - [Health checks and baseline comparisons](docs/r23-acceptance.md) · [Workbench, incidents, dependencies, and recovery](docs/r24-r28-acceptance.md)
+- [Master password changes, approval bubbles, desktop scenes, and history cleanup](docs/r29-r34-acceptance.md)
 - [Tasks and backups](docs/r17-acceptance.md) · [Pelican display modes](docs/r18-acceptance.md) · [Approvals and notifications](docs/r20-acceptance.md)
 - [Project design](docs/plan.md) · [Core feature checks](docs/acceptance-final.md) · [Early MCP tools](docs/r1-r5-acceptance.md) · [Contributor guide](AGENTS.md)

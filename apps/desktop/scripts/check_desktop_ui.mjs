@@ -78,13 +78,28 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
     receive(event, payload);
     await window.toFloat(event, payload);
   }
+  function auditRows(scope) {
+    return (window.fixture.audit ?? []).filter(row =>
+      (!scope.changesOnly || row.action === "sftp_write")
+      && (!scope.requestId || row.requestId === scope.requestId)
+      && (!scope.serverId || row.serverId === scope.serverId)
+      && ["source", "session", "action"].every(k => !scope[k] || scope[k] === "all" || row[k] === scope[k]));
+  }
   window.fixture = {
     receive, requests, delivered: [], resizing: [], status: null, rejectPet: false,
+    decisions: [], layouts: [], layoutFailures: {}, detailReads: 0, passwordAttempts: 0, clearAttempts: [],
+    queue(list) {
+      approvals = list.map((item, i) => ({
+        revision: 0, serverName: "测试节点 " + i, command: "测试请求 " + i,
+        expiresAt: new Date(Date.now() + 70000 + i * 10000).toISOString(), ...item,
+      }));
+      receive("approvals-updated");
+    },
     alerts, interrupted: false, deferSummary: false,
     chimeCalls: [], rejectChimeSave: false, rejectPreview: false,
     expandFailures: 0, rejectCompact: false, statusAttempts: 0, rejectNextStatus: false, deferVault: false,
     approval(show, extra = {}) {
-      approvals = show ? [{ id: "pending", serverName: "测试节点", command: "测试请求",
+      approvals = show ? [{ id: "pending", revision: 0, serverName: "测试节点", command: "测试请求",
         expiresAt: new Date(Date.now() + 90000).toISOString(), ...extra }] : [];
       receive("approvals-updated");
     },
@@ -118,6 +133,11 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
           return { initialized: true, unlocked, autoLockMinutes: 15, keychainAutoUnlock: false };
         case "vault_lock": receive("vault-locked"); return;
         case "vault_unlock": unlocked = true; return;
+        case "vault_change_password":
+          window.fixture.passwordAttempts++;
+          if (args.currentPassword !== "示例旧口令123") throw "当前主密码不正确";
+          if (args.newPassword !== "示例新口令456") throw "无效输入";
+          return;
         case "list_servers": return { servers: structuredClone(servers), errors: [] };
         case "health_overview":
           if (window.fixture.rejectOverview) throw new Error("模拟读取失败");
@@ -133,8 +153,23 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
           return new Promise(resolve => requests.set(args.serverId, { id: args.taskId, resolve }));
         case "audit_failures": return 0;
         case "audit_sessions": return [];
+        case "history_preview": {
+          const rows = auditRows(args.scope);
+          return { throughId: Math.max(0, ...rows.map(r => r.id)), count: rows.length,
+            changes: rows.filter(r => r.action === "sftp_write").length, selectionHash: "模拟预览摘要" };
+        }
+        case "clear_history": {
+          window.fixture.clearAttempts.push(args);
+          if (window.fixture.clearFailed) throw new Error("预览已过期");
+          const rows = window.fixture.audit;
+          const matched = new Set(auditRows(args.scope));
+          const keep = rows.filter(r => r.id > args.expected.throughId || !matched.has(r));
+          window.fixture.audit = keep;
+          return rows.length - keep.length;
+        }
+        case "file_backups_list": return window.fixture.files ?? [];
         case "audit_page": {
-          const entries = window.fixture.audit ?? [];
+          const entries = auditRows(args);
           return { entries, total: entries.length, page: 1, pageSize: args.pageSize };
         }
         case "approval_notification_permission": return "granted";
@@ -181,6 +216,7 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
           return structuredClone(rows);
         }
         case "pelican_approvals": {
+          window.fixture.detailReads++;
           const rows = structuredClone(approvals);
           if (window.fixture.deferSummary) {
             window.fixture.deferSummary = false;
@@ -188,6 +224,23 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
           }
           return rows;
         }
+        case "approval_decide":
+        case "pelican_decide": {
+          const item = approvals.find(it => it.id === args.id);
+          if (!unlocked || !item || Date.parse(item.expiresAt) <= Date.now()) throw new Error("请求已过期");
+          if (item.revision !== args.revision) throw "审批内容已更新，请重新核对";
+          window.fixture.decisions.push(args);
+          approvals = approvals.filter(it => it !== item);
+          receive("approvals-updated");
+          return;
+        }
+        case "float_layout":
+          window.fixture.layouts.push(args.layout);
+          if (window.fixture.layoutFailures[args.layout] > 0) {
+            window.fixture.layoutFailures[args.layout]--;
+            throw new Error("暂时无法确定显示器");
+          }
+          return window.resizeFloat?.(args);
         case "show_main_window": return window.toMain(args.page);
         case "plugin:window|is_focused": return document.hasFocus();
         case "guard_info": return { deny: [], approval: [], whitelist: [], strictGroups: [] };
@@ -276,7 +329,7 @@ async function checkCompact(pelican) {
   await idle();
   await pelican.evaluate(() => window.fixture.approval(true));
   await pelican.getByRole("button", { name: /1 条待审批/ }).first().waitFor();
-  await pelican.locator(".is-answering .rider").waitFor();
+  await pelican.locator(".is-answering .ask").waitFor();
   assert.deepEqual(await pelican.evaluate(() => window.fixture.resizing),
     ["compact", "expand", "compact", "expand"]);
   await pelican.evaluate(() => window.fixture.approval(false));
@@ -292,7 +345,7 @@ async function checkCompact(pelican) {
   assert.equal(await pelican.evaluate(() => window.fixture.resizing.length), 6, "窗口展开失败后不应循环重试");
   await pelican.evaluate(() => { window.fixture.expandFailures = 0; });
   await pelican.locator(".parking-tab").hover();
-  await pelican.locator(".rider").waitFor();
+  await pelican.locator(".ask").waitFor();
   await pelican.evaluate(() => window.fixture.approval(false));
   await checkStatus(pelican, "connected", 2);
   console.log("通过 · 展开失败不会循环请求，鼠标再次移入可恢复");
@@ -379,6 +432,7 @@ async function checkReceipts(main, pelican) {
   await nav("任务中心");
   await main.getByText("暂无新任务").waitFor();
   assert.equal(await tasks.count(), 0);
+  await pelican.locator(".rider").hover();
   await pelican.getByRole("button", { name: "近期活动" }).click();
   await pelican.getByText("暂无活动").waitFor();
   assert.equal(await pelican.locator(".history-list details").count(), 0);
@@ -407,10 +461,10 @@ async function checkModes(main, pelican) {
   const queue = pelican.locator(".is-panel .pelican-approvals");
   await queue.waitFor();
   await pelican.evaluate(() => window.fixture.receive("tauri://focus"));
-  await queue.locator(".approval-row").filter({ hasText: "测试请求" }).waitFor();
+  await queue.locator(".approval-command").filter({ hasText: "测试请求" }).waitFor();
   await pelican.clock.fastForward(72000);
   await checkStatus(pelican, "urgent", 1);
-  await queue.locator("time.urgent").waitFor();
+  await queue.locator(".urgent time").waitFor();
   await pelican.keyboard.press("Escape");
   await queue.waitFor({ state: "detached" });
   await pelican.evaluate(() => window.fixture.approval(false));
@@ -608,7 +662,7 @@ async function checkReview(main) {
   await main.evaluate(() => { window.fixture.health = {}; });
   await refresh.click();
   await health.getByText("未熔断").waitFor();
-  assert.equal(await area.getByLabel("审查超时", { exact: true }).inputValue(), "10000");
+  assert.equal(await area.getByLabel("审查超时", { exact: true }).inputValue(), "15000");
   assert.equal(await area.getByLabel("输出 token 预算", { exact: true }).inputValue(), "1024");
   await area.getByRole("button", { name: "打开调试面板" }).click();
   const run = main.getByRole("button", { name: "验证配置" });
@@ -705,18 +759,19 @@ async function checkShortcuts(main, pelican) {
     window.fixture.deferSummary = true;
     window.fixture.approval(true, { approvalReason: "静态规则 · curl" });
   });
-  await pelican.locator(".badge").click();
+  await pelican.locator(".ask").click();
   await pelican.waitForFunction(() => window.fixture.finishSummary !== undefined);
   await pelican.evaluate(() => {
     window.dispatchEvent(new Event("blur"));
     window.fixture.finishSummary();
   });
-  await pelican.getByText("点击面板查看待审批请求").waitFor();
-  assert.equal(await pelican.locator(".approval-row").count(), 0);
+  await pelican.locator(".ask").waitFor();
+  assert.equal(await pelican.locator(".approval-command").count(), 0);
+  await pelican.locator(".ask").click();
   await pelican.evaluate(() => window.dispatchEvent(new Event("focus")));
-  const item = pelican.locator(".approval-row");
-  await item.filter({ hasText: "测试请求" }).waitFor();
-  assert.equal(await pelican.getByText("静态规则 · curl").count(), 0, "浮窗摘要不得显示审批原因");
+  const item = pelican.getByRole("button", { name: "审批中心", exact: true });
+  await pelican.locator(".approval-command").filter({ hasText: "测试请求" }).waitFor();
+  await pelican.getByText("静态规则 · curl").waitFor();
   await main.evaluate(() => window.fixture.approval(true, {
     approvalReason: "静态规则 · curl",
     aiNote: { verdict: "allow", risk: "low", reason: "示例查询", cached: false },
@@ -732,8 +787,11 @@ async function checkShortcuts(main, pelican) {
   }));
   await card.getByText("示例写入").waitFor();
   assert.equal(await card.getByText("AI 建议人工确认").count(), 1, "原因与模型判定相同时不应重复标签");
-  console.log("通过 · 审批中心区分规则与模型意见，鹈鹕不显示审批原因");
+  console.log("通过 · 审批中心区分规则与模型意见，聚焦的鹈鹕气泡也显示审批原因");
   await main.evaluate(() => window.fixture.approval(false));
+  await pelican.bringToFront();
+  await pelican.locator(".ask").click();
+  await pelican.locator(".approval-command").waitFor();
   await item.click();
   await main.locator(".missing-target").waitFor();
   await pelican.evaluate(() => window.fixture.approval(false));
@@ -836,7 +894,22 @@ async function checkApprovalFailures(context) {
   await retry.click();
   await area.getByText("静态规则 · curl").waitFor();
   assert(await approve.isEnabled(), "完整快照恢复后应能处理当前请求");
+  // 模型已在后台返回，但更新事件还没交给审批页。旧的点击不能批准新版内容。
+  await main.evaluate(() => {
+    window.fixture.deferApprovals = true;
+    window.fixture.approval(true, { revision: 1, aiNote: { verdict: "deny", risk: "high", reason: "刚返回的意见" } });
+  });
+  await main.waitForFunction(() => typeof window.fixture.finishApprovals === "function");
+  await approve.click();
+  await area.getByText("刚返回的意见").waitFor();
+  await area.getByText("审批内容已更新，请重新核对").waitFor();
+  await main.evaluate(() => window.fixture.finishApprovals());
+  assert.equal(await main.evaluate(() => window.fixture.decisions.length), 0);
+  await area.getByRole("button", { name: "拒绝" }).click();
+  await area.getByText("暂无待审批请求").waitFor();
+  assert.deepEqual(await main.evaluate(() => window.fixture.decisions), [{ id: "pending", approve: false, revision: 1 }]);
   await main.close();
+  console.log("通过 · 审批中心与气泡一样，拒绝提交过时意见并保留新版待审批项");
   console.log("通过 · 队列读取失败或只有锁定摘要时隐藏旧审批，连续失败后仍可重试恢复");
 }
 
@@ -1304,6 +1377,267 @@ async function checkWorkbench(context) {
   console.log("通过 · 工作台自然语言范围、拒绝直接变更、模型同意、事件复盘、服务许可、审批预演与值守");
 }
 
+async function checkAccountAndHistory(context) {
+  const main = await context.newPage();
+  await main.setViewportSize({ width: 950, height: 650 });
+  await main.addInitScript(installTauri, { label: "main" });
+  await main.goto(origin);
+  const nav = name => main.locator("nav").getByRole("button", { name, exact: true }).click();
+  const button = name => main.getByRole("button", { name, exact: true });
+  const field = name => main.getByLabel(name, { exact: true });
+  for (const i of [0, 1]) {
+    const node = main.locator(".tree-server").nth(i);
+    await node.hover();
+    const delta = await node.evaluate(el => {
+      const mid = el => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        return [x + width / 2, y + height / 2];
+      };
+      const grip = mid(el.querySelector(".tree-grip"));
+      const icon = mid(el.querySelector(".tree-grip svg"));
+      return Math.max(Math.abs(grip[0] - icon[0]), Math.abs(mid(el)[1] - icon[1]),
+        Math.abs(mid(el.querySelector(".tree-copy-btn"))[1] - icon[1]));
+    });
+    assert(delta < 1, "拖动图标应与服务器行、复制按钮居中对齐");
+  }
+  await nav("设置");
+  await button("修改主密码").click();
+  const old = field("当前主密码"), next = field("新主密码"), repeat = field("确认新主密码");
+  await old.fill("错误的模拟口令");
+  await next.fill("七七七七七七七");
+  await button("确认修改").click();
+  await main.getByRole("alert").filter({ hasText: "至少 8 位" }).waitFor();
+  await next.fill("示例新口令456");
+  await repeat.fill("两次不同的输入");
+  await button("确认修改").click();
+  await main.getByRole("alert").filter({ hasText: "不一致" }).waitFor();
+  assert.equal(await main.evaluate(() => window.fixture.passwordAttempts), 0);
+  await repeat.fill("示例新口令456");
+  await button("确认修改").click();
+  await main.getByRole("alert").filter({ hasText: "当前主密码不正确" }).waitFor();
+  assert.equal(await old.inputValue(), "");
+  await old.fill("示例旧口令123");
+  await repeat.press("Enter");
+  await main.locator(".password-form").waitFor({ state: "detached" });
+  await button("修改主密码").click();
+  assert.deepEqual(await main.locator(".password-form input").evaluateAll(xs => xs.map(x => x.value.length)), [0, 0, 0]);
+  await button("取消").click();
+  await main.locator(".password-form").waitFor({ state: "detached" });
+  await main.getByLabel("供应商预设", { exact: true }).click();
+  await main.getByText("本地 Ollama（零出网）", { exact: true }).last().click();
+  assert.equal(await field("审查超时").inputValue(), "4000", "更换供应商不应改写自定义预算");
+  assert.equal(await field("输出 token 预算").inputValue(), "120");
+  await button("应用建议值").click();
+  assert.equal(await field("审查超时").inputValue(), "15000");
+  assert.equal(await field("输出 token 预算").inputValue(), "1024");
+  console.log("通过 · 拖动图标水平垂直居中，改密校验和表单清空，预设保留手动预算");
+
+  await main.evaluate(() => {
+    const base = { ts: new Date().toISOString(), serverId: "A", serverName: "测试节点 A", source: "manual",
+      outcome: "ok", ok: true, resultStatus: "success", session: "", requestId: "" };
+    window.fixture.audit = [{ ...base, id: 1, action: "ssh_test", detail: "一次测试" },
+      { ...base, id: 2, action: "sftp_write", detail: "一次写入" }];
+    window.fixture.files = [{ ...base, id: "file-test", path: "/demo/test.conf", sizeBytes: 128, encrypted: true }];
+  });
+  await nav("审计日志");
+  await button("清理审计日志").click();
+  const prompt = main.locator(".cleanup-info");
+  await prompt.getByText(/其中 1 条/).waitFor();
+  await prompt.getByText("取消").click();
+  await prompt.waitFor({ state: "detached" });
+  assert.equal(await main.evaluate(() => window.fixture.clearAttempts.length), 0);
+  await nav("变更记录");
+  await button("清理变更记录").click();
+  await prompt.getByText("1 条变更事件").waitFor();
+  await main.evaluate(() => { window.fixture.clearFailed = true; });
+  await button("确认清理").click();
+  await prompt.getByRole("alert").waitFor();
+  await main.evaluate(() => { window.fixture.clearFailed = false; });
+  await button("重新核对").click();
+  await button("确认清理").click();
+  await main.getByText("暂无变更事件").waitFor();
+  await main.getByText("/demo/test.conf").waitFor();
+  assert(await button("清理变更记录").isDisabled());
+  await nav("审计日志");
+  await main.getByText("一次测试").waitFor();
+  await button("清理审计日志").click();
+  await prompt.getByText("1 条审计日志").waitFor();
+  await button("确认清理").click();
+  await prompt.waitFor({ state: "detached" });
+  assert.deepEqual(await main.evaluate(() => window.fixture.clearAttempts.map(a => a.scope.changesOnly)), [true, true, false]);
+  assert(await main.evaluate(() => window.fixture.clearAttempts.every(a => a.expected.selectionHash === "模拟预览摘要")));
+  assert.equal(await main.evaluate(() => window.fixture.audit.length), 0);
+  console.log("通过 · 清理取消、失败后重新预览、变更与审计相互刷新、文件备份保留");
+  await main.evaluate(() => {
+    const base = { ts: new Date().toISOString(), serverId: "A", serverName: "测试节点 A", source: "ai",
+      outcome: "ok", ok: true, resultStatus: "success", session: "", action: "mcp_exec_command" };
+    window.fixture.audit = [{ ...base, id: 3, requestId: "other", detail: "不匹配的记录" },
+      { ...base, id: 4, requestId: "selected", detail: "选中的记录" }];
+  });
+  await main.locator(".audit-page").getByRole("button", { name: "刷新", exact: true }).click();
+  await main.getByText("共 2 条记录").waitFor();
+  await button("更多筛选").click();
+  await field("按请求编号筛选").fill(" selected ");
+  assert(await button("清理审计日志").isDisabled(), "筛选尚未查询时不能清理上一次加载的范围");
+  await button("查询").click();
+  await main.getByText("共 1 条记录").waitFor();
+  await button("清理审计日志").click();
+  await prompt.getByText("1 条审计日志").waitFor();
+  await main.evaluate(() => window.fixture.audit.push({ ...window.fixture.audit[1], id: 5, detail: "预览后新增" }));
+  await button("确认清理").click();
+  await prompt.waitFor({ state: "detached" });
+  await main.getByText("预览后新增").waitFor();
+  assert.deepEqual(await main.evaluate(() => window.fixture.audit.map(row => row.id)), [3, 5]);
+  assert.equal(await main.evaluate(() => window.fixture.clearAttempts.at(-1).scope.requestId), "selected");
+  await main.close();
+  console.log("通过 · 仅清理已查询的请求范围，其他请求与预览后到达的同请求日志均保留");
+}
+
+async function checkBubbles(context) {
+  const pet = await context.newPage();
+  await pet.clock.install();
+  await pet.setViewportSize({ width: 72, height: 64 });
+  await pet.exposeFunction("resizeFloat", async ({ layout }) => {
+    const [width, height] = { home: [72, 64], scene: [140, 78], notice: [212, 92], review: [372, 298] }[layout];
+    await pet.setViewportSize({ width, height });
+  });
+  await pet.addInitScript(installTauri, { label: "activity-float", mode: "pet" });
+  await pet.goto(origin);
+  const button = name => pet.getByRole("button", { name, exact: true });
+  const cmd = pet.locator(".approval-command");
+  const ask = pet.locator(".ask");
+  await pet.locator(".is-pet .desktop-pet").waitFor();
+  assert.equal(await pet.locator(".coast").count(), 0);
+  for (const [tool, sky] of [["ssh_connect", "morning"], ["sftp_upload", "sunset"], ["ssh_exec", "moonlight"]]) {
+    const event = { id: tool, tool, server: "测试节点", manual: true };
+    await pet.evaluate(item => window.fixture.receive("tool-activity", { ...item, phase: "start" }), event);
+    await pet.locator(`.coast[data-sky="${sky}"]`).waitFor({ state: "attached" });
+    await pet.waitForFunction(() => innerWidth === 140 && innerHeight === 78);
+    await pet.evaluate(item => window.fixture.receive("tool-activity", { ...item, phase: "done",
+      ok: item.tool !== "ssh_exec", status: item.tool === "ssh_exec" ? "failed" : "success" }), event);
+    await pet.locator(tool === "ssh_exec" ? ".weather .rain" : ".weather .stars").first().waitFor({ state: "attached" });
+    await pet.clock.fastForward(7000);
+    await pet.locator(".coast, .weather").waitFor({ state: "detached" });
+    await pet.waitForFunction(() => innerWidth === 72 && innerHeight === 64);
+  }
+  console.log("通过 · 连接、上传、执行自动切换天空，成功和异常场景播放后回到透明待机");
+  await pet.evaluate(() => {
+    window.fixture.receive("float-pet-near", true);
+    window.fixture.queue([{ id: "one", command: "第一项" }, { id: "two", command: "第二项" }]);
+  });
+  await ask.waitFor();
+  assert.equal(await pet.evaluate(() => window.fixture.detailReads), 0, "非交互状态不得读取命令");
+  await ask.click();
+  await cmd.filter({ hasText: "第一项" }).waitFor();
+  assert.equal(await pet.locator(".targets").count(), 0, "标题已显示的单个目标无需重复");
+  await button("批准").click();
+  await button("确认批准").waitFor();
+  assert.equal(await pet.evaluate(() => window.fixture.decisions.length), 0);
+  await pet.evaluate(() => window.fixture.queue([{ id: "one", revision: 1, command: "第一项",
+    aiNote: { verdict: "deny", risk: "high", reason: "示例更新", cached: false } }, { id: "two", command: "第二项" }]));
+  await pet.getByText("示例更新").waitFor();
+  assert.equal(await button("确认批准").count(), 0, "新意见应撤回旧确认");
+  await button("下一条审批").click();
+  await cmd.filter({ hasText: "第二项" }).waitFor();
+  await button("批准").dblclick();
+  assert.equal(await pet.evaluate(() => window.fixture.decisions.length), 0, "连击不得直接批准");
+  if (!await button("确认批准").count()) await button("批准").click();
+  await button("确认批准").click();
+  await cmd.filter({ hasText: "第一项" }).waitFor();
+  await button("拒绝").click();
+  await pet.locator(".is-pet .desktop-pet").waitFor();
+  assert.deepEqual(await pet.evaluate(() => window.fixture.decisions), [
+    { id: "two", approve: true, revision: 0 }, { id: "one", approve: false, revision: 1 },
+  ]);
+  await pet.waitForFunction(() => innerWidth === 72 && innerHeight === 64);
+  console.log("通过 · 透明桌宠切入气泡，审批绑定请求与最新意见，防连击，处理后回到原尺寸");
+
+  await pet.evaluate(() => window.fixture.approval(true, {
+    command: "逐行核对示例\n".repeat(16), preview: { targets: ["测试 1", "测试 2"], changes: "新增内容", truncated: false },
+  }));
+  await ask.click();
+  await cmd.waitFor();
+  assert(await button("批准").isDisabled());
+  await pet.locator(".approval-body").evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await button("批准").click();
+  await pet.evaluate(() => window.fixture.receive("vault-locked"));
+  await pet.locator(".pelican-approvals").waitFor({ state: "detached" });
+  assert(!await pet.locator("body").innerText().then(text => text.includes("逐行核对示例")));
+  await pet.evaluate(() => {
+    window.fixture.approval(true, { preview: { targets: ["测试节点"], changes: null, truncated: true } });
+    window.fixture.receive("vault-unlocked");
+  });
+  await ask.click();
+  await button("去核对").waitFor();
+  assert.equal(await button("批准").count(), 0);
+  await pet.evaluate(() => window.fixture.approval(false));
+  await pet.locator(".is-pet .desktop-pet").waitFor();
+  const longName = "测试节点-" + "很长的名称".repeat(5);
+  await pet.evaluate(serverName => window.fixture.approval(true, { serverName, expiresAt: new Date(Date.now() + 9000).toISOString() }), longName);
+  await ask.click();
+  await pet.locator(".targets").getByText(longName, { exact: true }).waitFor();
+  await button("批准").click();
+  await button("确认批准").waitFor();
+  await pet.clock.fastForward(11000);
+  await pet.locator(".is-pet .desktop-pet").waitFor();
+  assert.equal(await button("确认批准").count(), 0);
+  assert.equal(await pet.evaluate(() => window.fixture.decisions.length), 2);
+  await pet.evaluate(() => window.fixture.queue([{ id: "a" }, { id: "b" }, { id: "c" }]));
+  await ask.click();
+  await button("批准").click();
+  await button("确认批准").dblclick({ delay: 45 });
+  assert.equal(await pet.evaluate(() => window.fixture.decisions.length), 3, "连击确认不能误拒下一项");
+  await cmd.filter({ hasText: "测试请求 1" }).waitFor();
+  await button("拒绝").dblclick({ delay: 45 });
+  assert.equal(await pet.evaluate(() => window.fixture.decisions.length), 4, "连击拒绝不能波及下一项");
+  await cmd.filter({ hasText: "测试请求 2" }).waitFor();
+  await button("拒绝").click();
+  await pet.locator(".is-pet .desktop-pet").waitFor();
+  console.log("通过 · 气泡中最后一步的连击不会对下一条请求提交决定");
+  await pet.evaluate(() => {
+    window.fixture.layoutFailures.notice = 1;
+    window.fixture.approval(true);
+  });
+  await pet.waitForFunction(() => window.fixture.layoutFailures.notice === 0);
+  await pet.clock.runFor(2500);
+  assert.deepEqual(await pet.evaluate(() => window.fixture.layouts.slice(-2)), ["notice", "notice"],
+    "显示器暂时不可用后应当重试提示布局");
+  // 页面时钟不控制 Playwright 异步调整的浏览器窗口，等待尺寸回执后出现的按钮。
+  await ask.waitFor();
+  assert.equal(await pet.evaluate(() => innerWidth), 212);
+  await ask.click();
+  await cmd.waitFor();
+  await pet.evaluate(() => {
+    window.fixture.layoutFailures.notice = 1;
+    window.dispatchEvent(new Event("blur"));
+  });
+  await pet.clock.runFor(2500);
+  await ask.waitFor();
+  assert.equal(await cmd.count(), 0, "恢复提示不能自动恢复正文");
+  assert.equal(await pet.evaluate(() => innerWidth), 212);
+  await button("暂时收起提醒").click();
+  await pet.waitForFunction(() => innerWidth === 72);
+  await pet.evaluate(() => {
+    window.fixture.layoutFailures.notice = 3;
+    window.fixture.approval(true, { id: "next" });
+  });
+  await pet.waitForFunction(() => window.fixture.layoutFailures.notice === 2);
+  await pet.evaluate(() => window.fixture.receive("vault-locked"));
+  await pet.clock.runFor(3500);
+  assert.equal(await pet.evaluate(() => window.fixture.layoutFailures.notice), 2, "锁屏后不得重试旧气泡");
+  assert.equal(await ask.count(), 0);
+  await pet.evaluate(() => {
+    window.fixture.layoutFailures.notice = 10;
+    window.fixture.receive("vault-unlocked");
+  });
+  await pet.waitForFunction(() => window.fixture.layoutFailures.notice === 9);
+  await pet.clock.runFor(5500);
+  assert.equal(await pet.evaluate(() => window.fixture.layoutFailures.notice), 7, "持续失败时最多重试两次");
+  console.log("通过 · 短暂无法缩放时恢复提醒，失焦不恢复命令，锁定撤销后续重试");
+  await pet.close();
+  console.log("通过 · 长命令与变更滚动核对，长目标完整展示，锁定或超时清空，截断预览无法直接批准");
+}
+
 const browser = await chromium.launch({ args: ["--mute-audio"] });
 try {
   const context = await browser.newContext({ locale: "zh-CN", reducedMotion: "reduce", serviceWorkers: "block" });
@@ -1311,6 +1645,8 @@ try {
   context.on("page", page => page.on("pageerror", error => errors.push(error.message)));
   context.setDefaultTimeout(8000);
   await serveInMemory(context);
+  await checkAccountAndHistory(context);
+  await checkBubbles(context);
   const pelican = await context.newPage();
   await pelican.setViewportSize({ width: 216, height: 156 });
   await pelican.clock.install();

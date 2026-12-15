@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import FloatSettings from "../components/FloatSettings.vue";
+import ChangePassword from "../components/ChangePassword.vue";
 import {
   NAlert,
   NButton,
@@ -128,9 +129,9 @@ const draftValidated = ref(false);
 let rvDraftVersion = 0;
 
 const providerPresets: {
-  label: string; baseUrl: string; model: string; protocol?: ReviewProtocol; timeoutMs?: number; maxTokens?: number;
+  label: string; baseUrl: string; model: string; protocol?: ReviewProtocol;
 }[] = [
-  { label: "本地 Ollama（零出网）", baseUrl: "http://127.0.0.1:11434/v1", model: "openbmb/minicpm5-2b:latest", timeoutMs: 30000, maxTokens: 512 },
+  { label: "本地 Ollama（零出网）", baseUrl: "http://127.0.0.1:11434/v1", model: "openbmb/minicpm5-2b:latest" },
   { label: "LM Studio（零出网）", baseUrl: "http://127.0.0.1:1234/v1", model: "" },
   { label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
   { label: "月之暗面 Kimi", baseUrl: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },
@@ -152,8 +153,6 @@ function applyPreset(label: string) {
   if (p.baseUrl) rvBaseUrl.value = p.baseUrl;
   if (p.baseUrl) rvModel.value = p.model;
   rvProtocol.value = p.protocol ?? "openaicompat";
-  if (p.timeoutMs !== undefined) rvTimeoutMs.value = p.timeoutMs;
-  if (p.maxTokens !== undefined) rvMaxTokens.value = p.maxTokens;
 }
 
 const keyFailureMessages = {
@@ -529,7 +528,10 @@ async function copy(text: string, label: string) {
             {{ status?.unlocked ? "已解锁" : "已锁定" }}
           </n-tag>
         </div>
-        <n-button size="small" @click="lockNow">立即锁定</n-button>
+        <div class="controls">
+          <ChangePassword v-if="status?.unlocked" />
+          <n-button size="small" @click="lockNow">立即锁定</n-button>
+        </div>
       </div>
       <template #footer>
         <n-button type="primary" :loading="saving" @click="save">保存设置</n-button>

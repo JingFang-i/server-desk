@@ -68,11 +68,17 @@ const dozing = computed(() => props.resting && !props.calling &&
 @keyframes flutter { from { transform: rotate(6deg); } to { transform: rotate(24deg); } }
 /* 打盹：大部分时间闭眼成缝，每 7s 睁眼扫一下再闭上 */
 .eye-open { transform-box: fill-box; transform-origin: center; }
+.eye-open:not(.drowsing) { animation: blink 6.4s ease-in-out infinite; }
+@keyframes blink {
+  0%, 40%, 44%, 73%, 77%, 81%, 100% { transform: scaleY(1); }
+  42%, 75%, 79% { transform: scaleY(.06); }
+}
 .eye-open.drowsing { animation: drowse 7s ease-in-out infinite; }
 @keyframes drowse { 0%, 80%, 100% { transform: scaleY(.12); } 86%, 92% { transform: scaleY(1); } }
 @media (prefers-reduced-motion: reduce) {
   .pouch { transition: none; }
   .letter { animation: none; }
+  .eye-open:not(.drowsing) { animation: none; }
   .eye-open.drowsing { animation: none; transform: scaleY(.12); }
 }
 </style>

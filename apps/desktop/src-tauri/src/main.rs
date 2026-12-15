@@ -369,6 +369,7 @@ fn main() {
             commands::vault_status,
             commands::vault_setup,
             commands::vault_unlock,
+            commands::vault_change_password,
             commands::vault_lock,
             commands::vault_set_settings,
             commands::vault_reset,
@@ -405,6 +406,8 @@ fn main() {
             float::panel::dismiss_float_panel,
             float::panel::float_panel_open,
             float::panel::pelican_approvals,
+            float::panel::pelican_decide,
+            float::layout::float_layout,
             float::panel::float_pet_near,
             float::tray::set_pelican_status,
             float::float_context_menu,
@@ -431,6 +434,8 @@ fn main() {
             // 审计
             commands::audit_list,
             commands::audit_page,
+            commands::history_preview,
+            commands::clear_history,
             commands::audit_sessions,
             commands::audit_failures,
             // MCP 接入信息

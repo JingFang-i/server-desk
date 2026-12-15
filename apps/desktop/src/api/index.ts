@@ -70,6 +70,7 @@ export interface ConnInfo {
 }
 
 export type FloatMode = "tray" | "pet" | "classic";
+export type FloatLayout = "home" | "scene" | "notice" | "review";
 
 export interface FloatPreferences {
   mode: FloatMode;
@@ -96,6 +97,7 @@ export interface ApprovalReview {
 }
 
 export interface PendingApproval {
+  revision: number;
   requestId?: string | null;
   preview?: { targets: string[]; changes: string | null; truncated: boolean };
   id: string;
@@ -110,8 +112,8 @@ export interface PendingApproval {
   expiresAt: string;
 }
 
-/** 鹈鹕只读审批摘要，不含完整命令、变更预览或审批决定。 */
-export type PelicanApproval = Pick<PendingApproval, "id" | "serverName" | "command" | "expiresAt">;
+/** 只有聚焦中的审批气泡能取到脱敏预览。意见变化后必须按新版重新确认。 */
+export type PelicanApproval = Omit<PendingApproval, "requestId" | "serverId" | "createdAt">;
 
 /** 列表拖拽结果的一行：服务器 id + 目标分组 + 组内顺序 */
 export interface LayoutItem {
@@ -173,6 +175,8 @@ export type AuditAction =
   | "guard_set_rules"
   | "mcp_set_enabled"
   | "vault_unlock"
+  | "vault_change_password"
+  | "history_cleanup"
   | "rate_limited"
   | "ssh_test"
   | "ai_review"
@@ -188,6 +192,20 @@ export interface AuditFilter {
   changesOnly?: boolean;
   startAt?: string;
   endAt?: string;
+}
+
+export interface HistoryScope extends AuditFilter {
+  changesOnly: boolean;
+  source?: string;
+  session?: string;
+  action?: string;
+}
+
+export interface HistoryPreview {
+  throughId: number;
+  count: number;
+  changes: number;
+  selectionHash: string;
 }
 
 export interface AuditPage {
@@ -380,6 +398,8 @@ export const api = {
   vaultStatus: () => invoke<VaultStatus>("vault_status"),
   vaultSetup: (password: string) => invoke<string | null>("vault_setup", { password }),
   vaultUnlock: (password: string) => invoke<string | null>("vault_unlock", { password }),
+  vaultChangePassword: (currentPassword: string, newPassword: string) =>
+    invoke<void>("vault_change_password", { currentPassword, newPassword }),
   vaultLock: () => invoke<void>("vault_lock"),
   vaultSetSettings: (autoLockMinutes: number, keychainAutoUnlock: boolean) =>
     invoke<VaultStatus>("vault_set_settings", { autoLockMinutes, keychainAutoUnlock }),
@@ -416,13 +436,18 @@ export const api = {
   mcpSetEnabled: (enabled: boolean) => invoke<GuardInfo>("mcp_set_enabled", { enabled }),
   approvalsPending: () => invoke<PendingApproval[]>("approvals_pending"),
   pelicanApprovals: () => invoke<PelicanApproval[]>("pelican_approvals"),
-  approvalDecide: (id: string, approve: boolean) =>
-    invoke<void>("approval_decide", { id, approve }),
+  pelicanDecide: (id: string, approve: boolean, revision: number) =>
+    invoke<void>("pelican_decide", { id, approve, revision }),
+  approvalDecide: (id: string, approve: boolean, revision: number) =>
+    invoke<void>("approval_decide", { id, approve, revision }),
   auditList: (limit?: number, source?: string, session?: string, action?: string) =>
     invoke<AuditEntry[]>("audit_list", { limit, source, session, action }),
   auditPage: (page: number, pageSize: number, source?: string, session?: string, action?: string, filter: AuditFilter = {}) =>
     invoke<AuditPage>("audit_page", { page, pageSize, source, session, action, ...filter }),
   auditSessions: () => invoke<string[]>("audit_sessions"),
+  historyPreview: (scope: HistoryScope) => invoke<HistoryPreview>("history_preview", { scope }),
+  clearHistory: (scope: HistoryScope, expected: HistoryPreview) =>
+    invoke<number>("clear_history", { scope, expected }),
   auditFailures: () => invoke<number>("audit_failures"),
   mcpInfo: () => invoke<McpInfo>("mcp_info"),
   // 托盘、桌宠和悬浮窗 ↔ 主窗口
@@ -430,6 +455,8 @@ export const api = {
   showMainWindow: (page?: string) => invoke<void>("show_main_window", { page: page ?? null }),
   toggleFloatPanel: () => invoke<void>("toggle_float_panel"),
   floatPanelOpen: () => invoke<boolean>("float_panel_open"),
+  floatLayout: (layout: FloatLayout, mode: FloatMode, panel: boolean) =>
+    invoke<void>("float_layout", { layout, mode, panel }),
   floatPetNear: () => invoke<boolean>("float_pet_near"),
   dismissFloatPanel: () => invoke<void>("dismiss_float_panel"),
   /** 托盘仅接收状态代号和数量，不传服务器、命令或文件名。 */

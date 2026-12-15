@@ -20,6 +20,7 @@ const riskLabels = { low: "低风险", medium: "中风险", high: "高风险", c
   <div class="review-note">
     <div class="review-tags">
       <n-tag v-if="approvalReason !== verdictLabels[note.verdict].label"
+        :data-kind="verdictLabels[note.verdict].type"
         size="small" :type="verdictLabels[note.verdict].type" :bordered="false">
         {{ verdictLabels[note.verdict].label }}
       </n-tag>

@@ -5,6 +5,7 @@
 use crate::guard::{GuardRuleScope, GuardRules};
 use crate::ops;
 use crate::state::AppState;
+use crate::store::history::{HistoryPreview, HistoryScope};
 use crate::text::{truncate, AUDIT_DETAIL_MAX, ERROR_MAX};
 use crate::vault::VaultStatus;
 use chrono::Utc;
@@ -60,6 +61,44 @@ pub async fn vault_unlock(
     .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
+fn require_unlocked_main(window: &tauri::WebviewWindow, state: &AppState) -> Result<u64, String> {
+    if window.label() == "main" {
+        if let Some(epoch) = state.vault.unlocked_epoch() {
+            return Ok(epoch);
+        }
+    }
+    Err("请在已解锁的主窗口操作".into())
+}
+
+#[tauri::command]
+pub async fn vault_change_password(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    current_password: String,
+    new_password: String,
+) -> Result<(), String> {
+    let current = zeroize::Zeroizing::new(current_password);
+    let new = zeroize::Zeroizing::new(new_password);
+    let epoch = require_unlocked_main(&window, &state)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::vault::VaultError;
+        if state.vault.unlocked_epoch() != Some(epoch) {
+            return Err(VaultError::Locked.to_string());
+        }
+        let result = state.vault.change_password(&current, &new);
+        ops::audit(&state, "user", None, "vault_change_password", "修改保险库主密码",
+            if result.is_ok() { "ok" } else { "failed" });
+        result.map_err(|e| match e {
+            VaultError::WrongPassword => "当前主密码不正确".to_string(),
+            VaultError::WeakPassword(_) | VaultError::Locked => e.to_string(),
+            _ => "修改失败，请重新解锁后重试".to_string(),
+        })
+    })
+    .await
+    .map_err(|_| "修改主密码任务失败".to_string())?
+}
+
 #[tauri::command]
 pub fn vault_lock(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.vault.lock();
@@ -72,12 +111,17 @@ pub fn vault_lock(state: State<'_, Arc<AppState>>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn vault_set_settings(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     auto_lock_minutes: u64,
     keychain_auto_unlock: bool,
 ) -> Result<VaultStatus, String> {
+    let epoch = require_unlocked_main(&window, &state)?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if state.vault.unlocked_epoch() != Some(epoch) {
+            return Err("保险库已锁定，请重新确认".into());
+        }
         state
             .vault
             .set_settings(auto_lock_minutes, keychain_auto_unlock)
@@ -896,6 +940,7 @@ pub fn approvals_pending(window: tauri::WebviewWindow, state: State<'_, Arc<AppS
     // 悬浮窗只需要数量和截止时间，锁屏时主窗口也不需要操作详情。
     if window.label() != "main" || !state.vault.is_unlocked() {
         for item in &mut pending {
+            item.revision = 0;
             item.request_id = None;
             item.server_name.clear();
             item.server_id.clear();
@@ -914,13 +959,12 @@ pub fn approval_decide(
     state: State<'_, Arc<AppState>>,
     id: String,
     approve: bool,
+    revision: u32,
 ) -> Result<(), String> {
     if window.label() != "main" || !state.vault.is_unlocked() {
         return Err("请在已解锁的主窗口处理审批".into());
     }
-    if !state.approvals.decide(&id, approve) {
-        return Err("审批不存在或已过期".into());
-    }
+    state.approvals.decide(&id, approve, revision)?;
     let _ = state.handle.emit("approvals-updated", ());
     Ok(())
 }
@@ -989,6 +1033,43 @@ pub fn audit_page(
     )?;
     sanitize_audit_entries(&state, &mut result.entries);
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn history_preview(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    scope: HistoryScope,
+) -> Result<HistoryPreview, String> {
+    let epoch = require_unlocked_main(&window, &state)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let preview = state.store.history_preview(scope.filter())?;
+        if state.vault.unlocked_epoch() != Some(epoch) {
+            return Err("保险库已锁定，请重新确认".into());
+        }
+        Ok(preview)
+    })
+    .await
+    .map_err(|_| "统计清理范围失败".to_string())?
+}
+
+#[tauri::command]
+pub async fn clear_history(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    scope: HistoryScope,
+    expected: HistoryPreview,
+) -> Result<usize, String> {
+    let epoch = require_unlocked_main(&window, &state)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.store.clear_history(scope.filter(), expected, || {
+            state.vault.hold_unlocked_epoch(epoch)
+        })
+    })
+    .await
+    .map_err(|_| "清理失败，请刷新后重试".to_string())?
 }
 
 /// 审计页「会话」筛选的下拉数据（按最近活动倒序）。
