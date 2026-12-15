@@ -224,6 +224,10 @@ fn routine_choice(
     Ok(Some(id))
 }
 
+pub(super) fn quiet_now(store: &Store) -> Result<bool, String> {
+    QuietHours::load(store)?.active(chrono::Local::now().time())
+}
+
 /// 返回是否应发送静音横幅。审批到达与显式试听独立于这里的免打扰策略。
 pub(crate) async fn routine_alert(app: &AppHandle, kind: AlertKind) -> Result<bool, String> {
     let state = app.state::<Arc<AppState>>();

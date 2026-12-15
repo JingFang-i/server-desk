@@ -188,12 +188,22 @@ impl server::Handler for CommandServer {
     async fn exec_request(
         &mut self,
         channel: russh::ChannelId,
-        _: &[u8],
+        command: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         self.executed.fetch_add(1, Ordering::SeqCst);
         session.channel_success(channel)?;
-        // 模拟对端已接收命令、在发送退出码前关闭通道。
+        if command == crate::health::COMMAND.as_bytes() {
+            // 仅匹配完整固定模板，测试对端永不调用系统 Shell。
+            session.data(
+                channel,
+                b"SDH1\nload=43\nmemory=58\ndisk=97\ninodes=49\nfailed=0\nswap=0\nSDH-END\n"
+                    .to_vec(),
+            )?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+        }
+        // 其他命令模拟已接收后在发送退出码前关闭通道。
         session.close(channel)?;
         Ok(())
     }
@@ -229,6 +239,70 @@ async fn local_session(
         .await
         .unwrap();
     (store, session, rx.await.unwrap())
+}
+
+#[tokio::test]
+async fn health_probe_roundtrip_uses_only_fixed_template_and_rechecks_access() {
+    let allowed = Arc::new(AtomicBool::new(true));
+    let executed = Arc::new(AtomicUsize::new(0));
+    let (store, mut session, _handle) = local_session(CommandServer {
+        channel: None,
+        files: None,
+        revoke_on_open: false,
+        allowed: allowed.clone(),
+        executed: executed.clone(),
+    })
+    .await;
+    let gate = allowed.clone();
+    let params = ConnParams {
+        host: "127.0.0.1".into(),
+        port: 0,
+        username: "fixture".into(),
+        auth: AuthMethod::Password {
+            password: "fixture".into(),
+        },
+        revision: "health".into(),
+        target: None,
+        check: Some(Arc::new(move || {
+            gate.load(Ordering::SeqCst)
+                .then_some(())
+                .ok_or_else(|| ToolError::rejected("测试中撤销授权"))
+        })),
+    };
+    authenticate_session(&mut session, &params).await.unwrap();
+    let ssh = SshPool::new();
+    {
+        let mut pool = ssh.pool.lock().await;
+        let generation = pool.bind("fixture", &params.revision);
+        pool.sessions.insert(
+            "fixture".into(),
+            Lease {
+                session,
+                generation,
+            },
+        );
+    }
+    let call = || {
+        ssh.exec(
+            &store,
+            "fixture",
+            &params,
+            crate::health::COMMAND,
+            Duration::from_secs(2),
+        )
+    };
+    let output = call().await.unwrap();
+    assert_eq!(output.exit_code, Some(0));
+    assert!(!output.truncated && !output.timed_out);
+    let guard = crate::guard::Guard::load(&store);
+    let metrics = crate::health::parse_probe(&guard.sanitize(&output.stdout)).unwrap();
+    let signals = crate::health::signals(&metrics, None);
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0].key, "disk");
+    assert_eq!(signals[0].level, "critical");
+    allowed.store(false, Ordering::SeqCst);
+    assert_eq!(call().await.unwrap_err().status(false), "rejected");
+    assert_eq!(executed.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

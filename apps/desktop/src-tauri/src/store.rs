@@ -4,6 +4,9 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::Mutex;
 
+mod health;
+mod workbench;
+
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS servers (
     id          TEXT PRIMARY KEY,
@@ -70,7 +73,10 @@ CREATE TABLE IF NOT EXISTS ai_review_log (
   tokens_in      INTEGER NOT NULL DEFAULT 0,
   tokens_out     INTEGER NOT NULL DEFAULT 0,
   cached         INTEGER NOT NULL DEFAULT 0,
-  error          TEXT NOT NULL DEFAULT ''
+  error          TEXT NOT NULL DEFAULT '',
+  attempts       INTEGER NOT NULL DEFAULT 0,
+  token_budget   INTEGER NOT NULL DEFAULT 0,
+  budget_retried INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ai_review_ts ON ai_review_log(ts DESC);
 ";
@@ -307,13 +313,32 @@ fn reconcile_expired_calls(conn: &Connection) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
+/// 旧版没有记录请求次数和预算，保留零值表示未知，不从判定结果猜测。
+fn migrate_review_log(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for column in ["attempts", "token_budget", "budget_retried"] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_review_log') WHERE name=?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(&format!(
+                "ALTER TABLE ai_review_log ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+            ))?;
+        }
+    }
+    tx.commit()
+}
+
 impl Store {
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| format!("打开数据库失败: {e}"))?;
+        let mut conn = Connection::open(path).map_err(|e| format!("打开数据库失败: {e}"))?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(|e| format!("设置 WAL 失败: {e}"))?;
         conn.execute_batch(SCHEMA_V1)
             .map_err(|e| format!("初始化表结构失败: {e}"))?;
+        migrate_review_log(&mut conn).map_err(|e| format!("迁移 AI 审查日志失败: {e}"))?;
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
             [],
@@ -378,6 +403,7 @@ impl Store {
             )
             .map_err(|e| format!("创建排序索引失败: {e}"))?;
         }
+        workbench::install(&mut conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -405,6 +431,21 @@ impl Store {
         conn.query_row(&sql, params![id], map_row)
             .optional()
             .map_err(|e| format!("查询失败: {e}"))
+    }
+
+    /// 模型排队或重试期间复核原目标的 AI 授权，不读取任何凭据。
+    pub(crate) fn review_targets_allowed(&self, ids: &[String]) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached("SELECT allow_ai FROM servers WHERE id=?1")
+            .map_err(|_| "无法核对 AI 授权")?;
+        for id in ids {
+            let allowed = stmt.query_row([id], |row| row.get::<_, bool>(0))
+                .optional().map_err(|_| "无法核对 AI 授权")?;
+            if allowed != Some(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn list_by_group(&self, group: &str) -> Result<Vec<ServerRow>, String> {
@@ -587,7 +628,9 @@ impl Store {
     pub fn wipe_all(&self) -> Result<(), String> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|e| format!("开启重置事务失败: {e}"))?;
-        tx.execute_batch("DELETE FROM servers; DELETE FROM known_hosts;
+        tx.execute_batch(workbench::RESET).map_err(|_| "清理运维记录失败")?;
+        tx.execute_batch("DELETE FROM health_samples; DELETE FROM health_watch;
+                          DELETE FROM servers; DELETE FROM known_hosts;
                           DELETE FROM audit_log; DELETE FROM ai_review_log; DELETE FROM mcp_calls;")
             .map_err(|e| format!("清空数据失败: {e}"))?;
         tx.execute(
@@ -763,6 +806,52 @@ impl Store {
         Ok(())
     }
 
+    /// 最近 100 次发起审批。一条请求可能另有拒绝或超时回执，先去重再计数。
+    /// 按请求编号、会话和上次调用终态关联模型意见，不读取命令内容。
+    pub(crate) fn approval_stats(&self) -> Result<crate::approvals::ApprovalStats, String> {
+        use shared::action::{AI_REVIEW, MCP_APPROVAL_REQUESTED, MCP_CALL_FINISHED};
+        let conn = self.lock()?;
+        let failed = |_: rusqlite::Error| "无法统计审批原因".to_owned();
+        // MCP 回执过期后可复用编号，审计却会保留更久。以上一条终态为边界，
+        // 只关联本次申请之前、同会话的判定。两个回查都走请求编号索引。
+        let mut stmt = conn.prepare(
+            "SELECT a.request_id, a.outcome, previous.id,
+                (SELECT r.outcome FROM audit_log r INDEXED BY idx_audit_request
+                 WHERE a.request_id <> '' AND r.request_id = a.request_id
+                       AND r.id > COALESCE(previous.id, 0) AND r.id < a.id
+                       AND r.session = a.session AND r.source = 'ai' AND r.action = ?2
+                 ORDER BY r.id DESC LIMIT 1), a.session
+             FROM audit_log a LEFT JOIN audit_log previous ON previous.id = (
+                SELECT f.id FROM audit_log f INDEXED BY idx_audit_request
+                WHERE a.request_id <> '' AND f.request_id = a.request_id
+                      AND f.id < a.id AND f.source = 'ai' AND f.action = ?3
+                ORDER BY f.id DESC LIMIT 1)
+             WHERE a.source = 'ai' AND a.action = ?1 ORDER BY a.id DESC"
+        ).map_err(failed)?;
+        let mut rows = stmt.query(params![MCP_APPROVAL_REQUESTED, AI_REVIEW, MCP_CALL_FINISHED]).map_err(failed)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut counts = std::collections::HashMap::new();
+        let mut total = 0;
+        while total < 100 {
+            let Some(row) = rows.next().map_err(failed)? else { break };
+            let outcome: String = row.get(1).map_err(failed)?;
+            if audit_result(MCP_APPROVAL_REQUESTED, &outcome) != "pending" {
+                continue;
+            }
+            let request_id: String = row.get(0).map_err(failed)?;
+            let previous: Option<i64> = row.get(2).map_err(failed)?;
+            let session: String = row.get(4).map_err(failed)?;
+            if !request_id.is_empty() && !seen.insert((request_id, session, previous)) {
+                continue;
+            }
+            let review: Option<String> = row.get(3).map_err(failed)?;
+            let label = crate::approvals::reason_label(&outcome, review.as_deref());
+            *counts.entry(label).or_default() += 1;
+            total += 1;
+        }
+        Ok(crate::approvals::ApprovalStats::from_counts(counts))
+    }
+
     /// 查询审计记录。`source` / `session` 传空或 "all" 表示不过滤；
     /// 会话过滤在 SQL 层完成，不再只筛前端最近 200 行。
     /// 兼容入口：取最新 limit 条（第一页）。
@@ -914,8 +1003,8 @@ impl Store {
         conn.execute(
             "INSERT INTO ai_review_log (ts,session,tool,server_id,server_name,command_hash,\
              command_digest,static_verdict,ai_verdict,final_verdict,risk,reason,categories,\
-             model,latency_ms,tokens_in,tokens_out,cached,error) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+             model,latency_ms,tokens_in,tokens_out,cached,error,attempts,token_budget,budget_retried) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![
                 r.ts,
                 r.session,
@@ -935,7 +1024,10 @@ impl Store {
                 r.tokens_in,
                 r.tokens_out,
                 r.cached as i64,
-                r.error
+                r.error,
+                r.attempts,
+                r.token_budget,
+                r.budget_retried
             ],
         )
         .map_err(|e| format!("写入审查日志失败: {e}"))?;
@@ -948,7 +1040,8 @@ impl Store {
         let mut stmt = conn
             .prepare(
                 "SELECT id,ts,tool,server_name,ai_verdict,final_verdict,risk,reason,categories,\
-                 model,latency_ms,cached,error,static_verdict,command_digest \
+                 model,latency_ms,cached,error,static_verdict,command_digest,\
+                 tokens_in,tokens_out,attempts,token_budget,budget_retried \
                  FROM ai_review_log ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|e| format!("查询审查日志失败: {e}"))?;
@@ -969,6 +1062,11 @@ impl Store {
                 error: r.get(12)?,
                 static_verdict: r.get(13)?,
                 command_digest: r.get(14)?,
+                tokens_in: r.get(15)?,
+                tokens_out: r.get(16)?,
+                attempts: r.get(17)?,
+                token_budget: r.get(18)?,
+                budget_retried: r.get(19)?,
             })
         };
         let rows = stmt
@@ -1009,11 +1107,101 @@ pub struct ReviewLogRow {
     pub cached: bool,
     /// 降级/跳过的短标签（http/parse/breaker/key_error/no_key/blocked_by_static/rate_limited）
     pub error: String,
+    /// 本次审查实际发出的模型请求数，含协议兼容与预算重试。
+    pub attempts: i64,
+    /// 最后一次请求使用的输出预算。
+    pub token_budget: i64,
+    pub budget_retried: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_stats_follow_requests_not_review_completion_order() {
+        use shared::action::{AI_REVIEW, MCP_APPROVAL_REQUESTED as ASK};
+        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        assert_eq!(db.approval_stats().unwrap().total, 0);
+        let add = |id: &str, action: &str, outcome: &str| {
+            db.lock().unwrap().execute(
+                "INSERT INTO audit_log(ts,source,request_id,action,detail,outcome)
+                 VALUES('2026-01-01','ai',?1,?2,'fixture-private-detail',?3)",
+                params![id, action, outcome],
+            ).unwrap();
+        };
+        let old = "AI 审查建议人工确认：fixture-private-reason";
+        add("local", AI_REVIEW, "ok:ai_review:skipped:credential_input");
+        add("model", AI_REVIEW, "ok:ai_review:review");
+        add("model", ASK, old);
+        add("local", ASK, &format!("batch:{old}"));
+        add("static", ASK, "命中需审批规则「mount」");
+        add("static", AI_REVIEW, "ok:ai_review:skipped:credential_input");
+        add("custom", ASK, "命中需审批规则「fixture-private-rule」");
+        add("write", ASK, "file_write");
+        add("write", ASK, "rejected");
+        add("write", ASK, "timeout");
+        add("write", ASK, "not_dispatched");
+        add("write", ASK, "cancelled");
+        add("write", ASK, "file_write");
+        // 无请求编号的旧记录不能互相关联，也不能被合并为同一条。
+        add("", AI_REVIEW, "ok:ai_review:skipped:credential_input");
+        add("", ASK, old);
+        add("", ASK, "file_append");
+        let stats = db.approval_stats().unwrap();
+        assert_eq!(stats.total, 7);
+        assert_eq!(stats.reasons[0].label, "AI 建议人工确认");
+        assert_eq!(stats.reasons[0].count, 2);
+        for label in ["疑似凭据", "静态规则 · mount", "静态规则 · 自定义", "写入文件", "追加文件"] {
+            assert!(stats.reasons.iter().any(|item| item.label == label && item.count == 1));
+        }
+        assert!(!serde_json::to_string(&stats).unwrap().contains("fixture-private"));
+        // 每个请求另有一条终态回执时，窗口仍覆盖 100 次实际发起。
+        for i in 0..100 {
+            add(&format!("new-{i}"), ASK, "file_restore");
+            add(&format!("new-{i}"), ASK, "rejected");
+        }
+        let latest = db.approval_stats().unwrap();
+        assert_eq!(latest.total, 100);
+        assert_eq!(latest.reasons.len(), 1);
+        assert_eq!(latest.reasons[0].label, "恢复文件");
+    }
+
+    #[test]
+    fn approval_stats_do_not_cross_completed_calls_or_sessions() {
+        use shared::action::{AI_REVIEW, MCP_APPROVAL_REQUESTED as ASK, MCP_CALL_FINISHED};
+        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let old = "AI 审查建议人工确认：旧版记录";
+        for (session, action, outcome) in [
+            ("one", AI_REVIEW, "ok:ai_review:skipped:credential_input"),
+            ("one", ASK, old),
+            ("one", MCP_CALL_FINISHED, "ok:success"),
+            // 同一会话复用编号，本次没有可关联的审查记录。
+            ("one", ASK, old),
+            ("one", MCP_CALL_FINISHED, "ok:success"),
+            // 前一个会话迟到的模型意见不能覆盖另一个会话的申请。
+            ("one", AI_REVIEW, "ai_review:degraded:timeout"),
+            ("two", ASK, old),
+            ("two", MCP_CALL_FINISHED, "ok:success"),
+            ("two", AI_REVIEW, "ok:ai_review:skipped:input_budget"),
+            ("two", ASK, old),
+            ("two", ASK, "rejected"),
+            // 旧会话缺失终态，新会话复用编号时也应单独计数。
+            ("three", ASK, "file_write"),
+            ("three", ASK, "file_write"),
+        ] {
+            db.lock().unwrap().execute(
+                "INSERT INTO audit_log(ts, source, request_id, session, action, detail, outcome)
+                 VALUES('2026-01-01', 'ai', 'reused', ?1, ?2, '', ?3)",
+                params![session, action, outcome],
+            ).unwrap();
+        }
+        let stats = db.approval_stats().unwrap();
+        assert_eq!(stats.total, 5);
+        for (label, expected) in [("疑似凭据", 1), ("AI 建议人工确认", 2), ("输入超出预算", 1), ("写入文件", 1)] {
+            assert!(stats.reasons.iter().any(|entry| entry.label == label && entry.count == expected));
+        }
+    }
 
     #[test]
     fn first_connection_cannot_replace_pinned_fingerprint() {
@@ -1125,6 +1313,23 @@ mod tests {
     }
 
     #[test]
+    fn review_targets_require_every_authorization() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let ids = vec!["a".to_owned(), "b".to_owned()];
+        store.lock().unwrap().execute_batch(
+            "INSERT INTO servers (id,name,host,port,username,auth_type,secret_blob,allow_ai,created_at,updated_at)
+             VALUES ('a','a','localhost',22,'test','password',X'',1,'',''),
+                    ('b','b','localhost',22,'test','password',X'',1,'','');"
+        ).unwrap();
+        assert!(store.review_targets_allowed(&ids).unwrap());
+        store.lock().unwrap().execute_batch("UPDATE servers SET allow_ai=0 WHERE id='b'").unwrap();
+        assert!(!store.review_targets_allowed(&ids).unwrap());
+        assert!(store.review_targets_allowed(&ids[..1]).unwrap());
+        store.lock().unwrap().execute_batch("DELETE FROM servers WHERE id='a'").unwrap();
+        assert!(!store.review_targets_allowed(&ids[..1]).unwrap());
+    }
+
+    #[test]
     fn layout_reorder_and_group_rename_round_trip() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let mk = |id: &str| ServerRow {
@@ -1164,12 +1369,8 @@ mod tests {
         assert_eq!(store.rename_group("不存在", "x", &[]).unwrap(), 0);
     }
 
-    #[test]
-    fn review_log_insert_and_recent() {
-        let db = std::env::temp_dir().join(format!("sd-review-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&db);
-        let store = Store::open(&db).expect("store");
-        let mk = |ts: &str, ai: &str, cached: bool| ReviewLogRow {
+    fn review_row(ts: &str, ai: &str, cached: bool) -> ReviewLogRow {
+        ReviewLogRow {
             ts: ts.into(),
             session: "s-x".into(),
             tool: "exec_command".into(),
@@ -1185,21 +1386,68 @@ mod tests {
             categories: vec!["data".into(), "network".into()],
             model: "mini".into(),
             latency_ms: 42,
-            tokens_in: 300,
-            tokens_out: 24,
+            tokens_in: if cached { 0 } else { 300 },
+            tokens_out: if cached { 0 } else { 24 },
             cached,
             error: String::new(),
-        };
+            attempts: if cached { 0 } else { 2 },
+            token_budget: if cached { 0 } else { 1024 },
+            budget_retried: !cached,
+        }
+    }
+
+    #[test]
+    fn review_log_upgrade_preserves_history_and_accepts_new_rows() {
+        let db = std::env::temp_dir().join(format!("sd-review-{}.db", uuid::Uuid::new_v4()));
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            // 还原旧版表和一条旧版降级记录。
+            conn.execute_batch(
+                "ALTER TABLE ai_review_log DROP COLUMN attempts;
+                 ALTER TABLE ai_review_log DROP COLUMN token_budget;
+                 ALTER TABLE ai_review_log DROP COLUMN budget_retried;
+                 INSERT INTO ai_review_log (ts,tool,command_hash,command_digest,static_verdict,
+                    ai_verdict,final_verdict,error,tokens_in,tokens_out)
+                 VALUES ('2026-11-25T01:00:00Z','exec_command','ab12','uptime','allow',
+                    'error','approval','call_failed',288,12);",
+            ).unwrap();
+        }
+        {
+            let store = Store::open(&db).unwrap();
+            store.insert_review_log(&review_row("2026-11-25T02:00:00Z", "allow", false)).unwrap();
+        }
+        // 重复打开不应重建表、清空重试信息或猜测旧记录的请求次数。
+        let rows = Store::open(&db).unwrap().recent_reviews(10).unwrap();
+        std::fs::remove_file(db).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].attempts, 2);
+        assert_eq!(rows[0].token_budget, 1024);
+        assert!(rows[0].budget_retried);
+        assert_eq!(rows[1].error, "call_failed");
+        assert_eq!((rows[1].tokens_in, rows[1].tokens_out), (288, 12));
+        assert_eq!((rows[1].attempts, rows[1].token_budget), (0, 0));
+        assert!(!rows[1].budget_retried);
+    }
+
+    #[test]
+    fn review_log_insert_and_recent() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         store
-            .insert_review_log(&mk("2026-11-25T01:00:00+00:00", "allow", false))
+            .insert_review_log(&review_row("2026-11-25T01:00:00+00:00", "allow", false))
             .unwrap();
         store
-            .insert_review_log(&mk("2026-11-25T02:00:00+00:00", "deny", true))
+            .insert_review_log(&review_row("2026-11-25T02:00:00+00:00", "deny", true))
             .unwrap();
         let all = store.recent_reviews(10).unwrap();
         assert_eq!(all.len(), 2, "两条都应可查");
         assert_eq!(all[0].ai_verdict, "deny", "新→旧排序");
         assert!(all[0].cached, "cached 标志落库往返");
+        assert_eq!((all[0].attempts, all[0].token_budget), (0, 0));
+        assert!(!all[0].budget_retried);
+        assert_eq!((all[1].tokens_in, all[1].tokens_out), (300, 24));
+        assert_eq!((all[1].attempts, all[1].token_budget), (2, 1024));
+        assert!(all[1].budget_retried);
         assert_eq!(all[0].categories, vec!["data", "network"], "categories JSON 往返");
         assert_eq!(all[0].latency_ms, 42);
         assert_eq!(all[0].server_name, "web-01");

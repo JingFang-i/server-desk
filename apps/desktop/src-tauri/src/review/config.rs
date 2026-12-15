@@ -100,7 +100,7 @@ pub struct ReviewConfig {
     pub base_url: String,
     pub model: String,
     pub protocol: Protocol,
-    /// 单次审查请求总超时（毫秒），保存时钳制到 1000–15000
+    /// 单次审查请求总超时（毫秒），保存时钳制到 1000–30000
     #[serde(alias = "timeout_ms")]
     pub timeout_ms: u32,
     /// 送审文本（脱敏后）长度上限（字节），保存时钳制到 1024–65536
@@ -111,6 +111,9 @@ pub struct ReviewConfig {
     /// 预算太小会截断思维链，content 恒为空，审查永远失败。
     #[serde(alias = "max_tokens")]
     pub max_tokens: u32,
+    /// 仅当服务明确报告长度截断、且未解析出判定时，允许用剩余时间增大预算重试一次。
+    #[serde(alias = "retry_truncated")]
+    pub retry_truncated: bool,
     #[serde(alias = "failure_policy")]
     pub failure_policy: FailurePolicy,
     #[serde(alias = "deny_mode")]
@@ -144,9 +147,10 @@ impl Default for ReviewConfig {
             base_url: String::new(),
             model: String::new(),
             protocol: Protocol::default(),
-            timeout_ms: 4000,
+            timeout_ms: 10_000,
             max_input_bytes: 8192,
-            max_tokens: 120,
+            max_tokens: 1024,
+            retry_truncated: true,
             failure_policy: FailurePolicy::default(),
             deny_mode: DenyMode::default(),
             review_files: false,
@@ -166,6 +170,16 @@ impl ReviewConfig {
         } else {
             &self.prompt_version
         }
+    }
+
+    /// 这些公开字段会持久化，其中部分会发往模型服务。只返回字段名，绝不回显输入。
+    pub(super) fn sensitive_field(&self, redact: &dyn Fn(&str) -> String) -> Option<&'static str> {
+        [
+            ("服务地址", self.base_url.as_str()),
+            ("模型名称", self.model.as_str()),
+            ("自定义提示词", self.system_prompt.as_str()),
+            ("提示词版本", self.prompt_version.as_str()),
+        ].into_iter().find_map(|(field, raw)| (redact(raw) != raw).then_some(field))
     }
 
     /// 保存前的归一化：去空白、钳制数值范围。
@@ -258,7 +272,8 @@ pub fn load_config(store: &Store) -> Result<ReviewConfig, String> {
     if value.get("enabled").and_then(|enabled| enabled.as_bool()).is_none() {
         return Err(invalid());
     }
-    let cfg: ReviewConfig = serde_json::from_value(value).map_err(|_| invalid())?;
+    // 必填字段单独校验。再从原文读取结构体，避免 Value 覆盖重复字段后悄悄关闭审查。
+    let cfg: ReviewConfig = serde_json::from_str(&raw).map_err(|_| invalid())?;
     let cfg = cfg.normalized();
     cfg.validate().map_err(|_| invalid())?;
     Ok(cfg)
@@ -344,6 +359,10 @@ pub struct ReviewInfo {
     pub timeout_ms: u32,
     pub max_input_bytes: usize,
     pub max_tokens: u32,
+    pub retry_truncated: bool,
+    pub service_failures: u32,
+    pub breaker_remaining_secs: u64,
+    pub approval_stats: Option<crate::approvals::ApprovalStats>,
     pub failure_policy: FailurePolicy,
     pub deny_mode: DenyMode,
     pub review_files: bool,
@@ -383,6 +402,10 @@ impl ReviewInfo {
             timeout_ms: cfg.timeout_ms,
             max_input_bytes: cfg.max_input_bytes,
             max_tokens: cfg.max_tokens,
+            retry_truncated: cfg.retry_truncated,
+            service_failures: 0,
+            breaker_remaining_secs: 0,
+            approval_stats: None,
             failure_policy: cfg.failure_policy,
             deny_mode: cfg.deny_mode,
             review_files: cfg.review_files,
@@ -418,6 +441,7 @@ mod tests {
     fn config_json_roundtrip_preserves_enums() {
         let mut c = ReviewConfig::default();
         c.failure_policy = FailurePolicy::Block;
+        c.retry_truncated = false;
         c.deny_mode = DenyMode::Reject;
         c.protocol = Protocol::Anthropic;
         let json = serde_json::to_string(&c).unwrap();
@@ -452,6 +476,7 @@ mod tests {
         saved.validate().unwrap();
         let info = serde_json::to_value(ReviewInfo::of(&store, &vault, &saved, None)).unwrap();
         assert_eq!(info["maxTokens"], 940);
+        assert_eq!(info["retryTruncated"], true);
         assert_eq!(info["timeoutMs"], 8500);
         assert_eq!(info["failurePolicy"], "block");
         assert_eq!(info["sendServerContext"], true);
@@ -463,7 +488,9 @@ mod tests {
     fn missing_fields_fall_back_to_defaults() {
         let back: ReviewConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
         assert!(back.enabled);
-        assert_eq!(back.timeout_ms, 4000);
+        assert_eq!(back.timeout_ms, 10_000);
+        assert_eq!(back.max_tokens, 1024);
+        assert!(back.retry_truncated);
         assert_eq!(back.deny_mode, DenyMode::Escalate);
     }
 

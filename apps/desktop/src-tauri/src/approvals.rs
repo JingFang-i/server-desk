@@ -7,7 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod reasons;
+pub(crate) use reasons::{reason_label, review_reason, ApprovalStats};
+
 pub const APPROVAL_TTL: Duration = Duration::from_secs(120);
+
+/// 申请原因在登记时确定。后台审查只能更新模型意见，不能改变申请原因。
+pub(crate) struct ApprovalContext<'a> {
+    pub reason: &'a str,
+    pub ai_note: Option<&'a ApprovalReview>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ApprovalReview {
@@ -35,6 +44,8 @@ pub struct PendingApproval {
     pub server_name: String,
     pub command: String,
     pub preview: ApprovalPreview,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub approval_reason: String,
     /// AI 审查意见（R8.4）：审查层给出的理由/降级说明，审批卡直接展示。
     /// 静态规则触发且审查未介入时为 None——不占位、不误导。
     pub ai_note: Option<ApprovalReview>,
@@ -51,6 +62,7 @@ impl PendingApproval {
             server_name: self.server_name.clone(),
             command: crate::text::summary(&self.command, crate::text::SUMMARY_MAX),
             preview: ApprovalPreview::default(),
+            approval_reason: String::new(),
             ai_note: None,
             created_at: self.created_at.clone(),
             expires_at: self.expires_at.clone(),
@@ -76,7 +88,7 @@ impl Approvals {
         server_id: &str,
         server_name: &str,
         command: &str,
-        ai_note: Option<&ApprovalReview>,
+        context: Option<ApprovalContext<'_>>,
         tx: oneshot::Sender<bool>,
         preview: ApprovalPreview,
     ) -> PendingApproval {
@@ -90,7 +102,8 @@ impl Approvals {
             server_name: server_name.to_string(),
             command: command.to_string(),
             preview,
-            ai_note: ai_note.cloned(),
+            approval_reason: context.as_ref().map(|c| reason_label(c.reason, None)).unwrap_or_default(),
+            ai_note: context.and_then(|c| c.ai_note.cloned()),
             created_at: now.to_rfc3339(),
             expires_at: (now + chrono::Duration::milliseconds(ttl.as_millis() as i64)).to_rfc3339(),
         };
@@ -175,7 +188,9 @@ fn review_note_updates_pending_entry_only() {
     let (tx, mut rx) = oneshot::channel();
     let waiting = ApprovalReview { verdict: "pending", risk: None, reason: String::new(), cached: false };
     let pending = approvals.create_with_preview(
-        "server", "服务器", "uptime", Some(&waiting), tx, ApprovalPreview::default(),
+        "server", "服务器", "uptime",
+        Some(ApprovalContext { reason: "严格分组要求人工审批", ai_note: Some(&waiting) }),
+        tx, ApprovalPreview::default(),
     );
     assert_eq!(approvals.pending()[0].ai_note.as_ref().unwrap().verdict, "pending");
     assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
@@ -187,6 +202,7 @@ fn review_note_updates_pending_entry_only() {
     };
     assert!(approvals.set_ai_note(&pending.id, Some(note.clone())));
     assert_eq!(approvals.pending()[0].ai_note.as_ref().map(|note| note.reason.as_str()), Some("建议人工确认"));
+    assert_eq!(approvals.pending()[0].approval_reason, "严格分组");
     assert!(approvals.decide(&pending.id, true));
     assert_eq!(rx.try_recv(), Ok(true));
     assert!(!approvals.set_ai_note(&pending.id, Some(note)));
@@ -202,8 +218,11 @@ fn notification_omits_details_reserved_for_approval_center() {
         truncated: true,
     };
     let command = "多行命令\n".repeat(50);
-    let item = approvals.create_with_preview("test", "测试资产", &command, None, tx, preview);
+    let item = approvals.create_with_preview("test", "测试资产", &command,
+        Some(ApprovalContext { reason: "file_write", ai_note: None }), tx, preview);
     let summary = item.notification_summary();
+    assert_eq!(serde_json::to_value(&item).unwrap()["approvalReason"], "写入文件");
+    assert!(serde_json::to_value(&summary).unwrap().get("approvalReason").is_none());
     assert_eq!(summary.command.chars().count(), crate::text::SUMMARY_MAX);
     assert!(!summary.command.contains('\n'));
     assert!(summary.preview.targets.is_empty() && summary.preview.changes.is_none());

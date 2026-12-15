@@ -102,6 +102,8 @@ export interface PendingApproval {
   serverId: string;
   serverName: string;
   command: string;
+  /** 审批入队原因，与后续返回的模型意见独立。旧版无此字段。 */
+  approvalReason?: string;
   /** AI 审查意见（R8.4）：审查未介入时为 null，不占位 */
   aiNote: ApprovalReview | null;
   createdAt: string;
@@ -136,6 +138,22 @@ export type AuditAction =
   | "mcp_list_services"
   | "mcp_port_check"
   | "mcp_server_status"
+  | "mcp_inspect_health"
+  | "health_check"
+  | "health_watch"
+  | "health_diagnose"
+  | "investigate"
+  | "evidence"
+  | "service_check"
+  | "incident_update"
+  | "topology_update"
+  | "duty_update"
+  | "recovery_plan"
+  | "recovery_apply"
+  | "recovery_verify"
+  | "recovery_rollback"
+  | "mcp_list_incidents"
+  | "mcp_service_topology"
   | "mcp_call_finished"
   | "mcp_get_call_status"
   | "mcp_approval_requested"
@@ -252,6 +270,8 @@ export interface ReviewConfig {
   maxInputBytes: number;
   /** 输出 token 预算（推理模型建议 ≥512） */
   maxTokens: number;
+  /** 明确截断且未得到判定时，允许提高预算再试一次 */
+  retryTruncated: boolean;
   failurePolicy: ReviewFailurePolicy;
   denyMode: ReviewDenyMode;
   reviewFiles: boolean;
@@ -264,6 +284,10 @@ export interface ReviewConfig {
 }
 
 export interface ReviewInfo extends ReviewConfig {
+  /** 最近 100 次实际发起的审批。旧版缺失，统计读取失败时为 null。 */
+  approvalStats?: { total: number; reasons: { label: string; count: number }[] } | null;
+  serviceFailures: number;
+  breakerRemainingSecs: number;
   loadError: string | null;
   keyUnreadable: boolean;
   hasKey: boolean;
@@ -273,8 +297,16 @@ export interface ReviewInfo extends ReviewConfig {
   defaultSystemPrompt: string;
 }
 
-export interface ReviewTestResult {
+export interface ReviewAttempts {
+  /** 旧记录或未发出请求时为 0 */
+  attempts: number;
+  tokenBudget: number;
+  budgetRetried: boolean;
+}
+
+export interface ReviewTestResult extends ReviewAttempts {
   staticVerdict: string;
+  errorCode: string;
   ok: boolean;
   responseReceived: boolean;
   latencyMs: number;
@@ -285,7 +317,7 @@ export interface ReviewTestResult {
   error: string;
 }
 
-export interface ReviewEntry {
+export interface ReviewEntry extends ReviewAttempts {
   id: number;
   ts: string;
   tool: string;
@@ -302,6 +334,8 @@ export interface ReviewEntry {
   categories: string[];
   model: string;
   latencyMs: number;
+  tokensIn: number;
+  tokensOut: number;
   cached: boolean;
   error: string;
 }
@@ -417,13 +451,14 @@ export const api = {
   setAlertChime: (chime: string) => invoke<void>("set_alert_chime", { chime }),
   /** 试听与审批、重复提醒共用原生播放器和已保存的音色。 */
   playAlertSound: () => invoke<void>("play_alert_sound"),
-  takeNotificationPage: () => invoke<"approvals" | "settings" | "tasks" | "servers" | null>("take_notification_page"),
+  takeNotificationPage: () => invoke<"approvals" | "settings" | "tasks" | "servers" | "health" | null>("take_notification_page"),
+  workbenchAttention: () => invoke<number>("workbench_attention"),
   /** 发送一条测试系统通知，返回投递说明；失败时抛出可直接展示的中文原因 */
   approvalNotificationTest: () => invoke<string>("approval_notification_test"),
   // AI 智能审查（R8）
   aiReviewInfo: () => invoke<ReviewInfo>("ai_review_info"),
-  aiReviewSave: (config: ReviewConfig, apiKey?: string, clearKey = false) =>
-    invoke<ReviewInfo>("ai_review_save", { config, apiKey: apiKey ?? null, clearKey }),
+  aiReviewSave: (config: ReviewConfig, apiKey?: string, clearKey = false, savedAction?: "disable" | "clearUnreadable") =>
+    invoke<ReviewInfo>("ai_review_save", { config, apiKey: apiKey ?? null, clearKey, savedAction: savedAction ?? null }),
   aiReviewTest: (config: ReviewConfig, apiKey?: string, clearKey = false, sample?: string) =>
     invoke<ReviewTestResult>("ai_review_test", { config, apiKey: apiKey ?? null, clearKey, sample: sample ?? null }),
   aiReviewRecent: (limit?: number) => invoke<ReviewEntry[]>("ai_review_recent", { limit }),

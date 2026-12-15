@@ -63,6 +63,7 @@ pub async fn vault_unlock(
 #[tauri::command]
 pub fn vault_lock(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.vault.lock();
+    state.workbench.invalidate();
     ops::audit(&state, "user", None, "vault_lock", "手动锁定保险库", "ok");
     // 广播锁定事件：设置页/侧栏立即回到锁屏（此前最长要等 20s 轮询才生效）
     let _ = state.handle.emit("vault-locked", ());
@@ -110,6 +111,7 @@ pub fn vault_reset(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     state.store.snapshot_to(&path)?;
     prune_pre_reset(&dir, 5);
     state.reviewer.reset(&state.store, &state.vault)?;
+    state.workbench.invalidate();
     ops::audit(
         &state,
         "user",
@@ -323,6 +325,7 @@ pub async fn save_server(
         &format!("保存服务器「{}」（{}）", row.name, if is_new { "新增" } else { "更新" }),
         "ok",
     );
+    crate::workbench::signal(&state);
     Ok(server_summary(&row))
 }
 
@@ -341,6 +344,7 @@ pub async fn delete_server(state: State<'_, Arc<AppState>>, id: String) -> Resul
         format!("删除服务器「{name}」")
     };
     ops::audit_named(&state, "user", Some(&id), &name, "delete_server", &detail, "ok");
+    crate::workbench::signal(&state);
     Ok(())
 }
 
@@ -383,6 +387,7 @@ pub fn apply_server_layout(
     let updated = state
         .store
         .apply_layout(&normalized)?;
+    crate::workbench::signal(&state);
     ops::audit(
         &state,
         "user",
@@ -417,6 +422,7 @@ pub fn rename_server_group(
         return Ok(0);
     }
     let n = state.guard.rename_group(&state.store, &from, &to)?;
+    crate::workbench::signal(&state);
     if n == 0 {
         return Err(format!("分组「{from}」不存在或已没有服务器"));
     }
@@ -695,6 +701,8 @@ pub fn guard_set_rules(
     state
         .guard
         .set_rules(&state.store, rules, scope.unwrap_or_default())?;
+    state.workbench.invalidate();
+    crate::workbench::signal(&state);
     let after = state.guard.info();
     let detail = if before.load_error.is_some() {
         "已修复完整安全策略，MCP 接入保持关闭".to_string()
@@ -748,6 +756,8 @@ pub fn mcp_set_enabled(
         .guard
         .set_ai_enabled(&state.store, enabled)
         .map_err(|e| e.to_string())?;
+    if !enabled { state.workbench.invalidate(); }
+    crate::workbench::signal(&state);
     ops::audit(
         &state,
         "user",
@@ -759,27 +769,45 @@ pub fn mcp_set_enabled(
     Ok(state.guard.info())
 }
 
-// ---------- AI 智能审查（R8） ----------
+// ---------- AI 智能审查 ----------
+
+/// 设置、命令摘要和调试只对已解锁的主窗口开放。
+fn require_review_access(window: &tauri::WebviewWindow, state: &AppState) -> Result<(), String> {
+    if window.label() != "main" || !state.vault.is_unlocked() {
+        return Err("请在主窗口解锁保险库后使用 AI 审查".into());
+    }
+    Ok(())
+}
 
 /// 审查配置 + Key 掩码。绝无明文 Key（红线 1）。
 #[tauri::command]
 pub fn ai_review_info(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<crate::review::ReviewInfo, String> {
-    Ok(state.reviewer.info(&state.store, &state.vault))
+    require_review_access(&window, &state)?;
+    // 存量配置可能早于公开字段的凭据检查。回显前也执行当前脱敏规则。
+    let mut info = state.reviewer.info(&state.store, &state.vault);
+    // 在释放审查配置读锁后统计。查询失败不能被误读为零次审批，也不影响配置保存。
+    info.approval_stats = state.store.approval_stats().ok();
+    for field in [&mut info.base_url, &mut info.model, &mut info.system_prompt, &mut info.prompt_version] {
+        *field = state.guard.sanitize(field);
+    }
+    Ok(info)
 }
 
 /// 保存审查配置并热生效。端点和协议均相同时，留空保留已保存 Key。
 /// Key 加密落盘；审计只记配置事实与「key 是否更新」，绝不记 Key 本体。
 #[tauri::command]
 pub fn ai_review_save(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     config: crate::review::ReviewConfig,
     api_key: Option<String>,
     clear_key: Option<bool>,
+    saved_action: Option<crate::review::SavedAction>,
 ) -> Result<crate::review::ReviewInfo, String> {
-    let cfg = config.normalized();
-    cfg.validate()?;
+    require_review_access(&window, &state)?;
     use crate::review::KeyUpdate;
     let update = KeyUpdate::from_input(api_key.as_deref(), clear_key.unwrap_or(false))?;
     let key_status = match update {
@@ -787,7 +815,7 @@ pub fn ai_review_save(
         KeyUpdate::Clear => "已清除",
         KeyUpdate::Keep => "按服务配置处理",
     };
-    state.reviewer.set_config(&state.store, &state.vault, cfg, update)?;
+    state.reviewer.save_draft(&state.store, &state.vault, &state.guard, config, update, saved_action)?;
     let saved = state.reviewer.config();
     ops::audit(
         &state,
@@ -796,9 +824,11 @@ pub fn ai_review_save(
         "ai_review_save",
         &truncate(
             &format!(
-                "AI 审查配置：enabled={} timeout={}ms 失败策略={} 拒绝策略={} key={}",
+                "AI 审查配置 启用={} 超时={}ms 输出预算={} 截断重试={} 失败策略={} 拒绝策略={} 密钥={}",
                 saved.enabled,
                 saved.timeout_ms,
+                saved.max_tokens,
+                saved.retry_truncated,
                 saved.failure_policy.as_str(),
                 saved.deny_mode.as_str(),
                 key_status,
@@ -807,18 +837,20 @@ pub fn ai_review_save(
         ),
         "ok",
     );
-    Ok(state.reviewer.info(&state.store, &state.vault))
+    ai_review_info(window, state)
 }
 
 /// 试审设置页草稿，只记录脱敏后的诊断结果。
 #[tauri::command]
 pub async fn ai_review_test(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     config: crate::review::ReviewConfig,
     api_key: Option<String>,
     clear_key: Option<bool>,
     sample: Option<String>,
 ) -> Result<crate::review::ReviewTestResult, String> {
+    require_review_access(&window, &state)?;
     let update = crate::review::KeyUpdate::from_input(api_key.as_deref(), clear_key.unwrap_or(false))?;
     let result = crate::review::with_display_scope(&state, state.reviewer.test_draft(
         &state.store, &state.vault, &state.guard, config, update, sample.as_deref(),
@@ -826,23 +858,27 @@ pub async fn ai_review_test(
     let (detail, outcome) = match &result {
         Ok(test) => (
             format!(
-                "AI 草稿试审：模型判定={} 最终判定={} {}ms",
-                test.ai_verdict, test.final_verdict, test.latency_ms,
+                "AI 草稿试审 模型判定={} 最终判定={} {}ms 请求={} 预算重试={} 状态={}",
+                test.ai_verdict, test.final_verdict, test.latency_ms, test.attempts,
+                test.budget_retried, if test.ok { "ok" } else { test.error_code },
             ),
-            if test.error.is_empty() { "ok" } else { "error" },
+            if test.ok { "ok" } else { "error" },
         ),
         Err(_) => ("AI 草稿试审：配置校验未通过".into(), "error"),
     };
     ops::audit(&state, "user", None, "ai_review_test", &detail, outcome);
+    require_review_access(&window, &state)?;
     result
 }
 
 /// 最近审查记录（`ai_review_log` 表，新→旧），设置页展示。
 #[tauri::command]
 pub fn ai_review_recent(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     limit: Option<i64>,
 ) -> Result<Vec<crate::review::ReviewEntry>, String> {
+    require_review_access(&window, &state)?;
     let mut entries = state.store.recent_reviews(limit.unwrap_or(20))?;
     crate::review::with_display_redactor(&state, |redact| {
         for entry in &mut entries {
@@ -864,6 +900,7 @@ pub fn approvals_pending(window: tauri::WebviewWindow, state: State<'_, Arc<AppS
             item.server_name.clear();
             item.server_id.clear();
             item.command.clear();
+            item.approval_reason.clear();
             item.preview = Default::default();
             item.ai_note = None;
         }
@@ -1296,6 +1333,7 @@ pub fn backup_restore(
         &format!("{mode}:{}", truncate(&path, 200)),
         &format!("{} 台", res.imported),
     );
+    crate::workbench::signal(&state);
     Ok(res)
 }
 
@@ -1343,6 +1381,7 @@ pub fn auto_backup_restore(
 ) -> Result<crate::backup::RestoreResult, String> {
     let res = crate::backup::restore_auto_backup(&state.store, &state.vault, &state.dir, &name, &mode)?;
     ops::audit(&state, "user", None, "auto_backup_restore", &name, &format!("{} 台", res.imported));
+    crate::workbench::signal(&state);
     Ok(res)
 }
 

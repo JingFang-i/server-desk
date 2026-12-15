@@ -6,7 +6,7 @@ use std::{future::Future, sync::Arc};
 use zeroize::Zeroizing;
 
 type KeyBlob = Result<Option<String>, String>;
-const HIDDEN: &str = "（敏感内容已隐藏）";
+pub(crate) const HIDDEN: &str = "（敏感内容已隐藏）";
 
 tokio::task_local! {
     /// 排队期间仅保留入口时的密文；轮换或清除 Key 后，旧任务的动态内容全部隐藏。
@@ -59,8 +59,22 @@ pub(super) fn with_redactor<R>(
     draft_key: Option<&str>,
     use_redactor: impl FnOnce(&dyn Fn(&str) -> String) -> R,
 ) -> R {
+    with_command_redactors(store, vault, guard, draft_key, |redact, _| {
+        use_redactor(redact)
+    })
+}
+
+/// 命令和普通文本共用一次密钥快照。只有未命中任何已知 Key 的完整命令，
+/// 才能根据参数位置排除短选项误报。输出、历史摘要及提示词始终走通用脱敏。
+pub(super) fn with_command_redactors<R>(
+    store: &Store,
+    vault: &Vault,
+    guard: &Guard,
+    draft_key: Option<&str>,
+    use_redactors: impl FnOnce(&dyn Fn(&str) -> String, &dyn Fn(&str) -> String) -> R,
+) -> R {
     let key = display_key(store, vault);
-    use_redactor(&|text| {
+    let redact = |text: &str, command: bool| {
         if text.is_empty() {
             return String::new();
         }
@@ -71,13 +85,22 @@ pub(super) fn with_redactor<R>(
         let saved_key = saved_key.as_deref().map(String::as_str);
         let mut keys = [saved_key, draft_key];
         keys.sort_by_key(|k| std::cmp::Reverse(k.map_or(0, str::len)));
+        if command
+            && !keys
+                .iter()
+                .flatten()
+                .any(|key| !key.is_empty() && text.contains(key))
+        {
+            return guard.sanitize_command(text);
+        }
         match keys {
             [Some(first), Some(second)] if !second.is_empty() && first != second => {
                 client::redact(guard, Some(second), &client::replace_key(text, first))
             }
             [key, _] => client::redact(guard, key, text),
         }
-    })
+    };
+    use_redactors(&|s| redact(s, false), &|s| redact(s, true))
 }
 
 pub(super) fn display_key(store: &Store, vault: &Vault) -> Result<Option<Zeroizing<String>>, ()> {

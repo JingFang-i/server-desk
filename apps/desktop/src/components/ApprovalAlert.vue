@@ -2,7 +2,8 @@
 import { h, onMounted, onUnmounted, shallowRef, watch } from "vue";
 import { NButton, useNotification } from "naive-ui";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { api, type ApprovalReview, type PendingApproval } from "../api";
+import { api, type PendingApproval } from "../api";
+import ApprovalReason from "./ApprovalReason.vue";
 import ApprovalReviewNote from "./ApprovalReviewNote.vue";
 import { loadAlertChime } from "../alert";
 import { notifyPermission } from "../notifyStatus";
@@ -12,8 +13,9 @@ const props = defineProps<{ currentPage?: string; unlocked: boolean }>();
 const emit = defineEmits<{ (e: "snapshot", list: PendingApproval[] | null): void; (e: "open"): void }>();
 
 const notification = useNotification();
+const alerts = new Map<string, ReturnType<typeof notification.warning>>();
 watch(() => props.currentPage, (page) => {
-  if (page === "approvals") notification.destroyAll();
+  if (page === "approvals") clearAlerts();
 });
 
 const POLL_MS = 10000;
@@ -23,6 +25,12 @@ const listeners: UnlistenFn[] = [];
 let disposed = false;
 let refreshVersion = 0;
 const pending = shallowRef(new Map<string, PendingApproval>());
+let lastIds = new Set<string>();
+
+function clearAlerts() {
+  for (const alert of alerts.values()) alert.destroy();
+  alerts.clear();
+}
 
 async function checkPerm() {
   await notifyPermission();
@@ -33,14 +41,24 @@ async function refresh() {
   try {
     const list = await api.approvalsPending();
     if (disposed || version !== refreshVersion) return;
-    const previous = pending.value;
+    // 保险库锁定事件可能晚于受限快照返回。仅有截止时间的记录不能用于主窗口审批。
+    if (props.unlocked && list.some(item => !item.command?.trim())) throw new Error("审批预览暂不可用");
     pending.value = new Map(list.map((item) => [item.id, item]));
     emit("snapshot", list);
-    for (const item of list) {
-      if (!previous.has(item.id)) alertOnce(item);
+    for (const [id, alert] of alerts) {
+      if (!pending.value.has(id)) {
+        alert.destroy();
+        alerts.delete(id);
+      }
     }
+    for (const { id } of list) if (!lastIds.has(id)) alertOnce(id);
+    lastIds = new Set(pending.value.keys());
   } catch {
-    if (!disposed && version === refreshVersion) emit("snapshot", null);
+    if (disposed || version !== refreshVersion) return;
+    // 只保留去重用的编号。刷新恢复后不为同一批请求重复弹卡。
+    pending.value = new Map();
+    clearAlerts();
+    emit("snapshot", null);
   }
 }
 
@@ -51,24 +69,26 @@ function summarize(item: PendingApproval): string {
   return command.length > 110 ? `${command.slice(0, 110)}…` : command;
 }
 
-function alertOnce(item: PendingApproval) {
+function alertOnce(id: string) {
   // 在审批中心时不再弹卡片遮挡列表。
   if (props.currentPage === "approvals") return;
-  const renderNote = (note: ApprovalReview | null) => note
-    ? h(ApprovalReviewNote, { note })
-    : null;
-  notification.warning({
+  const alert = notification.warning({
     title: "AI 操作待审批",
     duration: 10000,
     keepAliveOnHover: true,
-    content: () => props.unlocked ?
-      h("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
+    onAfterLeave: () => { if (alerts.get(id) === alert) alerts.delete(id); },
+    content: () => {
+      const item = pending.value.get(id);
+      if (!item) return null;
+      if (!props.unlocked) return "解锁保险库后可查看待审批操作。";
+      return h("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
+        item.approvalReason ? h(ApprovalReason, { reason: item.approvalReason }) : null,
         h(
           "div",
           { style: "font-size:13px;line-height:1.6;word-break:break-all" },
           `「${item.serverName}」请求执行：${summarize(item)}`
         ),
-        renderNote(pending.value.get(item.id)?.aiNote ?? item.aiNote),
+        item.aiNote ? h(ApprovalReviewNote, { note: item.aiNote, approvalReason: item.approvalReason }) : null,
         h(
           "div",
           { style: "font-size:12px;opacity:.6" },
@@ -83,8 +103,10 @@ function alertOnce(item: PendingApproval) {
           },
           { default: () => "去审批中心" }
         ),
-      ]) : "解锁保险库后可查看待审批操作。",
+      ]);
+    },
   });
+  alerts.set(id, alert);
 }
 
 onMounted(() => {

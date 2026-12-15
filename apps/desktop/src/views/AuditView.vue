@@ -21,6 +21,7 @@ import SettingHelp from "../components/SettingHelp.vue";
 import { api, type AuditEntry } from "../api";
 import { useServersStore } from "../stores/servers";
 import { auditDates } from "../api/auditDates";
+import { reviewOutcome } from "../api/review";
 import { callOutcome } from "../api/callOutcome";
 
 const emit = defineEmits<{ task: [id: string] }>();
@@ -55,6 +56,22 @@ const actionOptions = [
   { label: "AI 审查", value: "ai_review" },
   { label: "AI 命令执行", value: "mcp_exec_command" },
   { label: "AI 批量执行", value: "mcp_exec_batch" },
+  { label: "AI 巡检", value: "mcp_inspect_health" },
+  { label: "手动巡检与值守", value: "health_check" },
+  { label: "值守设置", value: "health_watch" },
+  { label: "AI 研判", value: "health_diagnose" },
+  { label: "分步排查", value: "investigate" },
+  { label: "采集排查证据", value: "evidence" },
+  { label: "核查应用服务", value: "service_check" },
+  { label: "事件复盘与确认", value: "incident_update" },
+  { label: "应用拓扑设置", value: "topology_update" },
+  { label: "增强值守设置", value: "duty_update" },
+  { label: "服务修复预演", value: "recovery_plan" },
+  { label: "服务启动", value: "recovery_apply" },
+  { label: "修复复核", value: "recovery_verify" },
+  { label: "服务回退", value: "recovery_rollback" },
+  { label: "AI 读取事件", value: "mcp_list_incidents" },
+  { label: "AI 读取拓扑", value: "mcp_service_topology" },
   { label: "MCP 调用回执", value: "mcp_call_finished" },
   { label: "MCP 状态查询", value: "mcp_get_call_status" },
   { label: "AI 文件写入", value: "mcp_write_file" },
@@ -93,19 +110,11 @@ function preview(text: string): string {
     : oneLine;
 }
 
-const reviewOutcomes = {
-  allow: { label: "AI 审查：放行", type: "success" },
-  review: { label: "AI 审查：建议转审批", type: "warning" },
-  deny: { label: "AI 审查：建议拒绝", type: "error" },
-  skipped: { label: "AI 审查：未送审", type: "default" },
-  degraded: { label: "AI 审查：降级", type: "error" },
-} as const;
-
 function displayOutcome(row: AuditEntry) {
   const lower = row.outcome.toLowerCase();
   if (row.action === "ai_review") {
-    const match = /^(?:ok:)?ai_review:(?:cached:)?(allow|review|deny|skipped|degraded)(?:$|:)/.exec(lower);
-    if (match) return reviewOutcomes[match[1] as keyof typeof reviewOutcomes];
+    const result = reviewOutcome(lower);
+    if (result) return result;
   }
   const call = callOutcome(lower.replace(/^ok:/, ""));
   if (call) return call;
@@ -197,7 +206,7 @@ const columns = computed<DataTableColumns<AuditEntry>>(() => [
       h("span", { class: "audit-secondary" }, preview(r.detail)),
     ],
   },
-  { title: "结果", key: "outcome", width: 152, render: outcomeTag },
+  { title: "结果", key: "outcome", width: 184, render: outcomeTag },
   {
     title: "",
     key: "actions",
@@ -351,7 +360,7 @@ onDeactivated(() => {
         size="small"
         :row-key="rowKey"
         flex-height
-        :scroll-x="750"
+        :scroll-x="782"
         :pagination="pagination"
       >
         <template #empty>
@@ -390,6 +399,10 @@ onDeactivated(() => {
                 {{ displayOutcome(detailEntry).label }}
               </n-tag>
             </span>
+            <template v-if="detailEntry.action === 'ai_review'">
+              <span class="k">原始结果</span>
+              <code>{{ detailEntry.outcome }}</code>
+            </template>
             <template v-if="detailEntry.requestId">
               <span class="k">请求 ID</span><div><code>{{ detailEntry.requestId }}</code>
                 <n-button text type="primary" size="small" style="margin-left:10px" @click="emit('task', detailEntry.requestId)">查看本次任务</n-button>

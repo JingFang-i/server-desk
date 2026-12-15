@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { NAlert, NButton, NEmpty, NIcon, NInput, NTag } from "naive-ui";
 import { RefreshOutline, SearchOutline, TimeOutline } from "@vicons/ionicons5";
 import { api, type AuditEntry } from "../api";
+import { reviewOutcome } from "../api/review";
 import { callOutcome } from "../api/callOutcome";
 import { activityLabel, sizeLabel, toolLabel, useActivityStore, type ActivityItem } from "../stores/activity";
 import TransferProgress from "../components/TransferProgress.vue";
@@ -43,6 +44,19 @@ function backupFor(entry: AuditEntry) {
   return entry.outcome.match(/(?:^|\s)backup=([\w-]+)/)?.[1] ?? "";
 }
 const actions: Record<string,string> = {
+  health_check: "主机巡检", mcp_inspect_health: "AI 巡检", health_diagnose: "AI 研判", health_watch: "值守设置",
+  investigate: "分步排查",
+  evidence: "采集排查证据",
+  service_check: "核查应用服务",
+  incident_update: "事件复盘与确认",
+  topology_update: "应用拓扑设置",
+  duty_update: "增强值守设置",
+  recovery_plan: "服务修复预演",
+  recovery_apply: "服务启动",
+  recovery_verify: "修复复核",
+  recovery_rollback: "服务回退",
+  mcp_list_incidents: "AI 读取事件",
+  mcp_service_topology: "AI 读取拓扑",
   mcp_approval_requested: "发起审批", mcp_approval_granted: "审批通过", mcp_approval_denied: "审批拒绝",
   ai_review: "AI 审查", mcp_call_finished: "最终回执", file_backup_restore: "文件回滚",
 };
@@ -132,6 +146,7 @@ watch(() => selected.value?.running, (running, before) => {
               <div class="row"><strong>{{ actions[entry.action] ?? toolLabel({tool: entry.action}) }}</strong><time>{{ clock(entry.ts) }}</time></div>
               <p v-if="entry.serverName && entry.serverId !== selected?.serverId">{{ entry.serverName }}</p>
               <pre v-if="entry.detail">{{ entry.detail }}</pre>
+              <div v-if="entry.action === 'ai_review'">{{ reviewOutcome(entry.outcome)?.label }}</div>
               <code>{{ entry.outcome }}</code>
               <n-button v-if="backupFor(entry)" type="primary" text size="small" @click="emit('openBackup', backupFor(entry))">查看关联备份</n-button>
             </li>

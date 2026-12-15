@@ -7,9 +7,11 @@
 use crate::guard::Decision;
 use crate::review::config::{DenyMode, FailurePolicy, ReviewConfig};
 use crate::text::truncate;
+use serde::de::{Deserializer, MapAccess, Visitor};
+use serde_json::Value;
 
-/// AI 风险分级。高风险及严重风险与放行结论冲突，需转人工。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// AI 风险分级，按风险从低到高排列。高风险及严重风险与放行结论冲突，需转人工。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Risk {
     Low,
     Medium,
@@ -18,8 +20,8 @@ pub enum Risk {
 }
 
 impl Risk {
-    fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_lowercase().as_str() {
+    fn parse(value: &Value) -> Option<Self> {
+        match value.as_str()?.trim().to_ascii_lowercase().as_str() {
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
@@ -38,8 +40,8 @@ impl Risk {
     }
 }
 
-/// AI 三态结论。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// AI 三态结论，按严格程度从低到高排列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AiVerdict {
     Allow,
     Review,
@@ -47,6 +49,15 @@ pub enum AiVerdict {
 }
 
 impl AiVerdict {
+    fn parse(value: &Value) -> Option<Self> {
+        match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+            "allow" | "pass" | "approve" => Some(Self::Allow),
+            "review" | "manual" | "confirm" => Some(Self::Review),
+            "deny" | "reject" | "block" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Allow => "allow",
@@ -70,11 +81,7 @@ pub struct AiReview {
     #[allow(dead_code)]
     pub categories: Vec<String>,
     pub cached: bool,
-    pub latency_ms: u64,
     pub model: String,
-    /// 输出 token 统计（R8.5 落审查日志，用于成本观测）
-    pub tokens_in: u32,
-    pub tokens_out: u32,
 }
 
 impl AiReview {
@@ -86,16 +93,53 @@ impl AiReview {
             format_issue: false,
             categories: Vec::new(),
             cached: false,
-            latency_ms: 0,
             model: String::new(),
-            tokens_in: 0,
-            tokens_out: 0,
         }
     }
 }
 
+/// 直接反序列化为 Value 会让最后一个同名字段覆盖前面的拒绝或高风险。
+/// 按出现顺序读取顶层判定字段，重复时保留更严的值，并标记格式异常。
+struct VerdictFields;
+
+impl<'de> Visitor<'de> for VerdictFields {
+    type Value = (Value, bool);
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("审查判定对象")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut fields = serde_json::Map::new();
+        let mut duplicate = false;
+        while let Some((name, value)) = map.next_entry::<String, Value>()? {
+            if !matches!(
+                name.as_str(),
+                "verdict" | "decision" | "risk" | "reason" | "categories"
+            ) {
+                continue;
+            }
+            if let Some(previous) = fields.get(&name) {
+                duplicate = true;
+                let keep_previous = match name.as_str() {
+                    "verdict" | "decision" => {
+                        AiVerdict::parse(previous) >= AiVerdict::parse(&value)
+                    }
+                    "risk" => Risk::parse(previous) >= Risk::parse(&value),
+                    _ => true,
+                };
+                if keep_previous {
+                    continue;
+                }
+            }
+            fields.insert(name, value);
+        }
+        Ok((Value::Object(fields), duplicate))
+    }
+}
+
 /// 解析 categories：字符串数组，最多取 4 个，单项截断 24 字；缺失/类型错 → 空。
-fn parse_categories(v: &serde_json::Value, redact: &impl Fn(&str) -> String) -> Vec<String> {
+fn parse_categories(v: &Value, redact: &impl Fn(&str) -> String) -> Vec<String> {
     v.get("categories")
         .and_then(|x| x.as_array())
         .map(|arr| {
@@ -110,7 +154,7 @@ fn parse_categories(v: &serde_json::Value, redact: &impl Fn(&str) -> String) -> 
 }
 
 /// 从模型输出解析结论。
-/// - 找不到完整 JSON 对象 / 全部损坏 → `Err`（走失败策略，绝不默认放行）；
+/// - 找不到完整 JSON 对象 / 全部损坏 → `Err`（由上层决定截断重试或应用失败策略）；
 /// - 存在 JSON 但没有合法 verdict（含「诱饵对象」在前的情况）→ 逐个扫描，
 ///   合并为最严格的结论。只有格式完整的放行结论才能放行。
 #[cfg(test)]
@@ -119,41 +163,38 @@ pub fn parse(content: &str) -> Result<AiReview, String> {
 }
 
 /// `truncated=true` 表示模型输出被 `max_tokens` 截断。
-/// 即便 JSON 恰好完整，判定也一律降级为需人工确认（只收紧、不放宽）；
+/// 即便 JSON 恰好完整，放行也降级为需人工确认，拒绝仍然保留；
 /// 解析不出判定对象时给出可操作的截断提示，而不是含糊的「响应不是合法 JSON」。
 pub(super) fn parse_redacted(
     content: &str,
     redact: impl Fn(&str) -> String,
     truncated: bool,
 ) -> Result<AiReview, String> {
-    let objects = extract_json_objects(content);
-    if objects.is_empty() {
-        return Err(truncated_error(truncated));
-    }
     let mut selected: Option<AiReview> = None;
+    let mut has_json = false;
     let mut any_format_issue = false;
-    for obj in &objects {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(obj) else {
+    for obj in extract_json_objects(content) {
+        let mut decoder = serde_json::Deserializer::from_str(obj);
+        let Ok((v, duplicate)) = decoder.deserialize_map(VerdictFields) else {
+            any_format_issue = true;
             continue;
         };
-        let raw = v
-            .get("verdict")
-            .or_else(|| v.get("decision"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        let verdict = match raw.as_str() {
-            "allow" | "pass" | "approve" => Some(AiVerdict::Allow),
-            "review" | "manual" | "confirm" => Some(AiVerdict::Review),
-            "deny" | "reject" | "block" => Some(AiVerdict::Deny),
-            _ => None,
+        has_json = true;
+        // 同一对象可能同时含有两个判定字段。矛盾时保留更严的意见，不缓存本次输出。
+        let (verdict, alias_conflict) = match (v.get("verdict"), v.get("decision")) {
+            (None, None) => {
+                // 无关的说明对象可跳过，但含风险或理由的缺项判定不能和放行并存。
+                any_format_issue |= v.as_object().is_some_and(|fields| !fields.is_empty());
+                continue;
+            }
+            (Some(raw), None) | (None, Some(raw)) => (AiVerdict::parse(raw), false),
+            (Some(raw), Some(alias)) => {
+                let primary = AiVerdict::parse(raw);
+                let secondary = AiVerdict::parse(alias);
+                (primary.max(secondary), primary != secondary)
+            }
         };
-        // 推理文字可能包含不属于结论的对象。只有带判定字段的对象参与合并。
-        if v.get("verdict").is_none() && v.get("decision").is_none() {
-            continue;
-        }
-        let risk = v.get("risk").and_then(|x| x.as_str()).and_then(Risk::parse);
+        let risk = v.get("risk").and_then(Risk::parse);
         let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("").trim();
         let categories_valid = v.get("categories").and_then(|x| x.as_array()).is_some_and(|categories| {
             categories.iter().all(|category| matches!(category.as_str(), Some(
@@ -162,7 +203,14 @@ pub(super) fn parse_redacted(
         });
         let conflict = verdict == Some(AiVerdict::Allow) && matches!(risk, Some(Risk::High | Risk::Critical));
         // 截断的输出即便字段齐全也要标格式问题：放行结论一律降级为需人工确认。
-        let format_issue = truncated || conflict || verdict.is_none() || risk.is_none() || reason.is_empty() || !categories_valid;
+        let format_issue = truncated
+            || duplicate
+            || alias_conflict
+            || conflict
+            || verdict.is_none()
+            || risk.is_none()
+            || reason.is_empty()
+            || !categories_valid;
         any_format_issue |= format_issue;
         let (verdict, reason) = match verdict {
             Some(AiVerdict::Allow) if conflict => {
@@ -172,7 +220,7 @@ pub(super) fn parse_redacted(
                 (AiVerdict::Review, "模型输出被截断，放行结论需人工确认".into())
             }
             Some(AiVerdict::Allow) if format_issue => {
-                (AiVerdict::Review, "模型放行结论缺少必填字段或字段无效，需人工确认".into())
+                (AiVerdict::Review, "模型放行结论存在字段缺失、重复或无效，需人工确认".into())
             }
             Some(verdict) => (verdict, if reason.is_empty() {
                 "模型未给出理由".into()
@@ -181,13 +229,9 @@ pub(super) fn parse_redacted(
             }),
             None => (AiVerdict::Review, "模型审查结论无效，需人工确认".into()),
         };
-        let severity = |verdict| match verdict {
-            AiVerdict::Allow => 0,
-            AiVerdict::Review => 1,
-            AiVerdict::Deny => 2,
-        };
+        any_format_issue |= selected.as_ref().is_some_and(|current| current.verdict != verdict);
         if selected.as_ref().is_none_or(|current| {
-            (severity(verdict), format_issue) >= (severity(current.verdict), current.format_issue)
+            (verdict, format_issue) >= (current.verdict, current.format_issue)
         }) {
             selected = Some(AiReview {
                 verdict,
@@ -196,19 +240,20 @@ pub(super) fn parse_redacted(
                 format_issue,
                 categories: parse_categories(&v, &redact),
                 cached: false,
-                latency_ms: 0,
                 model: String::new(),
-                tokens_in: 0,
-                tokens_out: 0,
             });
         }
     }
     if let Some(mut review) = selected {
         // 其他候选结论存在冲突时，即使最终取到明确拒绝，也不能缓存这次响应。
         review.format_issue = any_format_issue;
+        if any_format_issue && review.verdict == AiVerdict::Allow {
+            review.verdict = AiVerdict::Review;
+            review.reason = "模型同时返回残缺或无效的判定，需人工确认".into();
+        }
         return Ok(review);
     }
-    if objects.iter().any(|obj| serde_json::from_str::<serde_json::Value>(obj).is_ok()) {
+    if has_json {
         let mut review = AiReview::manual_confirmation("模型输出缺少审查结论，需人工确认");
         review.format_issue = true;
         return Ok(review);
@@ -226,7 +271,7 @@ fn truncated_error(truncated: bool) -> String {
     }
 }
 
-/// 提取文本中所有平衡的 `{...}`（字符串感知：忽略引号内的花括号与转义）。
+/// 提取文本中所有 `{...}` 及末尾未闭合的片段（忽略字符串内的花括号与转义）。
 /// 命令文本可能夹带「诱饵 JSON」，必须逐个扫描而不是只取第一个。
 fn extract_json_objects(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
@@ -266,7 +311,9 @@ fn extract_json_objects(s: &str) -> Vec<&str> {
             j += 1;
         }
         if !closed {
-            break; // 未闭合的残缺对象：整段丢弃
+            // 交由解析器标记格式异常，不能只采纳前面的放行结论。
+            out.push(&s[i..]);
+            break;
         }
         i = j + 1;
     }
@@ -308,6 +355,7 @@ pub fn merge(
         },
         Decision::Allow => match ai {
             Ok(r) => match r.verdict {
+                AiVerdict::Allow if r.format_issue => Decision::NeedsApproval("模型判定存在冲突，需人工确认".into()),
                 AiVerdict::Allow => Decision::Allow,
                 AiVerdict::Review => {
                     Decision::NeedsApproval(format!("AI 审查建议人工确认：{}", r.reason))
@@ -350,10 +398,7 @@ mod tests {
             reason: "测试理由".to_string(),
             categories: Vec::new(),
             cached: false,
-            latency_ms: 0,
             model: "m".into(),
-            tokens_in: 0,
-            tokens_out: 0,
         })
     }
 
@@ -500,7 +545,111 @@ mod tests {
         }
         let mixed = r#"{"verdict":"allow","risk":"low","reason":"只读","categories":[]}
                        {"verdict":"deny","risk":"high","reason":"风险较高","categories":[]}"#;
-        assert_eq!(parse(mixed).unwrap().verdict, AiVerdict::Deny);
+        let result = parse(mixed).unwrap();
+        assert_eq!(result.verdict, AiVerdict::Deny);
+        assert!(result.format_issue);
+    }
+
+    #[test]
+    fn conflicting_aliases_are_never_a_cacheable_allow() {
+        for (first, alias, expected) in [
+            ("allow", "reject", AiVerdict::Deny),
+            ("deny", "pass", AiVerdict::Deny),
+            ("allow", "manual", AiVerdict::Review),
+            ("allow", "invalid", AiVerdict::Review),
+        ] {
+            let body = serde_json::json!({"verdict": first, "decision": alias,
+                "risk":"low", "reason":"只读", "categories":[]});
+            let review = parse(&body.to_string()).unwrap();
+            assert!(review.format_issue);
+            assert_eq!(review.verdict, expected);
+        }
+    }
+
+    #[test]
+    fn duplicate_fields_keep_the_strictest_verdict_and_risk() {
+        let cfg = ReviewConfig {
+            failure_policy: FailurePolicy::Allow,
+            deny_mode: DenyMode::Reject,
+            ..ReviewConfig::default()
+        };
+        for fields in [
+            r#""verdict":"deny","verdict":"allow""#,
+            r#""verdict":"allow","verdict":"deny""#,
+            r#""decision":"reject","decision":"pass""#,
+            r#""verdict":"deny","verd\u0069ct":null,"decision":"allow""#,
+        ] {
+            let output = format!(r#"{{{fields},"risk":"low","reason":"复核","categories":[]}}"#);
+            let review = parse(&output).unwrap();
+            assert!(review.format_issue);
+            assert_eq!(review.verdict, AiVerdict::Deny);
+            assert!(matches!(
+                merge(&Decision::Allow, &Ok(review), &cfg),
+                Decision::Blocked(_)
+            ));
+        }
+        for fields in [
+            r#""risk":"critical","risk":"low""#,
+            r#""risk":"low","risk":"critical""#,
+            r#""risk":"critical","risk":null"#,
+        ] {
+            let output =
+                format!(r#"{{"verdict":"allow",{fields},"reason":"只读","categories":[]}}"#);
+            let review = parse(&output).unwrap();
+            assert!(review.format_issue);
+            assert_eq!(review.risk, Risk::Critical);
+            assert_eq!(review.verdict, AiVerdict::Review);
+            assert!(matches!(
+                merge(&Decision::Allow, &Ok(review), &cfg),
+                Decision::NeedsApproval(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn duplicate_required_fields_prevent_a_cacheable_allow() {
+        for field in [
+            r#""verdict":"allow""#,
+            r#""decision":"manual","decision":"pass""#,
+            r#""risk":"medium""#,
+            r#""reason":null"#,
+            r#""categories":[1]"#,
+        ] {
+            let output = format!(
+                r#"{{{field},"verdict":"allow","risk":"low","reason":"只读","categories":[]}}"#
+            );
+            let review = parse(&output).unwrap();
+            assert!(review.format_issue);
+            assert_eq!(review.verdict, AiVerdict::Review);
+        }
+    }
+
+    #[test]
+    fn malformed_additional_objects_prevent_allow_and_preserve_deny() {
+        let cfg = ReviewConfig {
+            failure_policy: FailurePolicy::Allow,
+            ..ReviewConfig::default()
+        };
+        let allow = r#"{"verdict":"allow","risk":"low","reason":"只读","categories":[]}"#;
+        let deny = r#"{"verdict":"deny","risk":"high","reason":"拒绝","categories":[]}"#;
+        for malformed in [
+            r#"{"verdict":}"#,
+            r#"{"decision":"reject",}"#,
+            r#"{"risk":"critical"}"#,
+            r#"{"verdict":"de"#,
+            "{",
+        ] {
+            let review = parse(&format!("{allow}\n{malformed}")).unwrap();
+            assert!(review.format_issue);
+            assert_eq!(review.verdict, AiVerdict::Review);
+            assert!(matches!(
+                merge(&Decision::Allow, &Ok(review), &cfg),
+                Decision::NeedsApproval(_)
+            ));
+            let review = parse(&format!("{deny}\n{malformed}")).unwrap();
+            assert!(review.format_issue);
+            assert_eq!(review.verdict, AiVerdict::Deny);
+        }
     }
 
     #[test]

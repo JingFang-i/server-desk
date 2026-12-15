@@ -4,6 +4,7 @@ import { NAlert, NButton, NCard, NEmpty, NIcon, NSpin, NTag, useMessage } from "
 import { CheckmarkCircleOutline, RefreshOutline, ServerOutline, TimerOutline } from "@vicons/ionicons5";
 
 import { api, type PendingApproval } from "../api";
+import ApprovalReason from "../components/ApprovalReason.vue";
 import ApprovalReviewNote from "../components/ApprovalReviewNote.vue";
 
 const emit = defineEmits<{ updated: []; openAudit: []; task: [id: string] }>();
@@ -37,14 +38,18 @@ watch([() => props.snapshot, () => props.focusRequest], async ([next, request]) 
     targetId.value = "";
     missingTarget.value = false;
   }
-  if (next === undefined) {
+  if (!next) {
+    // 队列失效时撤掉旧的命令、审批原因和操作按钮，恢复后再按原请求编号定位。
     items.value = [];
-    loading.value = true;
+    located = null;
+    targetId.value = "";
+    missingTarget.value = false;
+    loading.value = next === undefined;
+    loadError.value = next === null;
     return;
   }
   loading.value = false;
-  loadError.value = next === null;
-  if (!next) return;
+  loadError.value = false;
   const pendingIds = new Set(next.map(({ id }) => id));
   for (const id of handled) if (!pendingIds.has(id)) handled.delete(id);
   items.value = next.filter(({ id }) => !handled.has(id));
@@ -105,7 +110,7 @@ onUnmounted(() => window.clearInterval(timer));
 <template>
   <div ref="page" class="page approvals-page">
     <div class="toolbar approval-toolbar">
-      <h2>待处理请求 <span class="approval-total">{{ items.length }}</span></h2>
+      <h2>待处理请求 <span class="approval-total">{{ loadError ? "—" : items.length }}</span></h2>
       <n-button :loading="loading" @click="refresh">
         <template #icon><n-icon :component="RefreshOutline" /></template>
         刷新
@@ -113,7 +118,7 @@ onUnmounted(() => window.clearInterval(timer));
     </div>
     <n-button v-if="lastTask" secondary style="align-self:flex-start" @click="emit('task', lastTask)">查看刚处理的任务</n-button>
     <n-alert v-if="loadError" type="error" title="暂时无法刷新审批">
-      请重试。请求是否仍可处理以服务器返回的状态为准。
+      已隐藏旧请求。请刷新后再处理审批。
     </n-alert>
     <n-alert v-if="missingTarget" type="warning" class="missing-target" tabindex="-1">
       从鹈鹕查看的请求已过期或已处理，请在审计日志中核对结果。
@@ -142,6 +147,7 @@ onUnmounted(() => window.clearInterval(timer));
       </template>
       <div class="expiry-track" aria-hidden="true"><i :style="{ width: Math.min(100, secondsLeft(it.expiresAt) / 120 * 100) + '%' }"
         :class="{ urgent: secondsLeft(it.expiresAt) <= 20 }" /></div>
+      <ApprovalReason v-if="it.approvalReason" :reason="it.approvalReason" class="trigger" />
       <pre class="approval-command" tabindex="0" aria-label="请求内容">{{ it.command }}</pre>
       <p v-if="it.preview?.truncated" class="preview-note">预览已截断，请核对可见内容和目标后再决定。</p>
       <details v-if="it.preview?.targets.length" class="approval-preview">
@@ -152,7 +158,7 @@ onUnmounted(() => window.clearInterval(timer));
         <summary>查看文件变更预览</summary>
         <pre class="approval-command" tabindex="0" aria-label="文件变更">{{ it.preview.changes }}</pre>
       </details>
-      <ApprovalReviewNote v-if="it.aiNote" class="approval-review" :note="it.aiNote" />
+      <ApprovalReviewNote v-if="it.aiNote" class="approval-review" :note="it.aiNote" :approval-reason="it.approvalReason" />
       <n-alert v-if="errors.has(it.id)" type="error" class="approval-error">{{ errors.get(it.id) }}</n-alert>
       <template #footer>
         <div class="approval-actions">
@@ -183,6 +189,7 @@ onUnmounted(() => window.clearInterval(timer));
 .expiry-track { height: 3px; overflow: hidden; border-radius: 3px; background: var(--line); margin-bottom: 14px; }
 .expiry-track i { display: block; height: 100%; background: var(--warning); transition: width .3s ease; }
 .expiry-track .urgent { background: var(--danger); }
+.approval-item .trigger { margin-bottom: 10px; }
 .approval-command {
   margin: 0; padding: 12px 14px; border-radius: var(--radius-control); background: var(--canvas);
   border: 1px solid var(--line-soft); line-height: 1.65;

@@ -25,6 +25,7 @@ pub mod windows;
 
 #[derive(Clone, Copy)]
 pub enum Destination {
+    Health,
     Approvals,
     Settings,
     Tasks,
@@ -34,6 +35,7 @@ pub enum Destination {
 impl Destination {
     fn page(self) -> &'static str {
         match self {
+            Self::Health => "health",
             Self::Approvals => "approvals",
             Self::Settings => "settings",
             Self::Tasks => "tasks",
@@ -73,6 +75,19 @@ pub fn open(app: &AppHandle, dest: Destination) {
 const NOTIFICATION_TITLE: &str = "ServerDesk · AI 操作待审批";
 const FAILURE_TITLE: &str = "ServerDesk · 任务执行异常";
 const DISCONNECT_TITLE: &str = "ServerDesk · SSH 连接中断";
+const HEALTH_TITLE: &str = "ServerDesk · 值守动态";
+
+/// 每轮只投递一条静音汇总。始终不携带机器名、地址或具体指标。
+pub(crate) async fn health_changed(app: &AppHandle, changed: usize, recovered: usize) {
+    let state = app.state::<std::sync::Arc<crate::state::AppState>>();
+    if chime::quiet_now(&state.store).unwrap_or(true) || !state.vault.is_unlocked() {
+        return;
+    }
+    let body = format!("本轮有 {changed} 台需要关注，{recovered} 台已通过复核。打开工作台查看事件。");
+    if deliver(app, HEALTH_TITLE, &body, Destination::Health, None).await.is_err() {
+        eprintln!("值守动态通知投递失败");
+    }
+}
 
 #[cfg(any(target_os = "macos", windows))]
 fn clicked(title: &str) -> Option<Destination> {
@@ -81,6 +96,7 @@ fn clicked(title: &str) -> Option<Destination> {
         TEST_TITLE => Some(Destination::Settings),
         FAILURE_TITLE => Some(Destination::Tasks),
         DISCONNECT_TITLE => Some(Destination::Servers),
+        HEALTH_TITLE => Some(Destination::Health),
         _ => None,
     }
 }
@@ -758,6 +774,7 @@ mod macos {
                 (super::TEST_TITLE, "settings"),
                 (super::FAILURE_TITLE, "tasks"),
                 (super::DISCONNECT_TITLE, "servers"),
+                (super::HEALTH_TITLE, "health"),
             ] {
                 let content = notification_content(title, "测试").unwrap();
                 let sound: *mut AnyObject = unsafe { msg_send![&*content, sound] };

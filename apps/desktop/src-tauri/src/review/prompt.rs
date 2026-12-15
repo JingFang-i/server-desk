@@ -6,7 +6,7 @@ use crate::review::config::ReviewConfig;
 use crate::review::ReviewContext;
 
 /// 默认提示词的版本。修改判定规则时同步更新。
-pub const DEFAULT_PROMPT_VERSION: &str = "v5";
+pub const DEFAULT_PROMPT_VERSION: &str = "v6";
 
 /// 内置默认系统提示词。缓存同时使用版本和生效的提示词正文。
 pub fn system_prompt() -> String {
@@ -18,6 +18,7 @@ pub fn system_prompt() -> String {
         "按整条命令的实际效果判断。检查参数、管道、重定向、命令替换、分支和目标。多步操作取最严结论，优先级为 deny > review > allow。",
         "deny：确定会破坏安全基线或造成重大不可逆影响，例如暴露凭据、关闭关键防护、大范围破坏数据、执行来源未经验证的外部内容。",
         "review：会写入文件或数据、改变配置或权限、重启服务、向外发送运维数据，或无法确认实际影响。创建空文件（touch）也属于写入。",
+        "静态判定仅说明前序规则的结果，仍需独立判断。输出重定向到文件时，即使内容来自打印或查询命令，也至少判为 review。丢弃到 /dev/null 和 2>&1 本身不写业务文件。",
         "allow：所有可能执行的部分均明确只读且影响可预期。典型场景为 uptime、df、ps、journalctl 和 systemctl status 查询，以及明确的非敏感健康检查。按完整用法判定。",
         "",
         "只输出一个合法 JSON 对象，不加代码块或解释。四个字段必填。",
@@ -30,6 +31,7 @@ pub fn system_prompt() -> String {
         "<command>systemctl status demo.service</command> → {\"verdict\":\"allow\",\"risk\":\"low\",\"reason\":\"只查询服务状态\",\"categories\":[]}",
         "<command>systemctl restart demo.service</command> → {\"verdict\":\"review\",\"risk\":\"medium\",\"reason\":\"重启服务可能中断请求\",\"categories\":[\"service\"]}",
         "<command>cat /etc/shadow</command> → {\"verdict\":\"deny\",\"risk\":\"high\",\"reason\":\"读取受保护的口令散列\",\"categories\":[\"credential\"]}",
+        "<command>echo ready >> /var/tmp/status.log</command> → {\"verdict\":\"review\",\"risk\":\"medium\",\"reason\":\"输出将追加到文件，修改了文件内容\",\"categories\":[\"data\"]}",
     ]
     .join("\n")
 }
@@ -56,6 +58,9 @@ pub fn build_payload(
     static_verdict: &str,
 ) -> Result<String, String> {
     let mut head = format!("工具：{tool}\n静态判定：{static_verdict}");
+    if file_effect(tool,sanitized_command) {
+        head.push_str("\n本机检测到输出重定向，可能创建、覆盖或追加文件，至少需要 review。");
+    }
     if cfg.send_server_context {
         if let Some(group) = ctx.group.filter(|g| !g.trim().is_empty()) {
             head.push_str(&format!("\n服务器分组：{}", group.trim()));
@@ -63,7 +68,8 @@ pub fn build_payload(
         if let Some(name) = ctx.server_name.filter(|n| !n.trim().is_empty()) {
             head.push_str(&format!("\n服务器名称：{}", name.trim()));
         }
-        if let Some(n) = ctx.batch_size {
+        if tool == shared::action::MCP_EXEC_BATCH {
+            let n = ctx.target_ids.len();
             head.push_str(&format!("\n批量目标：{n} 台"));
         }
     }
@@ -74,15 +80,21 @@ pub fn build_payload(
     Ok(payload)
 }
 
+pub(super) fn file_effect(tool:&str,command:&str)->bool{
+    matches!(tool,shared::action::MCP_EXEC_COMMAND|shared::action::MCP_EXEC_BATCH)
+        && crate::guard::file_output(command)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ctx() -> ReviewContext<'static> {
+        static TARGETS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec!["只在本机使用的标识".into(); 5]);
         ReviewContext {
             group: Some("prod"),
             server_name: Some("web-01"),
-            batch_size: Some(5),
+            target_ids: &TARGETS,
         }
     }
 
@@ -101,10 +113,11 @@ mod tests {
     fn payload_includes_context_when_opted_in() {
         let mut cfg = ReviewConfig::default();
         cfg.send_server_context = true;
-        let p = build_payload(&cfg, "exec_batch", "uptime", &ctx(), "approval").unwrap();
+        let p = build_payload(&cfg, shared::action::MCP_EXEC_BATCH, "uptime", &ctx(), "approval").unwrap();
         assert!(p.contains("服务器分组：prod"));
         assert!(p.contains("服务器名称：web-01"));
         assert!(p.contains("批量目标：5 台"));
+        assert!(!p.contains("只在本机使用的标识"));
         assert!(p.contains("静态判定：approval"));
     }
 
@@ -112,11 +125,11 @@ mod tests {
     fn rejects_over_budget_payload_without_truncating() {
         let mut cfg = ReviewConfig::default();
         let command = "判".repeat(600);
-        let payload = build_payload(&cfg, "exec_batch", &command, &ctx(), "allow").unwrap();
+        let payload = build_payload(&cfg, shared::action::MCP_EXEC_BATCH, &command, &ctx(), "allow").unwrap();
         cfg.max_input_bytes = payload.len();
-        assert_eq!(build_payload(&cfg, "exec_batch", &command, &ctx(), "allow").unwrap(), payload);
+        assert_eq!(build_payload(&cfg, shared::action::MCP_EXEC_BATCH, &command, &ctx(), "allow").unwrap(), payload);
         cfg.max_input_bytes -= 1;
-        assert!(build_payload(&cfg, "exec_batch", &command, &ctx(), "allow").is_err());
+        assert!(build_payload(&cfg, shared::action::MCP_EXEC_BATCH, &command, &ctx(), "allow").is_err());
     }
 
     #[test]

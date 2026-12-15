@@ -1,5 +1,7 @@
 # R8 — AI 智能审查（AI Reviewer）设计方案与开发计划
 
+> 本文保留 R8 的历史设计和验收结果。当前默认预算、错误码、重试和熔断规则见 [R21 审查验收](r21-acceptance.md)。
+
 > 状态：已确认并交付完成（R8.1–R8.6）· 67+1 单测、vue 导入检查、vue-tsc/vite 构建全绿 ·
 > 真机验收步骤见 [r8-acceptance.md](r8-acceptance.md)（8 个场景待人工执行）
 >

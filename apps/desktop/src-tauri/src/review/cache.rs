@@ -126,10 +126,7 @@ mod tests {
             reason: "r".into(),
             categories: Vec::new(),
             cached: false,
-            latency_ms: 0,
             model: "m".into(),
-            tokens_in: 0,
-            tokens_out: 0,
         }
     }
 

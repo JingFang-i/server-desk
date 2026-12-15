@@ -1,138 +1,190 @@
-# ServerDesk — Local Server Management with AI-Safe Operations
+<img src="apps/desktop/src-tauri/icons/128x128.png" width="80" height="80" align="right" alt="ServerDesk app icon">
 
-[简体中文](README.md) | **English**
+# ServerDesk
 
-A local desktop application that runs on your personal computer: centrally manage server
-assets (credentials / SSH keys), keep stable SSH connections, and expose **restricted**
-ops capabilities to AI Agents via the standard **MCP protocol** — AI can handle day-to-day
-operations, but it can never see credentials or run dangerous commands.
+[简体中文](README.md) · **English** · [Download](https://github.com/JingFang-i/server-desk/releases) · [Quick start](#quick-start) · [Connect an MCP client](#connect-an-mcp-client) · [Local development](#local-development)
 
-`macOS 14+ (Apple Silicon)` · `Windows 10/11 (amd64)` · `Debian 12 / Ubuntu 22.04+ (amd64)` · `Tauri 2 (Rust)` · `Vue 3 / TypeScript` · `SQLite` · `AES-256-GCM`
+ServerDesk manages servers from your desktop. Check a group of Linux hosts yourself or let an AI client use the Model Context Protocol (MCP) to collect evidence, investigate incidents, and propose a recovery plan. ServerDesk keeps SSH credentials on your computer, enforces your access rules, and records approvals and outcomes.
 
----
+> **Which hosts are running out of disk space? Did the last fix work?**
+>
+> Start in the Operations Center to find affected hosts. Open the AI Workbench to compare root filesystem usage and inode counts. After the change, check against the original sample to see which metrics recovered, which are still abnormal, and which need more evidence.
 
-## ✨ Key Features
+This guide covers the **0.3.0 source tree**. Desktop targets include macOS 14+ on Apple Silicon, Windows 10/11 on x64, and Linux on x64 (Debian 12 and Ubuntu 22.04+). Check the version and architecture on the release page before downloading.
 
-- 🗂️ **Server asset management** — hosts / ports / passwords / SSH keys in one place, one-click TCP reachability test
-- 🔐 **Master-password vault** — Argon2-derived keys + OS Keychain + auto-lock; credentials encrypted at rest with AES-256-GCM, never stored in plaintext
-- 🔌 **Stable SSH connections** — keep-alive, automatic reconnect, remote command execution
-- 🤖 **AI safety pipeline** — leak protection / black & white lists / approval for dangerous commands / full audit / output redaction, seven layers of defense; optional **AI review** (LLM-based semantic verdict that can only tighten decisions, works fully offline with local Ollama)
-- 🔔 **Approval alerts** — system notification + chime + sidebar badge when a dangerous command needs human approval; auto-rejected after 120s
-- 📦 **Encrypted backups** — manual export & restore (merge / overwrite) + scheduled automatic backups (keep N copies)
-- 🖥️ **Multi-platform** — native builds for macOS / Windows / Linux (Linux ships .deb / .rpm / AppImage)
+## Quick start
 
-## 🏗️ Architecture
+Start with one test host. **Health checks and local investigations work without a model or an external AI client.** Chinese labels below match the desktop interface.
 
+1. **Add a test host.** Set a vault master password on first launch. Go to Servers → Add server (服务器 → 新增服务器). Enter the name, address, port, and username. Select password or SSH key authentication and save. The form enables Allow AI (允许 AI) by default. Keep it on only for hosts you authorize.
+2. **Verify SSH.** Select the saved host and click SSH 测试. ServerDesk records the host key fingerprint on the first connection to a saved host and rejects later mismatches. The connection test in the new server form checks the handshake and authentication without saving a fingerprint.
+3. **Review permissions.** For a first run, enable Read-only mode (只读模式) under Settings → Advanced AI policy (设置 → AI 高级策略) and select 保存高级策略 to save. Check each host's permission and confirm that 允许 AI 通过 MCP 操作服务器 is enabled under 设置 → MCP 接入. Desktop health checks and investigations also require both permissions.
+4. **Run a health check.** In the Operations Center (运维中心), filter the host list and click 一键巡检. The first sample establishes a baseline for load per core, memory, root disk usage, root inode usage, swap, and failed services. Subsequent checks show what changed.
+5. **Investigate and verify.** Open AI Workbench → Investigate (AI 工作台 → 智能排查), select hosts, enter a goal, and confirm the scope before clicking 开始排查. After addressing the issue, return to the Operations Center and select 单机复查 to check the host again. Missing data or a failed connection leaves the result unconfirmed.
+
+Hosts in strict groups are excluded from health checks, workbench investigations, and scheduled monitoring. Use `server_status` to request human approval for each host individually.
+
+## From detection to recovery
+
+| Goal | Where to look | What you get |
+| --- | --- | --- |
+| Prioritize hosts | Operations Center | Six metrics, sample times, and changes by severity. A single MCP health check accepts up to 20 hosts. The desktop app can split a larger selection into batches. |
+| Investigate a cause | AI Workbench → Investigate | Up to 8 hosts and 4 extra read-only checks per host. Reports distinguish observations, correlations, and hypotheses that still need testing. |
+| Identify recurring issues | Incident Center (事件中心) | Ongoing alerts are grouped with related observations, past fixes, and capacity warnings. Acknowledging an incident keeps it open until recovery is verified. |
+| Assess the impact | Application topology (应用拓扑) | Register applications, systemd units, TCP ports, and upstream dependencies to see which downstream services may be affected. |
+| Trace an operation | Tasks, audit log, and change history (任务中心、审计日志、变更记录) | Follow a request ID through approvals, per-host results, and file backups. Recovery history (修复记录) shows service starts and conditional rollbacks. |
+
+### Describe the goal in one sentence
+
+The workbench matches host, group, application, and service names locally. Substitute your registered names in these examples or select the hosts yourself.
+
+- **“Check disk usage in staging”** selects the staging group and storage checks. Confirm the selection before collecting data.
+- **“Show incidents today”** filters local records without opening a new SSH connection.
+- **“Show topology for Orders”** opens the dependency map for the registered Orders application.
+- **“Verify web-01”** rechecks the host metrics and registered services.
+
+To hand off a report without host identifiers, copy the summary (交接摘要). To continue with an external AI client, use 复制排查任务 in the Operations Center. This copies the asset ID, sample time, metrics, and baseline ID when available.
+
+### Schedule read-only monitoring
+
+Under 运维中心 → 值守设置, choose up to 20 hosts and an interval of 5, 15, 30, or 60 minutes. Basic monitoring groups changes into notifications without calling a model. Enable enhanced monitoring (增强值守) in the workbench to check registered services and collect more evidence when an issue changes. Background model requests require separate consent.
+
+Monitoring is off by default. It runs while the app is open, the vault is unlocked, and access is authorized. Recent valid samples help estimate whether root disk or inode usage could reach 95% within 24 hours. Use this forecast to schedule a follow-up check.
+
+### Request recovery for a stopped service
+
+Enable 允许为本业务单元申请启动与条件回退 only for a service you intend to start. Recovery requires a registered, stopped, standalone systemd service whose main process listens directly on the verification port. Read-only mode blocks starts.
+
+1. Select the service in Application topology and click 修复预演. ServerDesk checks the unit, port, dependencies, and access rules. A successful preview produces a single-use plan valid for **5 minutes**.
+2. Click 提交人工审批 and review the start and rollback conditions in the Approval Center (审批中心). Every attempt requires human approval. An unanswered request is rejected after **120 seconds**. ServerDesk checks the conditions again after approval.
+3. Two consecutive checks must confirm that the same main process owns the listening port. If the same instance consistently fails to listen and all conditions still hold, ServerDesk performs the authorized stop and verifies the result. A changed identity, lost connection, or uncertain outcome requires manual review.
+
+> **Rollback only restores the stopped process state.** It cannot undo application writes, sent messages, or other side effects. Once the port check passes, verify business requests and data integrity as appropriate.
+
+## Connect an MCP client
+
+Keep ServerDesk running and the vault unlocked. Under Settings → MCP access (设置 → MCP 接入), click 复制配置 to copy the client configuration. If your client accepts `mcpServers`, merge the JSON into its configuration. For other clients, select standard input and output (stdio), use the generated `command` as the executable, and leave the arguments empty.
+
+For example, if you installed ServerDesk in Applications on macOS, add the following to `~/.codex/config.toml` for Codex. Update the existing entry if you already have one. For other installation locations, use the executable path shown by ServerDesk.
+
+```toml
+[mcp_servers.serverdesk]
+command = "/Applications/ServerDesk.app/Contents/MacOS/serverdesk-mcp"
+args = []
 ```
-┌─────────────────────────────┐        stdio (MCP)        ┌──────────────────┐
-│  ServerDesk desktop app      │◄────────────────────────►│  AI Agent         │
-│  Vue3 frontend + Rust core   │    16 restricted tools    │  (Claude/DSH/…)  │
-│  ┌───────────────────────┐  │                           └──────────────────┘
-│  │ Vault (crypto/keychain)│  │
-│  │ Asset store (SQLite)   │  │
-│  │ Safety pipeline guard  │──┼──► black/white list → AI review (optional) → approval → audit → redaction
-│  │ SSH / SFTP channel     │  │
-│  └───────────────────────┘  │
-└─────────────┬───────────────┘
-              │ SSH
-   ┌──────────▼──────────┐   ┌──────────────┐
-   │  Server A (root@host)│   │  Server B / C │
-   └─────────────────────┘   └──────────────┘
+
+Keep SSH passwords, private keys, the vault password, and local connection tokens out of the client configuration. **Connect only clients you trust.** `list_servers` lists the name, address, port, username, group, tags, and AI permission of every registered host. Turning off Allow AI blocks remote operations on that host. Its inventory details remain visible.
+
+### Verify the connection
+
+1. Reconnect the ServerDesk MCP server in your client. In 0.3.0, `tools/list` should return **23 tools**, including `inspect_health` and `investigate`. Tool discovery does not contact your hosts.
+2. Ask the client to call `inspect_health` with `{"mode":"inbox"}`. This reads local records and checks that the client can reach the unlocked desktop app. An empty list may simply mean no samples have been collected.
+3. For fresh measurements, specify a host or group. Try a request like this in your AI client.
+
+> Run a read-only health check on the staging group. List hosts with warnings or missing data. Investigate disk warnings and separate confirmed facts from possible causes. Recommend the next check without making any changes.
+
+If you still see only 17 tools after upgrading, let active tasks finish. Check the executable path and reconnect ServerDesk MCP. Restart the client if it has no reconnect option.
+
+### Tool reference
+
+| Purpose | Tools | Behavior |
+| --- | --- | --- |
+| Inventory | `list_servers` | Return asset IDs, host details, and permissions. Login passwords and private keys stay in ServerDesk. |
+| Health | `inspect_health` | Read local history by default. Use `check` for a group or list of IDs. Pass `baseline_id` to compare one host with an earlier sample. |
+| Investigation | `investigate` | Follow up on evidence with fixed read-only checks. Use `full` for load, memory, root storage, and services, or `verify` for a follow-up. This tool makes no additional model calls. |
+| Incidents | `list_incidents` | Read local incidents, recurrences, correlations across hosts, capacity warnings, and confirmed lessons. |
+| Topology | `service_topology` | Read registered service IDs, recent results, and dependencies visible within the selected scope. |
+| Preview | `plan_recovery` | Check start conditions and return blockers or a single-use plan. |
+| Recovery | `apply_recovery` | Submit a plan for human approval and track the start, verification, and conditional rollback. |
+| Host status | `server_status` | Inspect uptime, CPU count, load, memory, and disk usage. |
+| Files | `list_files`, `read_file` | List directories and read permitted files. |
+| Logs | `tail_log`, `log_search` | Read recent lines or search logs. |
+| Services | `list_services`, `port_check` | Inspect systemd services or check a port. |
+| Commands | `exec_command`, `exec_batch` | Run a command on one or more hosts under the configured approval rules. Results are recorded per host. |
+| Transfers | `upload_file`, `download_file` | Uploads require approval. Downloads go to a managed local directory. |
+| Writes | `append_file`, `write_file` | Append text, create a file, or replace one with human approval. |
+| File recovery | `list_file_backups`, `restore_file` | List pre-write backups and request approval to restore a specific copy. |
+| Receipts | `get_call_status` | Look up the outcome using the original `request_id`. |
+
+**Check the receipt after a disconnect.** You can generate a UUID before a call and pass it as `request_id`. Reusing the ID within seven days returns the existing status. If the result is `unknown` or `not_found`, check the audit log and remote state before retrying. For a fresh measurement, use a new request ID. To compare a single host with an earlier baseline, pass the earlier sample's `latest.id` as `baseline_id`.
+
+## Permissions, review, and data sharing
+
+```mermaid
+flowchart TD
+    client["AI client"] -->|"MCP · stdio"| sidecar["serverdesk-mcp"]
+    sidecar -->|"Local IPC"| guard["Desktop access and policy checks"]
+    ui["Operations Center and AI Workbench"] --> guard
+    guard -.->|"Optional review"| review["Configured model provider"]
+    guard -->|"Confirmation required"| approval["Human approval"]
+    guard -->|"Allowed"| ssh["SSH / SFTP"]
+    approval -->|"Approved and rechecked"| ssh
+    ssh --> host["Authorized servers"]
 ```
 
-## 🤖 AI Operations (16 MCP tools)
+- **Local policy.** Global and per-host permissions, read-only mode, command rules, and rate limits determine which actions can run. Blocked commands never reach the reviewer. A model cannot waive a human approval requirement.
+- **Health analysis and ranking.** The AI analysis (AI 研判) and ranking (AI 排序) options send predefined questions, candidate choices, and numeric measurements to your configured model. Host names, addresses, the goal you typed, and raw server output stay out of those requests. The model can choose from predefined options only. Its response cannot supply commands to execute.
+- **Command review.** Optional AI review supports OpenAI-compatible endpoints, Anthropic Messages, and local Ollama. The provider receives the prompt, tool name, static decision, and redacted command. Server context is disabled by default. An external AI client receives the results of the tools it calls.
+- **File protection.** Before an AI write, upload, or restore replaces an existing file, ServerDesk saves and verifies an encrypted copy. It stops if the original exceeds 1 MiB or a complete backup cannot be verified. Appends and new files have no pre-write backup. Text responses are redacted. Downloaded files retain their original bytes.
 
-| Category | Tool | Description |
-|----------|------|-------------|
-| Assets | `list_servers` | List registered servers (never returns passwords or keys) |
-| Observe | `server_status` | uptime / CPU / memory / disk / load |
-| Observe | `list_files` / `read_file` | Directory listing, file reading (sensitive-path protection, auto redaction) |
-| Observe | `tail_log` / `log_search` | Log tailing / log search |
-| Observe | `list_services` / `port_check` | systemd service status, port listening check |
-| Execute | `exec_command` | Run on one server (safety pipeline verdict; dangerous commands require human approval) |
-| Execute | `exec_batch` | Batch execution across servers (one approval, concurrency 5, per-host audit) |
-| Files | `upload_file` / `download_file` | Upload / download (size and path restricted) |
-| Files | `append_file` / `write_file` | Append / overwrite write (auto backup before write, human approval required) |
-| Rollback | `list_file_backups` / `restore_file` | List pre-write backups / one-click rollback |
+### Why am I still asked to approve a command?
 
-Every tool goes through the seven-layer pipeline in `guard.rs`:
-credential-leak protection → blacklist → whitelist → human approval →
-execution audit → output redaction → rate limiting.
+In the Approval Center, check the reason for the request separately from the AI recommendation. With review enabled, `credential_input` means the command may contain credentials. ServerDesk keeps it local and asks for human review. Older records with `call_failed` indicate a failed model request. Settings → AI review (设置 → AI 智能审查) shows recent review times and failure reasons for up to 100 reviews, including authentication errors, rate limits, timeouts, and response format issues.
 
-An optional **AI review** layer (the `review/` module) re-checks AI-issued commands
-with an LLM you configure (allow / send to human approval / recommend reject).
-Its verdict can only tighten the decision, never loosen it. Works fully offline
-with a local Ollama endpoint; command text is sanitized before leaving the app,
-and every verdict is logged. See [docs/r8-ai-review-design.md](docs/r8-ai-review-design.md).
+By default, a review failure triggers human approval. After changing the model settings, use 打开调试面板 → 配置验证 to test the draft with the fixed sample `uptime`. Save after validation. The test contacts the configured model without connecting to a managed host or executing a command. See [review troubleshooting](docs/r21-acceptance.md) and [approval reasons](docs/r22-acceptance.md).
 
-## 🚀 Quick Start (development mode)
+## Desktop features and migration
+
+- **Pelican.** Check pending approvals, transfer progress, and SSH interruptions in the macOS menu bar or system tray. On Linux desktops without a tray, click the pelican beside the main search button. Settings → Pelican display (设置 → 鹈鹕显示) also offers a transparent click-through pet and a classic floating window with opacity, always-on-top, and idle collapse controls.
+- **Alerts and sounds.** Choose separate sounds for approvals, failed operations, and SSH interruptions, or import MP3 and WAV files. The latter two alert categories are off by default. Pending approvals repeat about every 30 seconds, including during quiet hours.
+- **Manual transfers.** SFTP transfers support progress reporting and cancellation. Replacing a file on upload requires OpenSSH atomic rename support on the server.
+- **Vault and migration.** ServerDesk derives a key from your master password with Argon2 and encrypts stored credentials with AES-256-GCM. It supports the system keychain, automatic locking, and scheduled backups. Before moving to another computer, export a v2 backup manually in 备份恢复. Use the backup passphrase to merge or replace assets in a new vault. Legacy v1 and automatic backups still require the original vault.
+- **Backup scope.** Portable asset backups exclude service registrations, monitoring settings, and workbench history. If you used the experimental Secret Indirection feature, read the [retirement and migration guide](docs/r9-secret-ref-design.md).
+
+## Local development
+
+The desktop app uses Tauri 2, Vue 3, TypeScript, and SQLite. The repository has one Rust workspace. Install stable Rust, Node.js 20, pnpm 10, and your platform's Tauri build dependencies. See the [release workflow](.github/workflows/release.yml) for Linux packages. Start each command block at the repository root.
+
+**Start the desktop app in development mode**
 
 ```bash
 cd apps/desktop
-pnpm install
+pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-Production build:
+**Run checks and tests** after installing frontend dependencies. The import check requires Python 3.
+
+```bash
+cargo build --locked -p serverdesk-mcp
+node apps/desktop/scripts/stage-sidecar.mjs --debug
+cargo check --locked --workspace
+cargo test --locked --workspace
+python3 apps/desktop/scripts/check_vue_imports.py
+cd apps/desktop
+pnpm build
+```
+
+**Build a local bundle for testing** with updater artifacts disabled.
 
 ```bash
 cd apps/desktop
-pnpm tauri build     # installers output to apps/desktop/src-tauri/target/release/bundle/
+pnpm tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
 ```
 
-Rust-side check (workspace root):
+Both `pnpm tauri dev` and `pnpm tauri build` compile and stage the matching MCP executable. Native builds default to `target/release/bundle/` in the repository root. For distribution, configure signing and updater artifacts and use the default `pnpm tauri build`. See [releasing ServerDesk](docs/release.md) and [macOS signing](docs/macos-signing-setup.md).
 
-```bash
-cargo check
-```
+| Directory | Contents |
+| --- | --- |
+| [apps/desktop/src](apps/desktop/src/) | Vue views, components, state, and desktop API |
+| [apps/desktop/src-tauri/src](apps/desktop/src-tauri/src/) | Vault, SSH, access rules, AI review, health checks, and workbench |
+| [apps/mcp-sidecar](apps/mcp-sidecar/) | MCP stdio server and tool definitions |
+| [crates/shared](crates/shared/) | Shared data types, tool names, and request deadlines |
 
-## 📁 Project Layout
+## Further reading
 
-```
-crates/shared/            # Cross-process shared types (asset model, MCP tool contract)
-apps/desktop/             # Tauri main app
-  ├─ src/                 # Vue3 frontend (api / stores / views)
-  ├─ src-tauri/src/       # Rust core: store / crypto / vault / guard /
-  │                       #   approvals / ssh / observe / ops / backup / commands
-  └─ scripts/             # check_vue_imports.py
-apps/mcp-sidecar/         # stdio MCP server (AI tool entry point)
-docs/                     # Design & acceptance docs (plan.md, m1~m5, r1-r6, release.md)
-.github/workflows/        # release.yml (release CI)
-```
+The project guides below are in Chinese.
 
-## 🗺️ Milestones
-
-| Milestone | Scope | Status |
-|-----------|-------|--------|
-| **M1** | Asset CRUD + connection test | ✅ |
-| **M2** | Master-password vault + SSH connect / keep-alive / reconnect / exec | ✅ |
-| **M3** | AI safety pipeline + MCP tools (list_servers / exec_command / server_status) | ✅ |
-| **M4** | Encrypted backup export / restore + scheduled automatic backups | ✅ |
-| **M5** | Dual-platform packaging + acceptance | ✅ |
-| **R1** | Observation set: list_files / tail_log / log_search / list_services / port_check | ✅ |
-| **R2** | File ops: upload / download / append + write_file auto backup + restore_file | ✅ |
-| **R3** | exec_batch multi-server batch execution | ✅ |
-| **R4** | Governance: black/white-list modes, read-only mode, AI rate limiting, strict group approval | ✅ |
-| **R5** | AI session view + change-log rollback page | ✅ |
-
-## 🛡️ Security Baseline
-
-- Credentials encrypted at rest with **AES-256-GCM**; no plaintext in the database (upgraded to master-password vault + OS Keychain since M2)
-- Logs and tool output are **uniformly redacted**; credentials must never appear in AI results
-- Dangerous commands go through **blacklist + human approval flow** (auto-reject after 120s timeout) with full audit logging
-- Per-server "allow AI" switch; read-only mode and AI rate limiting supported
-- Automatic backup before every AI file write, with one-click rollback (R2/R5)
-
-## 📚 Documentation
-
-- If you used the experimental Secret Indirection feature, check the original SSH host for credential files before re-enabling AI access. See the [migration notes (Chinese)](docs/r9-secret-ref-design.md).
-- Full design: [docs/plan.md](docs/plan.md) (Chinese)
-- Milestone acceptance: [docs/m1-acceptance.md](docs/m1-acceptance.md) ~ [docs/m4-acceptance.md](docs/m4-acceptance.md), [docs/acceptance-final.md](docs/acceptance-final.md)
-- AI extension acceptance: [docs/r1-r5-acceptance.md](docs/r1-r5-acceptance.md)
-- Approval alerts & audit server names: [docs/r6-acceptance.md](docs/r6-acceptance.md)
-- Release notes: [docs/release.md](docs/release.md)
-- AI agent guide: [AGENTS.md](AGENTS.md)
-
----
-
-ServerDesk · Let AI manage your servers, safely.
+- [Health checks and baseline comparisons](docs/r23-acceptance.md) · [Workbench, incidents, dependencies, and recovery](docs/r24-r28-acceptance.md)
+- [Tasks and backups](docs/r17-acceptance.md) · [Pelican display modes](docs/r18-acceptance.md) · [Approvals and notifications](docs/r20-acceptance.md)
+- [Project design](docs/plan.md) · [Core feature checks](docs/acceptance-final.md) · [Early MCP tools](docs/r1-r5-acceptance.md) · [Contributor guide](AGENTS.md)

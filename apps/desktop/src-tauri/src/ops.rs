@@ -2,7 +2,7 @@
 //! AI 路径叠加：allow_ai 检查 → 泄露防护 → 黑名单拦截 → 人工审批 → 输出脱敏。
 //! 所有路径写审计（detail 脱敏）。
 
-use crate::approvals::ApprovalPreview;
+use crate::approvals::{reason_label, ApprovalContext, ApprovalPreview};
 use crate::tool_error::{ToolError, ToolResult};
 use crate::guard::{Decision, Guard};
 use crate::review::display_text;
@@ -33,7 +33,7 @@ impl std::ops::Deref for LoadedServer {
     }
 }
 
-fn asset_revision(row: &ServerRow) -> String {
+pub(crate) fn asset_revision(row: &ServerRow) -> String {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     let fields = (
@@ -62,8 +62,12 @@ pub fn load_server_config(state: &AppState, id_or_name: &str) -> ToolResult<Load
             .find_by_name(id_or_name)?
             .ok_or_else(|| format!("找不到服务器「{id_or_name}」"))?,
     };
+    decode_server(row, &dek)
+}
+
+fn decode_server(row: ServerRow, dek: &[u8; 32]) -> ToolResult<LoadedServer> {
     let revision = asset_revision(&row);
-    let plain = zeroize::Zeroizing::new(crate::crypto::decrypt(&dek, &row.secret_blob)?);
+    let plain = zeroize::Zeroizing::new(crate::crypto::decrypt(dek, &row.secret_blob)?);
     let auth: AuthMethod = serde_json::from_slice(&plain).map_err(|_| "凭据数据损坏")?;
     Ok(LoadedServer {
         id: row.id,
@@ -84,6 +88,30 @@ pub fn load_server_config(state: &AppState, id_or_name: &str) -> ToolResult<Load
 
 pub fn conn_params(cfg: &LoadedServer) -> ConnParams {
     cfg.params.clone()
+}
+
+/// 巡检不按名称回退，凭据只从选定的资产快照解密。后台轮询不刷新空闲锁倒计时。
+pub(crate) fn health_params(
+    state: &AppState,
+    row: ServerRow,
+    watch_ticket: Option<String>,
+) -> ToolResult<ConnParams> {
+    let dek = state.vault.dek_for_display().map_err(|_| ToolError::rejected("保险库已锁定"))?;
+    let cfg = decode_server(row, &dek)?;
+    let params = guarded_params(state, &cfg, move |guard, store, id| {
+        if crate::workbench::cancelled() {
+            return Err(ToolError::rejected("工作台任务已取消"));
+        }
+        guard.check_health(store, id).map_err(ToolError::rejected)?;
+        if let Some(ticket) = &watch_ticket {
+            if !store.watch_active(id, ticket)? {
+                return Err(ToolError::rejected("值守设置已变更"));
+            }
+        }
+        Ok(())
+    });
+    params.check_access()?;
+    Ok(params)
 }
 
 /// 绑定资产快照。回调由 SSH/SFTP 在建连及真正发送请求前调用，覆盖队列和握手等待。
@@ -225,6 +253,21 @@ fn resolve_audit_server(
     }
 }
 
+/// 密钥不可读或旋转时动态文本会全部隐藏。审批请求和拒绝回执复用同一动作，
+/// 此时只从固定分类重建原因或终态，避免把拒绝又统计成一次申请。
+fn audit_outcome(action: &str, original: &str, sanitized: String) -> String {
+    // 命中已知密钥或普通脱敏规则时一律保留其替换结果，不能恢复碰巧同名的标签。
+    if action != shared::action::MCP_APPROVAL_REQUESTED || sanitized != crate::review::HIDDEN {
+        return sanitized;
+    }
+    match original {
+        "rejected" => "rejected".into(),
+        "not_dispatched" => "not_dispatched".into(),
+        _ if original.starts_with("batch:") => format!("batch:{}", reason_label(original, None)),
+        _ => reason_label(original, None),
+    }
+}
+
 fn write_audit(
     state: &AppState,
     source: &str,
@@ -240,7 +283,8 @@ fn write_audit(
         String::new()
     };
     let sanitized = display_text(state, detail);
-    let outcome = truncate(&display_text(state, outcome), AUDIT_DETAIL_MAX);
+    let safe_outcome = audit_outcome(action, outcome, display_text(state, outcome));
+    let outcome = truncate(&safe_outcome, AUDIT_DETAIL_MAX);
     let (resolved_id, resolved_name) = resolve_audit_server(&state.store, server_id, server_name);
     let detail = truncate(&sanitized, AUDIT_DETAIL_MAX);
     if state.store.insert_audit(
@@ -273,6 +317,7 @@ fn register_approval(
     server_id: &str,
     server_name: &str,
     summary: &str,
+    reason: &str,
     ai_note: Option<&crate::approvals::ApprovalReview>,
     mut preview: ApprovalPreview,
 ) -> (String, tokio::sync::oneshot::Receiver<bool>) {
@@ -292,7 +337,7 @@ fn register_approval(
         server_id,
         &safe_name,
         &truncate(&safe_command, APPROVAL_DETAIL_MAX),
-        ai_note,
+        Some(ApprovalContext { reason, ai_note }),
         tx,
         preview,
     );
@@ -309,7 +354,7 @@ fn start_static_approval(
     state: &Arc<AppState>,
     tool: &'static str,
     command: &str,
-    decision: Decision,
+    reason: &str,
     ctx: &crate::review::ReviewContext<'_>,
     server_id: Option<&str>,
     approval_label: &str,
@@ -321,19 +366,22 @@ fn start_static_approval(
         reason: "模型意见就绪后会更新，当前可按静态规则处理审批".into(),
         cached: false,
     });
-    let (id, rx) = register_approval(state, server_id.unwrap_or_default(), approval_label, command, waiting.as_ref(), preview.clone());
+    let (id, rx) = register_approval(
+        state, server_id.unwrap_or_default(), approval_label, command, reason, waiting.as_ref(), preview.clone(),
+    );
     if waiting.is_some() {
+        let decision = Decision::NeedsApproval(reason.to_string());
         let state = Arc::clone(state);
         let command = command.to_string();
         let server_id = server_id.map(str::to_string);
         let group = ctx.group.map(str::to_string);
         let server_name = ctx.server_name.map(str::to_string);
-        let batch_size = ctx.batch_size;
+        let target_ids = ctx.target_ids.to_vec();
         tauri::async_runtime::spawn(crate::ipc::with_call(crate::ipc::current_call(), with_session(current_session(), async move {
             let outcome = crate::review::review_and_merge(
                 &state, tool, &command, decision,
                 &crate::review::ReviewContext {
-                    group: group.as_deref(), server_name: server_name.as_deref(), batch_size,
+                    group: group.as_deref(), server_name: server_name.as_deref(), target_ids: &target_ids,
                 },
                 server_id.as_deref(),
             ).await;
@@ -365,12 +413,14 @@ async fn review_command(
             ai_note: None,
         }, None);
     }
-    if matches!(decision, Decision::NeedsApproval(_)) {
+    if let Decision::NeedsApproval(reason) = &decision {
+        // 入队和审计只记录固定类别或内置规则名，不复制自定义规则文本。
+        let reason = reason_label(reason, None);
         let rx = start_static_approval(
             state,
             tool,
             command,
-            decision.clone(),
+            &reason,
             ctx,
             server_id,
             approval_label,
@@ -378,7 +428,7 @@ async fn review_command(
         );
         return (
             crate::review::ReviewOutcome {
-                decision,
+                decision: Decision::NeedsApproval(reason),
                 ai_note: None,
             },
             Some(rx),
@@ -416,13 +466,10 @@ pub(crate) async fn run_template(
     let path_decision = file
         .map(|target| file_policy(&state.guard, target, false))
         .unwrap_or(Decision::Allow);
-    enforce(path_decision.clone(), true)?;
-    let approved = matches!(path_decision, Decision::NeedsApproval(_))
-        || state
-            .guard
-            .server_requires_approval(&state.store, &cfg.id)?;
-    if approved {
-        request_approval(state, cfg, command, "observe", ApprovalPreview::default()).await?;
+    let reason = read_approval_reason(state, cfg, path_decision)?;
+    let approved = reason.is_some();
+    if let Some(reason) = reason {
+        request_approval(state, cfg, command, &reason, ApprovalPreview::default()).await?;
     }
     let text = command.to_owned();
     let target = file.cloned();
@@ -529,7 +576,7 @@ pub async fn run_command(
             &crate::review::ReviewContext {
                 group: cfg.group.as_deref(),
                 server_name: Some(&cfg.name),
-                batch_size: None,
+                target_ids: std::slice::from_ref(&cfg.id),
             },
             Some(&cfg.id),
             &cfg.name,
@@ -550,6 +597,7 @@ pub async fn run_command(
                         &cfg.id,
                         &cfg.name,
                         &command,
+                        &reason,
                         outcome.ai_note.as_ref(),
                         preview.clone(),
                     )
@@ -632,7 +680,7 @@ pub(crate) async fn request_approval(
     kind: &str,
     preview: ApprovalPreview,
 ) -> ToolResult<()> {
-    let (_, rx) = register_approval(state, &cfg.id, &cfg.name, summary, None, preview);
+    let (_, rx) = register_approval(state, &cfg.id, &cfg.name, summary, kind, None, preview);
     audit(
         state,
         "ai",
@@ -707,24 +755,36 @@ fn file_params(
     params
 }
 
+/// 读取类操作只有敏感路径或严格分组会进入审批，保留实际触发原因。
+fn read_approval_reason(
+    state: &AppState,
+    cfg: &LoadedServer,
+    policy: Decision,
+) -> ToolResult<Option<String>> {
+    match policy {
+        Decision::Blocked(reason) => Err(ToolError::rejected(format!("已拦截：{reason}"))),
+        Decision::NeedsApproval(reason) => Ok(Some(reason_label(&reason, None))),
+        Decision::Allow if state.guard.server_requires_approval(&state.store, &cfg.id)? => {
+            Ok(Some("严格分组".into()))
+        }
+        Decision::Allow => Ok(None),
+    }
+}
+
 async fn approved_read(
     state: &AppState,
     cfg: &LoadedServer,
     path: &str,
 ) -> ToolResult<(PathBinding, ConnParams)> {
     let target = resolve_target(state, cfg, path, false).await?;
-    let approve = matches!(
-        file_policy(&state.guard, &target, false),
-        Decision::NeedsApproval(_)
-    ) || state
-        .guard
-        .server_requires_approval(&state.store, &cfg.id)?;
-    if approve {
+    let reason = read_approval_reason(state, cfg, file_policy(&state.guard, &target, false))?;
+    let approve = reason.is_some();
+    if let Some(reason) = reason {
         request_approval(
             state,
             cfg,
             &format!("读取 {path} → {}", target.canonical),
-            "file_read",
+            &reason,
             ApprovalPreview::default(),
         )
         .await?;
@@ -1499,7 +1559,8 @@ pub async fn exec_batch(
     }
     let (rows, missing) = resolve_batch_targets(&state.store, servers, group)?;
     let timeout = Duration::from_secs(timeout_secs.clamp(5, 120));
-    let eligible_count = rows.iter().filter(|row| row.allow_ai).count();
+    let target_ids: Vec<_> = rows.iter().filter(|row| row.allow_ai).map(|row| row.id.clone()).collect();
+    let eligible_count = target_ids.len();
     let batch_label = format!("批量 ×{eligible_count} 台");
     let preview = batch_preview(&rows, &missing);
     let mut approved = false;
@@ -1524,7 +1585,7 @@ pub async fn exec_batch(
             &crate::review::ReviewContext {
                 group: None,
                 server_name: None,
-                batch_size: Some(eligible_count),
+                target_ids: &target_ids,
             },
             None,
             &batch_label,
@@ -1544,6 +1605,7 @@ pub async fn exec_batch(
                         "",
                         &batch_label,
                         &command,
+                        &reason,
                         outcome.ai_note.as_ref(),
                         preview.clone(),
                     )
@@ -1691,6 +1753,24 @@ mod overwrite_tests {
 mod r3_tests {
     use super::*;
     use crate::store::Store;
+
+    #[test]
+    fn hidden_approval_text_retains_only_safe_categories_and_terminal_states() {
+        use shared::action::{MCP_APPROVAL_REQUESTED as ASK, MCP_EXEC_COMMAND};
+        let hidden = crate::review::HIDDEN;
+        for (original, label) in [
+            ("审查密钥或认证异常", "审查密钥或认证异常"),
+            ("batch:AI 审查建议人工确认：fixture-secret", "batch:AI 建议人工确认"),
+            ("命中需审批规则「fixture-secret」", "静态规则 · 自定义"),
+            ("fixture-secret", "其他审批"),
+            ("rejected", "rejected"),
+            ("not_dispatched", "not_dispatched"),
+        ] {
+            assert_eq!(audit_outcome(ASK, original, hidden.into()), label);
+            assert_eq!(audit_outcome(MCP_EXEC_COMMAND, original, hidden.into()), hidden);
+            assert_eq!(audit_outcome(ASK, original, "[REDACTED]".into()), "[REDACTED]");
+        }
+    }
 
     fn row(id: &str, name: &str, group: Option<&str>) -> crate::store::ServerRow {
         crate::store::ServerRow {

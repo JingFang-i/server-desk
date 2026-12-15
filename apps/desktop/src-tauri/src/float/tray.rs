@@ -385,6 +385,8 @@ fn handle_menu(app: &AppHandle, id: &str) -> Result<(), String> {
     match id {
         "tray-main" => super::show_main_window(app.clone(), None),
         "tray-approvals" => super::show_main_window(app.clone(), Some("approvals".into())),
+        "tray-desk" => super::show_main_window(app.clone(), Some("desk".into())),
+        "tray-incidents" => super::show_main_window(app.clone(), Some("desk-incidents".into())),
         "tray-panel" => panel::toggle(app, None),
         "tray-toggle" => super::set_enabled(app, !enabled(&app.state::<Arc<AppState>>().store)?),
         "tray-quit" => {
@@ -445,6 +447,8 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
         .item(&current)
         .text("tray-panel", "查看鹈鹕动态")
         .text("tray-approvals", "审批中心")
+        .text("tray-incidents", "运维事件")
+        .text("tray-desk", "AI 工作台")
         .text("tray-main", "打开主界面")
         .separator()
         .item(&modes[0].1)

@@ -8,10 +8,15 @@ use serde::Serialize;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod command_tests;
+mod shell;
+pub(crate) use shell::file_output;
+
 const META_GUARD_CONFIG: &str = "guard_config";
 const META_MCP_ENABLED: &str = "mcp_enabled";
 
-/// 用户可维护的拦截/审批规则（子串匹配，大小写不敏感）。
+/// 用户可维护的拦截/审批规则。内置工具名审批会核对参数位置，其余按原有子串规则匹配。
 ///
 /// 序列化统一 camelCase：前端 `GuardRules` 按 camelCase 提交（whitelistMode / ratePerMin /
 /// strictGroups），此前结构体是 snake_case 且开了 `serde(default)`，这些字段会被静默当成
@@ -174,11 +179,11 @@ fn strip_null_redirections(cmd: &str) -> String {
     static NULL_REDIRECT: OnceLock<Regex> = OnceLock::new();
     static MERGE_STDERR: OnceLock<Regex> = OnceLock::new();
     let null = NULL_REDIRECT
-        .get_or_init(|| Regex::new(r"(?:\d?>>?|&>)\s*/dev/null").expect("null redirect regex"));
+        .get_or_init(|| Regex::new(r"(?:\d?>>?|&>)[ \t]*/dev/null([ \t\r\n;|&)]|$)").expect("null redirect regex"));
     let merge = MERGE_STDERR
-        .get_or_init(|| Regex::new(r"\d?>&\d+").expect("stderr merge regex"));
-    let s = null.replace_all(cmd, " ");
-    merge.replace_all(&s, " ").to_string()
+        .get_or_init(|| Regex::new(r"\d?>&\d+([ \t\r\n;|&)]|$)").expect("stderr merge regex"));
+    let s = null.replace_all(cmd, " $1");
+    merge.replace_all(&s, " $1").to_string()
 }
 
 /// 按 shell 分隔符切分子命令（`;`、`&&`、`||`、单/双管道、换行）。
@@ -271,11 +276,19 @@ struct LeakGuard {
     env_word: Regex,
     cmd_blockers: Vec<Regex>,
     out_scrubbers: Vec<(Regex, &'static str)>,
+    credential_flag: Regex,
+    short_password: Regex,
     writeish: Regex,
 }
 
 impl LeakGuard {
     fn build() -> Self {
+        // Shell 中同一个参数可由多个相邻的字面量和引号片段组成，转义的空格也属于值。
+        // 先遮住完整参数，再处理普通键值，避免部分替换后剩余片段被当作普通文本。
+        const PART: &str = r#"(?:[^\s;&|'"\\]|\\(?s:.)|"(?:\\(?s:.)|[^"\\])*(?:"|\\?\z)|'[^']*(?:'|\z))"#;
+        // 配置文件中的标点不是命令分隔符，且单引号内可能使用反斜杠转义。
+        const FIELD: &str = r#"(?:[^\s'"\\]|\\(?s:.|\z)|"(?:\\(?s:.)|[^"\\])*(?:"|\\?\z)|'(?:\\(?s:.)|[^'\\])*(?:'|\\?\z))"#;
+        const LONG: &str = r"--(?:password|passwd|pass|token|secret|api[-_]?key)";
         let cmd_blockers = [
             r"\bprintenv\b",
             r"(^|[|;&])\s*set\s*(\s|$)",
@@ -313,35 +326,37 @@ impl LeakGuard {
                     .expect("JSON 凭据字段正则"),
                 r#"$1"[REDACTED]""#,
             ),
+            // 整个带值选项放在引号内，也可能紧接其他值片段。
+            (
+                Regex::new(&format!(
+                    r#"(?i)(^|\s)(?:"(?:-p|{LONG}=)(?:\\(?s:.)|[^"\\])+(?:"|\\?\z)|'(?:-p|{LONG}=)[^']+(?:'|\z)){PART}*"#
+                )).expect("引号内凭据选项"),
+                "$1[REDACTED]",
+            ),
+            (
+                Regex::new(&format!(r#"(?i)((?:{LONG}|"{LONG}"|'{LONG}')(?:=|\s+)){PART}+"#))
+                    .expect("长口令选项"),
+                "$1[REDACTED]",
+            ),
             // 键值形态：password=hunter2 / token: xxx / api_key=...
             (
-                Regex::new(r#"(?i)\b(pass(?:word)?|pwd|secret|api[_-]?key|access[_-]?key|token|credential)s?\b\s*[=:]\s*(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|\S+)"#)
+                Regex::new(&format!(r#"(?i)\b(pass(?:word)?|pwd|secret|api[_-]?key|access[_-]?key|token|credential)s?\b\s*[=:]\s*{FIELD}+"#))
                     .expect("cred regex"),
                 "$1=[REDACTED]",
             ),
             (
-                Regex::new(r#"(?i)(\bredis-cli\b[^\r\n]*?(?:\s-a(?:=|\s+)|\s--pass(?:=|\s+)))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|]+)"#)
+                Regex::new(&format!(r"(?i)(\bredis-cli\b[^\r\n]*?(?:\s-a(?:=|\s+)|\s--pass(?:=|\s+))){PART}+"))
                     .expect("redis password regex"),
                 "$1[REDACTED]",
             ),
             (
-                Regex::new(r#"(?i)(\bredis-cli\b[^\r\n]*?\s--user(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|]+)"#)
+                Regex::new(&format!(r"(?i)(\bredis-cli\b[^\r\n]*?\s--user(?:=|\s+)){PART}+"))
                     .expect("redis user regex"),
                 "$1[REDACTED]",
             ),
             (
-                Regex::new(r#"(?i)(\bREDISCLI_AUTH\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|]+)"#)
+                Regex::new(&format!(r"(?i)(\bREDISCLI_AUTH\s*=\s*){PART}+"))
                     .expect("redis auth env regex"),
-                "$1[REDACTED]",
-            ),
-            // 短选项口令：mysql -pHunter2 / -p 'x' / --password xxx / --token=xxx
-            (
-                Regex::new(r"(?i)(\s-p)(?:=|\s+)?['\x22]?[^\s;&|'\x22]{2,}").expect("short pass regex"),
-                "$1 [REDACTED]",
-            ),
-            (
-                Regex::new(r"(?i)(--(?:password|passwd|pass|token|secret|api[-_]?key)(?:=|\s+))['\x22]?[^\s;&|'\x22]+")
-                    .expect("long pass regex"),
                 "$1[REDACTED]",
             ),
             (Regex::new(r"AKIA[0-9A-Z]{16}").expect("aws regex"), "[REDACTED-AWS-KEY]"),
@@ -353,6 +368,9 @@ impl LeakGuard {
         let writeish = Regex::new(&format!("(?i){WRITEISH_RE}")).expect("writeish regex");
         Self {
             env_word: Regex::new(r"(?i)\benv\b").expect("env regex"),
+            credential_flag: Regex::new(&format!(r"(?i)^(?:-p|{LONG}(?:=|$))")).expect("凭据选项名"),
+            short_password: Regex::new(&format!(r#"(?i)((?:^|\s)(?:-p|"-p"|'-p'))(?:=|\s+)?{PART}+"#))
+                .expect("短口令正则"),
             cmd_blockers, out_scrubbers, writeish,
         }
     }
@@ -540,6 +558,38 @@ impl Guard {
         self.read().rules.rate_per_min
     }
 
+    /// 巡检只有一条受限模板。严格分组保留逐次审批，不能通过巡检读取历史或自动执行。
+    pub(crate) fn check_health(&self, store: &Store, id: &str) -> Result<(), String> {
+        if self.access_error().is_some() || !self.ai_enabled() {
+            return Err("请先检查安全策略并开启 AI 接入".into());
+        }
+        if !store.review_targets_allowed(&[id.to_owned()])? {
+            return Err("目标不存在或未授权 AI".into());
+        }
+        if self.server_requires_approval(store, id)? {
+            return Err("严格分组不参与巡检，请逐台使用 server_status 申请审批".into());
+        }
+        match self.evaluate_fixed_template(crate::health::COMMAND) {
+            Decision::Allow => Ok(()),
+            _ => Err("巡检模板已被当前安全策略拦截".into()),
+        }
+    }
+
+    /// 只接受工作台构造的固定探针或用户在主窗口登记的成对修复步骤。
+    /// 变更还必须在执行器中取得一次性的人工授权，白名单也不能免审。
+    pub(crate) fn check_workbench(&self, store:&Store, id:&str, script:&str, change:Option<&str>) -> Result<(),String> {
+        self.check_health(store,id)?;
+        if let Some(operation)=change {
+            if self.is_readonly() || matches!(self.evaluate(operation),Decision::Blocked(_))
+                || matches!(self.evaluate(script),Decision::Blocked(_)) {
+                return Err("当前只读、白名单或拦截规则不允许执行此修复".into());
+            }
+        } else if !matches!(self.evaluate_fixed_template(script),Decision::Allow) {
+            return Err("只读步骤已被安全策略拦截".into());
+        }
+        Ok(())
+    }
+
     /// 按当前资产分组判定。持锁读取分组，避免改名时拿旧分组匹配新策略。
     pub fn server_requires_approval(&self, store: &Store, id: &str) -> Result<bool, String> {
         let g = self.read();
@@ -702,8 +752,21 @@ impl Guard {
                 }
             }
         }
+        // 仅在审批层区分程序名与参数。硬拒、自定义规则和严格分组不受此处的参数识别影响。
+        let script = std::cell::OnceCell::new();
         for p in &g.rules.approval {
-            if matches_rule(&lower, p) {
+            let rule = p.trim().to_ascii_lowercase();
+            let matched = if shell::is_program_rule(&rule) {
+                match script.get_or_init(|| {
+                    shell::Script::parse(command).ok_or_else(|| shell::fallback_text(&lower))
+                }) {
+                    Ok(parsed) => parsed.needs_approval(&rule, &g.rules.approval),
+                    Err(joined) => lower.contains(&rule) || joined.contains(&rule),
+                }
+            } else {
+                matches_rule(&lower, p)
+            };
+            if matched {
                 return Decision::NeedsApproval(format!("命中需审批规则「{}」", p.trim()));
             }
         }
@@ -793,14 +856,43 @@ impl Guard {
         Decision::NeedsApproval("AI 文件写入需人工审批".to_string())
     }
 
+    /// 限完整送审命令，不能用于日志、提示词、服务端输出或被截断的摘要。
+    pub(crate) fn sanitize_command(&self, command: &str) -> String {
+        self.scrub(command, true)
+    }
+
     /// 输出/审计文本脱敏（对 AI 与人工一视同仁）。
     pub fn sanitize(&self, text: &str) -> String {
+        self.scrub(text, false)
+    }
+
+    fn scrub(&self, text: &str, command: bool) -> String {
         let g = self.read();
-        let mut s = text.to_string();
+        let words = std::cell::OnceCell::new();
+        let script = || words.get_or_init(|| shell::Script::parse(text)).as_ref();
+        let masked = if text.contains('-') && text.contains(['"', '\'', '\\']) {
+            let flag = &g.leak.credential_flag;
+            match script() {
+                Some(parsed) => parsed.mask_fragmented_flags(text, flag),
+                None if shell::ambiguous_flag(text, flag) => return "[REDACTED]".to_owned(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let mut s = masked.unwrap_or_else(|| text.to_string());
         for (re, repl) in &g.leak.out_scrubbers {
             if let std::borrow::Cow::Owned(redacted) = re.replace_all(&s, *repl) {
                 s = redacted;
             }
+        }
+        let short = &g.leak.short_password;
+        if short.is_match(&s) {
+            if command && s == text && script().is_some_and(|parsed| parsed.only_known_options(text, short))
+            {
+                return s;
+            }
+            return short.replace_all(&s, "$1 [REDACTED]").into_owned();
         }
         s
     }

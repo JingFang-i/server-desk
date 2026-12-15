@@ -33,7 +33,14 @@ pub fn current_call() -> Option<CallContext> {
 }
 
 pub(crate) fn remaining_budget() -> Option<Duration> {
-    current_call().map(|call| call.deadline.saturating_duration_since(Instant::now()))
+    // 异步审批意见可能在主调用结束后仍持有上下文。只读检查不能标记 SSH 已下发。
+    current_call().map(|call| {
+        if call.dispatch.load(Ordering::Acquire) & CLOSED != 0 {
+            Duration::ZERO
+        } else {
+            call.deadline.saturating_duration_since(Instant::now())
+        }
+    })
 }
 
 // 手动任务与 MCP 的请求空间隔离，只用于关联审计，不继承 MCP 的调用权限。
@@ -53,6 +60,17 @@ pub fn request_id() -> Option<String> {
 
 pub async fn with_call<F: std::future::Future>(call: Option<CallContext>, fut: F) -> F::Output {
     CALL.scope(call, fut).await
+}
+
+#[cfg(test)]
+pub(crate) fn test_call() -> (CallContext, impl FnOnce()) {
+    let dispatch = Arc::new(AtomicU8::new(0));
+    let call = CallContext {
+        id: "test-review".into(),
+        deadline: Instant::now() + Duration::from_secs(30),
+        dispatch: Arc::clone(&dispatch),
+    };
+    (call, move || { dispatch.fetch_or(CLOSED, Ordering::AcqRel); })
 }
 
 /// 在实际下发前调用。已过期或结束的批量任务不可继续发送命令。
@@ -113,7 +131,7 @@ fn write_token(path: &std::path::Path, token: &str) -> std::io::Result<()> {
     {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new().create(true).write(true).mode(0o600).open(path)?;
+        let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path)?;
         // 旧版遗留文件也要先收紧权限，再写入本次启动的新密钥。
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         file.set_len(0)?;
@@ -326,7 +344,8 @@ async fn run_until_deadline(
     let result = if Instant::now() >= call.deadline {
         None
     } else {
-        tokio::time::timeout_at(call.deadline, handle_tool(state, tool, args)).await.ok()
+        // 多机排查和文件操作包含多层并发。将分派器放在堆上，避免其最大分支放大所有 IPC 栈帧。
+        tokio::time::timeout_at(call.deadline, Box::pin(handle_tool(state, tool, args))).await.ok()
     };
     let sent = call.dispatch.fetch_or(CLOSED, Ordering::AcqRel) & DISPATCHED != 0;
     match result {
@@ -389,8 +408,14 @@ fn activity_target(state: &AppState, tool: &str, args: &serde_json::Value) -> (S
         }
     };
     match tool {
-        // 唯一不针对具体服务器的工具：活动窗口显示「全局」
+        // 全局或批量读取不携带单机定位信息。
         "list_servers" => (String::new(), None),
+        "inspect_health" => (String::from("运维中心"), None),
+        "investigate"|"list_incidents"|"service_topology" => (String::from("AI 工作台"),None),
+        "plan_recovery"|"apply_recovery" => match args["server"].as_str().and_then(|id|state.store.get(id).ok().flatten()) {
+            Some(row) if state.guard.check_health(&state.store,&row.id).is_ok() => (clean(&row.name),Some(row.id)),
+            _=>(String::from("服务修复"),None),
+        },
         "exec_batch" => {
             if let Some(label) = args
                 .get("servers")
@@ -449,6 +474,13 @@ fn activity_detail(state: &AppState, tool: &str, args: &serde_json::Value) -> St
         "get_call_status" => uuid::Uuid::parse_str(arg("request_id"))
             .map(|id| clean(&format!("查询调用 {id}"))).unwrap_or_else(|_| "查询调用回执".into()),
         "list_servers" => "列出全部服务器资产".to_string(),
+        "inspect_health" if arg("mode")=="check" => "只读巡检与前后对比".into(),
+        "inspect_health" => "读取本机巡检摘要".into(),
+        "investigate" => "分步排查并验证异常".into(),
+        "list_incidents" => "读取事件和历史复盘".into(),
+        "service_topology" => "读取应用服务依赖".into(),
+        "plan_recovery" => "只读预演服务启动".into(),
+        "apply_recovery" => "申请启动服务与条件回退".into(),
         "exec_command" => clean(arg("command")),
         "exec_batch" => {
             let targets = args
@@ -508,9 +540,14 @@ fn command_status(data: &serde_json::Value) -> &'static str {
 
 fn result_status(tool: &str, data: &serde_json::Value) -> &'static str {
     match tool {
+        "inspect_health" if data["mode"]=="inbox" => "success",
+        "apply_recovery"|"investigate" => match data["status"].as_str() {
+            Some("success")=>"success",Some("partial")=>"partial",Some("rejected")=>"rejected",
+            Some("not_dispatched")=>"not_dispatched",Some("failed")=>"failed",_=>"unknown",
+        },
         "exec_command" | "server_status" | "list_services" | "list_files" | "port_check"
         | "tail_log" | "log_search" => command_status(data),
-        "exec_batch" => {
+        "exec_batch" | "inspect_health" => {
             let Some(entries) = data["results"].as_array() else { return "unknown"; };
             let mut statuses = entries.iter().map(|entry| match entry["status"].as_str() {
                 Some("success") => "success",
@@ -562,6 +599,9 @@ async fn handle_tool(
     args: serde_json::Value,
 ) -> ToolResult<serde_json::Value> {
     match tool {
+        "inspect_health" => crate::health::inspect(state,args).await,
+        "investigate"|"list_incidents"|"service_topology"|"plan_recovery"|"apply_recovery" =>
+            Box::pin(crate::workbench::mcp::handle(state,tool,args)).await,
         "get_call_status" => {
             let target = uuid::Uuid::parse_str(tool_arg(&args, "request_id")?)
                 .map_err(|_| "查询的调用编号必须是 UUID")?;
@@ -820,8 +860,11 @@ mod call_tests {
             dispatch: Arc::new(AtomicU8::new(0)) };
         with_call(Some(call.clone()), async {
             assert_eq!(request_id().as_deref(), Some("id"));
+            assert!(remaining_budget().unwrap() > Duration::ZERO);
+            assert_eq!(call.dispatch.load(Ordering::Acquire), 0);
             tokio::spawn(with_call(current_call(), async { dispatch_checkpoint() })).await.unwrap().unwrap();
             assert_eq!(call.dispatch.fetch_or(CLOSED, Ordering::AcqRel), DISPATCHED);
+            assert_eq!(remaining_budget(), Some(Duration::ZERO));
             assert!(dispatch_checkpoint().is_err());
         }).await;
         let expired = CallContext { deadline: Instant::now(), dispatch: Arc::new(AtomicU8::new(0)), ..call };

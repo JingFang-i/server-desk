@@ -8,6 +8,9 @@ use windows::{
 
 pub fn destination(args: &[String]) -> Option<Destination> {
     match args {
+        [_, url] if matches!(url.as_str(), "serverdesk-notify://health" | "serverdesk-notify://health/") => {
+            Some(Destination::Health)
+        }
         [_, url]
             if url == "serverdesk-notify://approvals"
                 || url == "serverdesk-notify://approvals/" =>
@@ -105,6 +108,7 @@ fn approvals_and_tests_keep_silent_clickable_toasts() {
         Destination::Settings,
         Destination::Tasks,
         Destination::Servers,
+        Destination::Health,
     ] {
         let args = [
             "serverdesk".into(),

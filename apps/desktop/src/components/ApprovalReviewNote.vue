@@ -2,7 +2,7 @@
 import { NTag } from "naive-ui";
 import type { ApprovalReview } from "../api";
 
-defineProps<{ note: ApprovalReview }>();
+defineProps<{ note: ApprovalReview; approvalReason?: string }>();
 
 const verdictLabels = {
   pending: { label: "等待 AI 审查意见", type: "default" },
@@ -19,7 +19,8 @@ const riskLabels = { low: "低风险", medium: "中风险", high: "高风险", c
 <template>
   <div class="review-note">
     <div class="review-tags">
-      <n-tag size="small" :type="verdictLabels[note.verdict].type" :bordered="false">
+      <n-tag v-if="approvalReason !== verdictLabels[note.verdict].label"
+        size="small" :type="verdictLabels[note.verdict].type" :bordered="false">
         {{ verdictLabels[note.verdict].label }}
       </n-tag>
       <n-tag v-if="note.risk" size="small" :bordered="false">{{ riskLabels[note.risk] }}</n-tag>

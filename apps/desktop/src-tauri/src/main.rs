@@ -10,6 +10,7 @@ mod crypto;
 mod fbackups;
 mod float;
 mod guard;
+mod health;
 mod ipc;
 mod notify;
 mod observe;
@@ -22,6 +23,7 @@ mod store;
 mod text;
 mod tool_error;
 mod vault;
+mod workbench;
 
 #[cfg(target_os = "macos")]
 use tauri::menu::SubmenuBuilder;
@@ -146,7 +148,18 @@ fn main() {
                         .separator()
                         .quit()
                         .build()?;
-                    app.set_menu(MenuBuilder::new(app).item(&sub).build()?)?;
+                    // 自定义菜单会替换 macOS 默认菜单。保留原生编辑命令，让 WebView
+                    // 按当前焦点和输入框类型处理快捷键，应用无需直接读取剪贴板。
+                    let edit = SubmenuBuilder::new(app, "编辑")
+                        .undo_with_text("撤销")
+                        .redo_with_text("重做")
+                        .separator()
+                        .cut_with_text("剪切")
+                        .copy_with_text("复制")
+                        .paste_with_text("粘贴")
+                        .select_all_with_text("全选")
+                        .build()?;
+                    app.set_menu(MenuBuilder::new(app).items(&[&sub, &edit]).build()?)?;
                 }
                 #[cfg(not(target_os = "macos"))]
                 if let Some(main) = app.get_webview_window("main") {
@@ -186,7 +199,12 @@ fn main() {
             // 过期后的首次取密钥和定时巡检都能及时锁定两个窗口。
             let vault_for_lock = vault.clone();
             let handle = app.handle().clone();
-            vault.on_expired(move || { let _ = handle.emit("vault-locked", ()); });
+            let workbench = Arc::new(workbench::Runtime::default());
+            let desk_on_lock = workbench.clone();
+            vault.on_expired(move || {
+                desk_on_lock.invalidate();
+                let _ = handle.emit("vault-locked", ());
+            });
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -271,6 +289,8 @@ fn main() {
                 guard,
                 reviewer,
                 approvals: approvals::Approvals::default(),
+                health: health::Runtime::default(),
+                workbench,
                 ai_rate: guard::AiRate::new(),
                 review_rate: guard::AiRate::new(),
                 handle: app.handle().clone(),
@@ -279,6 +299,7 @@ fn main() {
             });
             app.manage(state.clone());
             app.manage(notify::RoutineAlerts::default());
+            tauri::async_runtime::spawn(health::watch_loop(state.clone()));
             notify::chime::install(app.handle());
             if let Some(error) = state.guard.access_error() {
                 ops::audit(&state, "system", None, "guard_load", &error, "failed");
@@ -329,6 +350,21 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            health::health_overview,
+            health::health_check,
+            health::health_set_watch,
+            health::health_diagnose,
+            workbench::desktop::workbench_overview,
+            workbench::desktop::workbench_attention,
+            workbench::desktop::workbench_history,
+            workbench::desktop::workbench_run,
+            workbench::desktop::workbench_cancel,
+            workbench::desktop::workbench_annotate,
+            workbench::desktop::workbench_save_service,
+            workbench::desktop::workbench_remove_service,
+            workbench::desktop::workbench_duty,
+            workbench::desktop::workbench_preview,
+            workbench::desktop::workbench_apply,
             // 保险库
             commands::vault_status,
             commands::vault_setup,

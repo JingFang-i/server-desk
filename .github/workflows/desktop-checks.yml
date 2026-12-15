@@ -42,3 +42,6 @@ jobs:
           TAURI_ENV_TARGET_DIR_BASE=debug node apps/desktop/scripts/stage-sidecar.mjs
           cargo check --locked --workspace
           cargo test --locked --workspace
+      - name: 回环模拟 AI 审查服务
+        run: |
+          cargo test --locked -p serverdesk -- --ignored review::health::tests:: review::model_tests:: draft_probe_uses_live_settings_and_isolates_runtime_state custom_debug_uses_static_rules_and_keeps_samples_out_of_runtime_state

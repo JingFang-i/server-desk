@@ -5,7 +5,6 @@ import {
   NAlert,
   NButton,
   NCard,
-  NEmpty,
   NIcon,
   NInput,
   NInputNumber,
@@ -19,10 +18,13 @@ import {
   OptionsOutline, RefreshCircleOutline, ShieldCheckmarkOutline,
 } from "@vicons/ionicons5";
 import { getVersion } from "@tauri-apps/api/app";
+import ReviewBudget from "../components/ReviewBudget.vue";
+import ReviewHealth from "../components/ReviewHealth.vue";
+import { reviewDefaults } from "../api/review";
 import ReviewDebugger from "../components/ReviewDebugger.vue";
 import SettingHelp from "../components/SettingHelp.vue";
 import UpdatePrompt from "../components/UpdatePrompt.vue";
-import { api, type GuardInfo, type GuardRules, type McpInfo, type ReviewConfig, type ReviewEntry, type ReviewInfo, type ReviewProtocol, type VaultStatus } from "../api";
+import { api, type GuardInfo, type GuardRules, type McpInfo, type ReviewConfig, type ReviewInfo, type ReviewProtocol, type VaultStatus } from "../api";
 import { alertChime, chimeBusy } from "../alert";
 import AlertSoundSettings from "../components/AlertSoundSettings.vue";
 import { notifyPermission, notifyPermissionState } from "../notifyStatus";
@@ -111,18 +113,18 @@ const rvBaseUrl = ref("");
 const rvModel = ref("");
 const rvKeyInput = ref("");
 const rvClearKey = ref(false);
-const rvTimeoutMs = ref(4000);
-const rvMaxTokens = ref(120);
+const rvTimeoutMs = ref(reviewDefaults.timeoutMs);
+const rvMaxTokens = ref(reviewDefaults.maxTokens);
+const rvRetryTruncated = ref(reviewDefaults.retryTruncated);
 const rvFailurePolicy = ref("escalate");
 const rvDenyMode = ref("escalate");
 const rvSendCtx = ref(false);
 const rvSystemPrompt = ref("");
 const rvDefaultPrompt = ref("");
+const rvLoading = ref(true);
 const rvSaving = ref(false);
 const debuggerOpen = ref(false);
 const draftValidated = ref(false);
-const rvRecent = ref<ReviewEntry[]>([]);
-const rvRecentLoading = ref(false);
 let rvDraftVersion = 0;
 
 const providerPresets: {
@@ -169,18 +171,6 @@ const denyModeOptions = [
   { label: "直接拒绝", value: "reject" },
 ];
 
-function verdictTagType(v: string): "success" | "warning" | "error" | "default" {
-  if (v === "allow") return "success";
-  if (v === "review" || v === "approval" || v === "error") return "warning";
-  if (v === "deny" || v === "blocked") return "error";
-  return "default";
-}
-
-const verdictLabels: Record<string, string> = {
-  allow: "放行", review: "建议审批", deny: "建议拒绝", error: "降级",
-  skipped: "未送审", approval: "需审批", blocked: "已拦截",
-};
-
 function fillReviewForm(info: ReviewInfo) {
   rv.value = info;
   rvEnabled.value = info.enabled;
@@ -189,6 +179,7 @@ function fillReviewForm(info: ReviewInfo) {
   rvModel.value = info.model;
   rvTimeoutMs.value = info.timeoutMs;
   rvMaxTokens.value = info.maxTokens;
+  rvRetryTruncated.value = info.retryTruncated;
   rvFailurePolicy.value = info.failurePolicy;
   rvDenyMode.value = info.denyMode;
   rvSendCtx.value = info.sendServerContext;
@@ -199,26 +190,13 @@ function fillReviewForm(info: ReviewInfo) {
 }
 
 async function loadReview() {
+  rvLoading.value = true;
   try {
     fillReviewForm(await api.aiReviewInfo());
   } catch (e) {
     message.error(String(e));
-  }
-}
-
-function onReviewRecordsToggle(event: Event) {
-  if ((event.currentTarget as HTMLDetailsElement).open) void refreshReviewRecords();
-}
-
-async function refreshReviewRecords() {
-  if (rvRecentLoading.value) return;
-  rvRecentLoading.value = true;
-  try {
-    rvRecent.value = await api.aiReviewRecent(20);
-  } catch (e) {
-    message.error(String(e));
   } finally {
-    rvRecentLoading.value = false;
+    rvLoading.value = false;
   }
 }
 
@@ -242,15 +220,16 @@ const rvDraft = computed<Omit<ReviewConfig, "enabled">>(() => ({
   baseUrl: rvBaseUrl.value.trim().replace(/\/+$/, ""),
   model: rvModel.value.trim(),
   protocol: rvProtocol.value,
-  timeoutMs: rvTimeoutMs.value ?? rv.value?.timeoutMs ?? 4000,
+  timeoutMs: rvTimeoutMs.value ?? rv.value?.timeoutMs ?? reviewDefaults.timeoutMs,
   maxInputBytes: rv.value?.maxInputBytes ?? 8192,
-  maxTokens: rvMaxTokens.value ?? rv.value?.maxTokens ?? 120,
+  maxTokens: rvMaxTokens.value ?? rv.value?.maxTokens ?? reviewDefaults.maxTokens,
+  retryTruncated: rvRetryTruncated.value,
   failurePolicy: rvFailurePolicy.value as ReviewConfig["failurePolicy"],
   denyMode: rvDenyMode.value as ReviewConfig["denyMode"],
   reviewFiles: rv.value?.reviewFiles ?? false,
   sendServerContext: rvSendCtx.value,
   cacheTtlSecs: rv.value?.cacheTtlSecs ?? 1800,
-  promptVersion: rv.value?.promptVersion ?? "v5",
+  promptVersion: rv.value?.promptVersion ?? "v6",
   systemPrompt: rvSystemPrompt.value.trim() === rvDefaultPrompt.value.trim() ? "" : rvSystemPrompt.value.trim(),
 }));
 
@@ -270,28 +249,44 @@ const rvNeedsTest = computed(() => {
   return !saved?.enabled || !!rvKeyInput.value.trim() || rvClearKey.value ||
     draft.baseUrl !== saved.baseUrl || draft.protocol !== saved.protocol || draft.model !== saved.model ||
     draft.systemPrompt !== saved.systemPrompt || draft.timeoutMs !== saved.timeoutMs ||
-    draft.maxTokens !== saved.maxTokens || draft.sendServerContext !== saved.sendServerContext;
+    draft.maxTokens !== saved.maxTokens || draft.retryTruncated !== saved.retryTruncated ||
+    draft.sendServerContext !== saved.sendServerContext;
 });
-const rvSaveNeedsTest = computed(() => rvNeedsTest.value && !draftValidated.value);
+const rvSaveNeedsTest = computed(() => !rv.value?.keyUnreadable && rvNeedsTest.value && !draftValidated.value);
+const rvCanSave = computed(() => {
+  const info = rv.value;
+  if (!info || rvSaving.value) return false;
+  if (info.keyUnreadable) return !rvEnabled.value && (info.enabled || rvClearKey.value);
+  return !rvSaveNeedsTest.value;
+});
 
 async function saveReview() {
-  if (rvSaving.value || rvSaveNeedsTest.value) return;
-  const enabled = rvEnabled.value;
   const saved = rv.value;
-  // 关闭时使用当前已保存的配置，未完成的草稿不会影响关闭操作。
-  const disabling = !enabled && saved?.enabled;
-  const cfg: ReviewConfig = { ...(disabling ? saved : rvDraft.value), enabled };
-  const key = disabling ? undefined : rvKeyInput.value.trim() || undefined;
+  if (!saved || !rvCanSave.value) return;
+  const enabled = rvEnabled.value;
+  // 关闭与修复分别操作后端的存量配置，不能把前端被隐藏的地址和提示词写回。
+  const savedAction = !enabled && saved.enabled ? "disable" : saved.keyUnreadable ? "clearUnreadable" : undefined;
+  const cfg: ReviewConfig = { ...(savedAction ? saved : rvDraft.value), enabled };
+  const key = savedAction ? undefined : rvKeyInput.value.trim() || undefined;
+  const clear = savedAction !== "disable" && rvClearKey.value;
   const version = rvDraftVersion;
   rvSaving.value = true;
   try {
-    const info = await api.aiReviewSave(cfg, key, rvClearKey.value);
-    if (!disabling && version === rvDraftVersion && enabled === rvEnabled.value) fillReviewForm(info);
-    else {
-      if (version === rvDraftVersion) rvClearKey.value = false;
+    const info = await api.aiReviewSave(cfg, key, clear, savedAction);
+    if (saved.keyUnreadable || info.keyUnreadable || (!savedAction && version === rvDraftVersion)) {
+      fillReviewForm(info);
+    } else {
+      // 后续编辑保留为草稿。已完成的密钥操作单独复位，避免清除开关消失后输入框仍被禁用。
+      if (!info.hasKey) rvClearKey.value = false;
+      if (key && rvKeyInput.value.trim() === key &&
+          cfg.baseUrl === rvDraft.value.baseUrl && cfg.protocol === rvDraft.value.protocol) {
+        rvKeyInput.value = "";
+      }
       rv.value = info;
     }
-    message.success(info.enabled ? "AI 审查配置已保存并热生效" : "AI 审查已关闭");
+    if (savedAction === "clearUnreadable") message.success("已清除无法读取的审查密钥，请核对配置后重新验证");
+    else if (savedAction === "disable") message.success("已关闭 AI 审查，原有配置和密钥已保留");
+    else message.success(info.enabled ? "AI 审查配置已保存并热生效" : "已保存配置，AI 审查保持关闭");
   } catch (e) {
     message.error(String(e));
   } finally {
@@ -737,8 +732,7 @@ async function copy(text: string, label: string) {
           AI 智能审查
           <n-tag size="small" :bordered="false">实验性</n-tag>
           <SettingHelp label="AI 智能审查">
-            启用后，AI 的每条命令在静态规则判定之后，会再交给一个你配置的模型做语义安全审查；
-            结论只会让判定更严格。所选服务会收到系统提示词、工具、静态判定和待审命令。
+            通过静态检查且符合送审条件的命令可交给指定模型审查。模型不能放宽本机安全规则。所选服务会收到系统提示词、工具、静态判定和待审命令。
             服务器上下文默认关闭。使用本机模型可将这些信息留在本机。
           </SettingHelp>
         </h2>
@@ -746,12 +740,23 @@ async function copy(text: string, label: string) {
       <div class="row">
         <div class="label">
           <div>启用 AI 审查</div>
-          <div v-if="rv?.loadError" class="desc" role="alert">{{ rv.loadError }}。单台和批量命令已暂停。请重新配置并保存，或明确保存为关闭。</div>
-          <div v-else-if="rv?.keyUnreadable" class="desc" role="alert">无法读取审查 Key，配置文本已隐藏。{{ rv.enabled ? keyFailureMessages[rv.failurePolicy] : "AI 审查已关闭。" }}请解锁保险库或重新配置 Key。</div>
-          <div v-else class="desc">当前{{ rv?.enabled ? "已启用" : "已关闭" }}{{ rv && rvEnabled !== rv.enabled ? " · 开关变更待保存" : "" }}</div>
+          <div v-if="!rv" class="desc">{{ rvLoading ? "正在读取审查配置…" : "审查配置读取失败" }}</div>
+          <div v-else-if="rv.keyUnreadable" class="desc" role="alert">
+            无法读取审查 Key，配置文本已隐藏。{{ rv.enabled ? keyFailureMessages[rv.failurePolicy] : "AI 审查已关闭。" }}
+            {{ rv.enabled ? "请先关闭审查并保存，再清除无法读取的密钥。" : "请确认清除密钥并保存，然后核对配置、重新填写密钥并验证。" }}
+          </div>
+          <div v-else-if="rv.loadError" class="desc" role="alert">{{ rv.loadError }}。单台和批量命令已暂停。请重新配置并保存，或明确保存为关闭。</div>
+          <div v-else class="desc">当前{{ rv.enabled ? "已启用" : "已关闭" }}{{ rvEnabled !== rv.enabled ? " · 开关变更待保存" : "" }}</div>
         </div>
-        <n-switch v-model:value="rvEnabled" aria-label="启用 AI 审查" />
+        <n-button v-if="!rv && !rvLoading" size="small" @click="loadReview">重新读取</n-button>
+        <n-switch v-if="rv && (!rv.keyUnreadable || rv.enabled)" v-model:value="rvEnabled" :disabled="rvSaving" aria-label="启用 AI 审查" />
       </div>
+      <ReviewHealth v-if="rv" :info="rv" />
+      <div v-if="rv?.keyUnreadable && !rv.enabled" class="row">
+        <div class="label">清除已保存的 API Key<div class="desc">仅删除无法读取的密钥，保留原服务配置。</div></div>
+        <n-switch v-model:value="rvClearKey" :disabled="rvSaving" aria-label="清除已保存的 API Key" />
+      </div>
+      <template v-if="rv && !rv.keyUnreadable">
       <div class="row">
         <div class="label">
           <div class="field-title">
@@ -799,7 +804,7 @@ async function copy(text: string, label: string) {
               切换地址或协议后，请按新服务要求填写 Key。
             </SettingHelp>
           </div>
-          <div class="desc">已保存：{{ rv?.keyMask || "未配置" }}</div>
+          <div class="desc">已保存：{{ rv.keyMask || "未配置" }}</div>
         </div>
         <n-input
           v-model:value="rvKeyInput"
@@ -811,12 +816,12 @@ async function copy(text: string, label: string) {
           class="model-field"
         />
       </div>
-      <div v-if="rv?.hasKey" class="row">
+      <div v-if="rv.hasKey" class="row">
         <div class="label">
           <div class="field-title">
             清除已保存的 API Key
             <SettingHelp label="清除已保存的 API Key">
-              开启后试审使用免鉴权请求，保存后删除旧 Key。远端服务清除 Key 前需关闭审查。
+              本机免鉴权服务可直接清除。使用远端服务时，请先关闭审查并保存，再清除密钥。
             </SettingHelp>
           </div>
         </div>
@@ -833,36 +838,17 @@ async function copy(text: string, label: string) {
         </div>
         <n-input v-model:value="rvModel" placeholder="openbmb/minicpm5-2b:latest" :input-props="{ 'aria-label': '模型名称' }" class="model-field" />
       </div>
-      <div class="row">
-        <div class="label">
-          <div class="field-title">
-            审查超时
-            <SettingHelp label="审查超时">
-              单次审查最长等待；超时按「失败策略」处理。推理型模型建议 8000ms 以上
-            </SettingHelp>
-          </div>
-        </div>
-        <n-input-number v-model:value="rvTimeoutMs" :min="1000" :max="15000" :step="500" :input-props="{ 'aria-label': '审查超时' }" style="width: 170px">
-          <template #suffix>ms</template>
-        </n-input-number>
-      </div>
-      <div class="row">
-        <div class="label">
-          <div class="field-title">
-            输出 token 预算
-            <SettingHelp label="输出 token 预算">
-              推理模型（DeepSeek-R1、MiniCPM 等）建议 ≥512；过小会截断思维链导致审查失败
-            </SettingHelp>
-          </div>
-        </div>
-        <n-input-number v-model:value="rvMaxTokens" :min="64" :max="4096" :step="64" :input-props="{ 'aria-label': '输出 token 预算' }" style="width: 170px" />
-      </div>
+      <ReviewBudget
+        v-model:timeout-ms="rvTimeoutMs"
+        v-model:max-tokens="rvMaxTokens"
+        v-model:retry-truncated="rvRetryTruncated"
+      />
       <div class="row">
         <div class="label">
           <div class="field-title">
             审查失败时（超时 / 网络 / 解析）
             <SettingHelp label="审查失败时（超时 / 网络 / 解析）">
-              此设置处理静态规则放行后的失败。连续失败 3 次后暂停调用模型 60 秒。
+              仅对静态规则已放行的命令生效。连续 3 次服务故障会暂停调用 60 秒。认证失败和模型输出异常不计入熔断。
             </SettingHelp>
           </div>
         </div>
@@ -901,7 +887,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-button size="small" :disabled="!rv || rvSystemPrompt.trim() === rvDefaultPrompt.trim()" @click="restoreDefaultPrompt">恢复默认</n-button>
+        <n-button size="small" :disabled="rvSystemPrompt.trim() === rvDefaultPrompt.trim()" @click="restoreDefaultPrompt">恢复默认</n-button>
       </div>
       <textarea
         v-model="rvSystemPrompt"
@@ -918,12 +904,13 @@ async function copy(text: string, label: string) {
           <div>审查调试</div>
           <div v-if="draftValidated" class="desc">当前配置验证通过</div>
         </div>
-        <n-button size="small" :disabled="rvSaving || !rv" @click="debuggerOpen = true">打开调试面板</n-button>
+        <n-button size="small" :disabled="rvSaving" @click="debuggerOpen = true">打开调试面板</n-button>
       </div>
       <ReviewDebugger
         v-model:show="debuggerOpen"
         v-model:timeout-ms="rvTimeoutMs"
         v-model:max-tokens="rvMaxTokens"
+        v-model:retry-truncated="rvRetryTruncated"
         v-model:prompt="rvSystemPrompt"
         :config="rvDraft"
         :api-key="rvKeyInput.trim()"
@@ -931,30 +918,12 @@ async function copy(text: string, label: string) {
         :needs-validation="rvSaveNeedsTest"
         @validated="draftValidated = $event"
       />
-      <template #footer>
-        <n-button type="primary" :loading="rvSaving" :disabled="!rv || rvSaveNeedsTest" @click="saveReview">保存 AI 审查配置</n-button>
-        <span v-if="rvSaveNeedsTest" class="hint rv-save-hint">请在调试面板验证配置后保存</span>
       </template>
-      <details class="rv-recent" @toggle="onReviewRecordsToggle">
-        <summary>最近审查记录</summary>
-        <n-button size="tiny" :loading="rvRecentLoading" @click="refreshReviewRecords">刷新</n-button>
-        <n-empty v-if="!rvRecentLoading && !rvRecent.length" size="small" description="暂无审查记录" />
-        <div v-for="e in rvRecent" :key="e.id" class="rv-recent-item">
-          <div class="rv-record-row">
-            <time :datetime="e.ts">{{ new Date(e.ts).toLocaleString() }}</time>
-            <span class="rv-tool">{{ e.tool }}</span>
-            <span v-if="e.model">{{ e.model }}</span>
-            <span>{{ e.latencyMs }} ms{{ e.cached ? "（缓存）" : "" }}</span>
-          </div>
-          <div class="rv-record-row">
-            <n-tag size="small" :type="verdictTagType(e.staticVerdict)" :bordered="false">静态 {{ verdictLabels[e.staticVerdict] }}</n-tag>
-            <n-tag size="small" :type="verdictTagType(e.aiVerdict)" :bordered="false">AI {{ verdictLabels[e.aiVerdict] }}</n-tag>
-            <n-tag size="small" :type="verdictTagType(e.finalVerdict)" :bordered="false">最终 {{ verdictLabels[e.finalVerdict] }}</n-tag>
-          </div>
-          <div v-if="e.commandDigest" class="rv-tool">{{ e.commandDigest }}</div>
-          <div v-if="e.reason" class="rv-reason">{{ e.reason }}</div>
-        </div>
-      </details>
+      <template #footer>
+        <n-button type="primary" :loading="rvSaving" :disabled="!rvCanSave" @click="saveReview">保存 AI 审查配置</n-button>
+        <span v-if="rvSaveNeedsTest" class="hint rv-save-hint">请在调试面板验证配置后保存</span>
+        <span v-else-if="rv?.enabled && !rvEnabled" class="hint rv-save-hint">本次仅关闭审查，保留原配置和密钥。</span>
+      </template>
     </n-card>
 
     <n-card id="sec-rules" size="small">
@@ -966,10 +935,8 @@ async function copy(text: string, label: string) {
           <div class="field-title">
             判定模式
             <SettingHelp label="判定模式">
-              黑名单：默认——除黑名单/审批名单外都放行。
-              白名单：只放行命中白名单的子命令，其余直接拒（生产环境推荐）。
-              复合命令（;、&&、||、|）逐段匹配，任何一段未命中即整体拒绝；
-              应用内置的只读观测模板不套用白名单。凭据泄露防护为优先级最高的固定规则
+              默认使用黑名单模式。开启白名单后，复合命令的各段都要通过检查。内置只读观测模板不套用白名单。
+              两种模式都会执行凭据泄露防护，命中审批规则或严格分组时仍需人工确认。
             </SettingHelp>
           </div>
         </div>
@@ -980,7 +947,7 @@ async function copy(text: string, label: string) {
           <div class="field-title">
             白名单条目
             <SettingHelp label="白名单条目">
-              子命令命中任意一条即放行（子串匹配，每行一条）
+              每行填写一个子串。每段子命令都要匹配至少一条白名单规则，仍需通过其他安全检查。
             </SettingHelp>
           </div>
         </div>
@@ -1006,7 +973,10 @@ async function copy(text: string, label: string) {
         <div>
           <div class="rule-title">
             <n-tag size="small" type="warning" :bordered="false">需审批</n-tag>
-            <SettingHelp label="需审批">每行填写一个匹配子串。命中后需要人工批准，120 秒超时自动拒绝。</SettingHelp>
+            <SettingHelp label="需审批">
+              每行一条。普通自定义规则按子串匹配。内置的 dd、mount、umount 等规则会区分命令与参数中的字段名。
+              curl 和 wget 发起网络请求仍需审批。命中规则后，AI 意见不能取消审批，120 秒内未处理将自动拒绝。
+            </SettingHelp>
           </div>
           <textarea v-model="approvalText" aria-label="需审批条目" class="rules-input resize-none" rows="10" spellcheck="false" />
         </div>
@@ -1166,31 +1136,7 @@ async function copy(text: string, label: string) {
 }
 .test-result.ok { color: var(--success); }
 .test-result.bad { color: var(--danger); }
-.rv-recent { margin-top: 16px; }
-.rv-recent summary {
-  cursor: pointer;
-  margin-bottom: 8px;
-  font-weight: 600;
-  font-size: 13px;
-}
-
 .rv-prompt-input { margin-top: 2px; }
-.rv-recent-item {
-  display: grid;
-  gap: 4px;
-  padding: 9px 0;
-  border-bottom: 1px solid var(--line-soft);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-.rv-record-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-}
-.rv-tool { font-family: var(--mono); color: var(--muted); }
-.rv-reason { color: var(--emphasis); }
 .rv-save-hint {
   margin-inline-start: 8px;
 }

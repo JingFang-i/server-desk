@@ -4,7 +4,7 @@
 //! 全部安全策略（高危拦截/审批/审计/脱敏/凭据保密）由主应用执行。
 //! sidecar 不读取数据库、不持有凭据；应用未运行或保险库锁定时工具调用返回明确错误。
 //!
-//! 工具：共 17 个（清单见 `tools_json()`，与 `shared::MCP_TOOL_NAMES` 保持一致）
+//! 工具：共 23 个（清单见 `tools_json()`，与 `shared::MCP_TOOL_NAMES` 保持一致）
 //!
 //! 接入示例（Claude Desktop / Cursor 等客户端配置）：
 //! { "mcpServers": { "serverdesk": { "command": "/path/to/serverdesk-mcp", "args": [] } } }
@@ -311,6 +311,55 @@ fn tools_json() -> Value {
             ]
     );
     let entries = tools.as_array_mut().unwrap();
+    entries.push(json!({
+        "name": "inspect_health",
+        "description": "优先用于 Linux 多机巡检和处理后复查。默认 inbox 只读本机已有异常及恢复记录，不发起 SSH；check 必须指定 1 到 20 个服务器 ID 或一个精确分组。每台只读采集六项指标，返回与历史的变化、缺测和排查方向。严格分组请单独使用 server_status。不要把缺测或旧快照当作当前正常；处理后用新调用编号再次 check 核实。",
+        "inputSchema": {
+            "type":"object", "additionalProperties":false,
+            "properties":{
+                "mode":{"type":"string","enum":["inbox","check"],"default":"inbox"},
+                "servers":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":1,"maxItems":20,"uniqueItems":true,"description":"使用 list_servers 返回的资产 ID，不能与 group 同传"},
+                "group":{"type":"string","minLength":1,"maxLength":128,"description":"精确分组名，check 最多 20 台"},
+                "baseline_id":{"type":"integer","minimum":1,"description":"单机 check 可指定此前 latest.id。返回同一资产处置前后的异常变化，避免中间巡检影响基准。"},
+                "offset":{"type":"integer","minimum":0,"description":"仅 inbox 可用，按 nextOffset 继续查询"}
+            }
+        }
+    }));
+    let targets=json!({"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,
+        "items":{"type":"string","minLength":1,"maxLength":128},"description":"明确选择 list_servers 中 1 至 8 个资产 ID"});
+    entries.push(json!({
+        "name":"investigate",
+        "description":"对已授权的 Linux 主机实时排查。先读取基线、登记服务和端口，再按证据追加至多四种固定探针。full 固定覆盖负载、内存、根分区和服务。区分直接观测、关联和待核实假设，返回处置建议与复核条件。只读，不调用额外模型。处理后用新调用编号和 verify 复核。",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["servers"],"properties":{
+            "servers":targets,"focus":{"type":"string","enum":["general","full","cpu","memory","storage","services","verify"],"default":"general"}
+        }}
+    }));
+    entries.push(json!({
+        "name":"list_incidents",
+        "description":"只读取本机事件、基于历史的容量预警、复发记录和已确认的复盘分类。默认只列未恢复事件，最多 24 条。预警为趋势外推，同时发生不能证明因果。",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["servers"],"properties":{
+            "servers":targets,"include_resolved":{"type":"boolean","default":false},"offset":{"type":"integer","minimum":0}
+        }}
+    }));
+    entries.push(json!({
+        "name":"service_topology",
+        "description":"只读取本机已登记应用、服务 ID、最新状态和依赖。仅展示指定主机间的关系。缺测时先用 investigate 更新，不推测隐藏节点。",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["servers"],"properties":{"servers":targets}}
+    }));
+    let target=json!({"type":"string","minLength":1,"maxLength":128,"description":"主机资产 ID"});
+    let service=json!({"type":"string","format":"uuid","description":"service_topology 返回的服务 ID"});
+    entries.push(json!({
+        "name":"plan_recovery",
+        "description":"只读检查已登记服务，生成需人工批准的单次启动预演，五分钟有效。存在阻断项时没有 planId。请先说明副作用及回退条件，不得绕过限制。",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["server","service_id"],
+            "properties":{"server":target,"service_id":service}}
+    }));
+    entries.push(json!({
+        "name":"apply_recovery",
+        "description":"仅当用户明确要求恢复已登记且停止的业务服务时，提交本次预演到人工审批。审批后再核对现场，启动并验证主进程监听状态。仅当同一实例持续未监听时按授权停止回退。结果未知时禁止重试，请查询原调用编号并复核。",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["server","service_id","plan_id"],
+            "properties":{"server":target,"service_id":service,"plan_id":{"type":"string","format":"uuid","description":"本次预演返回的 planId"}}}
+    }));
     for entry in entries.iter_mut() {
         entry["inputSchema"]["properties"]["request_id"] = json!({
             "type": "string", "format": "uuid",
@@ -506,7 +555,7 @@ mod tests {
             .collect();
         let expected: Vec<String> = shared::MCP_TOOL_NAMES.iter().map(|s| s.to_string()).collect();
         assert_eq!(listed, expected, "sidecar 工具清单与 shared::MCP_TOOL_NAMES 不一致");
-        assert_eq!(listed.len(), 17, "README/AGENTS 承诺 17 个工具");
+        assert_eq!(listed.len(), 23, "README 承诺 23 个工具");
     }
     #[tokio::test]
     async fn unavailable_app_returns_stable_id_and_undispatched_status() {

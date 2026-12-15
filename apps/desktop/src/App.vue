@@ -7,7 +7,7 @@ import {
 } from "naive-ui";
 import {
   ArchiveOutline, CheckmarkCircleOutline, ChevronForwardOutline, DocumentTextOutline, GitCompareOutline,
-  LockClosedOutline, PulseOutline, SearchOutline, ServerOutline, SettingsOutline, ShieldCheckmarkOutline,
+  LockClosedOutline, PulseOutline, SearchOutline, ServerOutline, SettingsOutline, ShieldCheckmarkOutline, SpeedometerOutline, SparklesOutline,
 } from "@vicons/ionicons5";
 import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, type VaultStatus, type PendingApproval } from "./api";
@@ -23,6 +23,8 @@ import { matchesServer, useServersStore } from "./stores/servers";
 
 const pages = {
   servers: { label: "服务器", icon: ServerOutline, view: defineAsyncComponent(() => import("./views/ServersView.vue")) },
+  desk: { label: "AI 工作台", icon: SparklesOutline, view: defineAsyncComponent(() => import("./views/WorkbenchView.vue")) },
+  health: { label: "运维中心", icon: SpeedometerOutline, view: defineAsyncComponent(() => import("./views/HealthView.vue")) },
   tasks: { label: "任务中心", icon: PulseOutline, view: defineAsyncComponent(() => import("./views/TasksView.vue")) },
   approvals: { label: "审批中心", icon: CheckmarkCircleOutline, view: defineAsyncComponent(() => import("./views/ApprovalsView.vue")) },
   audit: { label: "审计日志", icon: DocumentTextOutline, view: defineAsyncComponent(() => import("./views/AuditView.vue")) },
@@ -32,10 +34,25 @@ const pages = {
 };
 type PageKey = keyof typeof pages;
 const navGroups = [
-  { title: "工作区", keys: ["servers", "tasks", "approvals", "audit", "changes"] },
+  { title: "工作区", keys: ["servers", "desk", "health", "tasks", "approvals", "audit", "changes"] },
   { title: "系统管理", keys: ["backup", "settings"] },
 ] as const;
 const page = ref<PageKey>("servers");
+const deskHost = ref("");
+const deskLanding = ref<{ all: boolean }>();
+const deskCount = ref(0);
+let attentionVersion = 0;
+let attentionTimer: number | undefined;
+function scheduleAttention() {
+  if (!unlocked.value || disposed || attentionTimer!=null) return;
+  attentionTimer=window.setTimeout(async()=>{
+    attentionTimer=undefined;
+    const version=++attentionVersion;
+    if (!unlocked.value || disposed) return;
+    const n=await api.workbenchAttention().catch(()=>0);
+    if (version===attentionVersion && unlocked.value && !disposed) deskCount.value=Number.isSafeInteger(n) ? n : 0;
+  },350);
+}
 const navCollapsed = ref(localStorage.getItem("serverdesk.navCollapsed") === "true");
 function toggleNavigation() {
   navCollapsed.value = !navCollapsed.value;
@@ -47,13 +64,12 @@ const booted = ref(false);
 const vaultError = ref(false);
 let vaultVersion = 0;
 const unlocked = computed(() => vault.value?.unlocked === true);
-const approvalCount = ref(0);
 const approvalSnapshot = ref<PendingApproval[] | null>();
+const approvalCount = computed(() => approvalSnapshot.value?.length ?? 0);
 const approvalFocus = ref<{ id: string } | null>(null);
 function updateApprovals(list: PendingApproval[] | null) {
   if (!unlocked.value) return;
   approvalSnapshot.value = list;
-  if (list) approvalCount.value = list.length;
 }
 const auditFailures = ref(0);
 const taskId = ref("");
@@ -72,6 +88,11 @@ async function refreshFailures() {
   auditFailures.value = Math.max(auditFailures.value, count);
 }
 const approvalAlert = ref<InstanceType<typeof ApprovalAlert> | null>(null);
+function refreshApprovals() {
+  // 连续两次失败也必须通知审批页结束加载。重试期间不展示上次失效的快照。
+  if (approvalSnapshot.value === null) approvalSnapshot.value = undefined;
+  void approvalAlert.value?.refresh();
+}
 const activity = useActivityStore();
 const servers = useServersStore();
 const latestActivity = computed(() => activity.entries[0]);
@@ -135,7 +156,9 @@ const results = computed(() => {
     : [];
   return [
     ...matchingServers.map(({ id, name, host, port }) => ({ key: id, label: name, hint: `${host}:${port}`, icon: ServerOutline, target: "servers" as const, serverId: id })),
-    ...pageResults.filter(({ key, label }) => label.includes(keyword) || key.includes(keyword.toLowerCase()))
+    ...pageResults.filter(({ key, label }) => label.includes(keyword) || key.includes(keyword.toLowerCase())
+      || (key === "desk" && ["排查", "服务拓扑", "事件中心", "修复", "复盘", "增强值守", "工作台", "investigate"].some(term => term.includes(keyword.toLowerCase())))
+      || (key === "health" && ["巡检", "健康", "自动值守", "AI 研判", "异常", "inspect_health"].some(term => term.toLowerCase().includes(keyword.toLowerCase()))))
       .map(({ key, label, icon }) => ({ key, label, icon, hint: "页面", target: key, serverId: null })),
   ];
 });
@@ -149,16 +172,21 @@ watch(unlocked, (ready) => {
     // 只通知悬浮窗重新确认锁定状态，不跨窗口传递凭据或资产。
     void emitTo("activity-float", "vault-unlocked").catch(() => {});
     void refreshFailures();
+    scheduleAttention();
     void activity.init(() => unlocked.value).catch(() => {});
     void approvalAlert.value?.refresh();
   } else {
     void emitTo("activity-float", "vault-locked").catch(() => {});
     taskId.value = backupId.value = "";
     activity.clear();
+    ++attentionVersion;
+    deskCount.value=0;
+    window.clearTimeout(attentionTimer);
+    attentionTimer=undefined;
+    deskHost.value = "";
     servers.clear();
     searchOpen.value = false;
     selectedSearchResult = null;
-    approvalCount.value = 0;
     approvalSnapshot.value = undefined;
     approvalFocus.value = null;
     query.value = "";
@@ -168,10 +196,15 @@ watch(unlocked, (ready) => {
 
 const pageBindings = computed(() => {
   if (page.value === "servers") return { focusRequest: focusRequest.value, onFocusHandled: clearFocusRequest };
+  if (page.value === "desk") return { hostId: deskHost.value, landing: deskLanding.value, onTask: openTask, onApprovals: () => navigate("approvals"),
+    onSettings: () => navigate("settings"), onHealth: () => navigate("health"), onServers: () => navigate("servers") };
+  if (page.value === "health") return { onTask: openTask, onSettings: () => navigate("settings"),
+    onInvestigate: (id: string) => { deskHost.value = id; navigate("desk"); },
+    onServer: (id?: string) => { focusRequest.value = id ? { id } : null; navigate("servers"); } };
   if (page.value === "tasks") return { taskId: taskId.value, onOpenBackup: openBackup, onApprovals: () => navigate("approvals"), onAudit: () => navigate("audit"), onServer: (id: string) => { focusRequest.value = { id }; navigate("servers"); } };
   if (page.value === "changes") return { backupId: backupId.value, onTask: openTask };
   if (page.value === "audit") return { onTask: openTask };
-  if (page.value === "approvals") return { snapshot: approvalSnapshot.value, focusRequest: approvalFocus.value, onTask: openTask, onUpdated: () => approvalAlert.value?.refresh(), onOpenAudit: () => navigate("audit") };
+  if (page.value === "approvals") return { snapshot: approvalSnapshot.value, focusRequest: approvalFocus.value, onTask: openTask, onUpdated: refreshApprovals, onOpenAudit: () => navigate("audit") };
   return {};
 });
 
@@ -180,9 +213,17 @@ function clearFocusRequest() {
 }
 
 function navigate(key: PageKey) {
+  if (key !== "desk") { deskHost.value = ""; deskLanding.value=undefined; }
+  scheduleAttention();
   taskId.value = backupId.value = "";
   approvalFocus.value = null;
   page.value = key;
+}
+
+function openIncidents() {
+  deskHost.value="";
+  deskLanding.value={all:true};
+  navigate("desk");
 }
 
 function openSearch() {
@@ -264,6 +305,7 @@ async function lockVault() {
 async function openNotificationPage() {
   const target = await api.takeNotificationPage().catch(() => null);
   if (!target || disposed) return;
+  if (target === "health") return openIncidents();
   if (target === "servers") focusRequest.value = { interrupted: true };
   navigate(target);
 }
@@ -277,6 +319,8 @@ onMounted(() => {
   window.addEventListener("keydown", onShortcut);
   void Promise.allSettled([
     listen("notification-open", openNotificationPage),
+    listen("health-updated", scheduleAttention),
+    listen("workbench-updated", scheduleAttention),
     listen<number>("audit-write-failed", ({ payload }) => { auditFailures.value = Math.max(auditFailures.value, payload); }),
     listen("vault-locked", () => {
       if (vault.value) vault.value = { ...vault.value, unlocked: false };
@@ -284,6 +328,7 @@ onMounted(() => {
     }),
     listen("menu-lock-vault", lockVault),
     listen<string>("navigate", ({ payload }) => {
+      if (payload === "desk-incidents") return openIncidents();
       if (payload.startsWith("task:")) return openTask(payload.slice(5));
       if (payload.startsWith("approval:")) {
         navigate("approvals");
@@ -321,6 +366,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   disposed = true;
+  window.clearTimeout(attentionTimer);
   window.removeEventListener("keydown", onShortcut);
   listeners.forEach((stop) => stop());
   if (pollTimer) window.clearInterval(pollTimer);
@@ -348,11 +394,12 @@ onUnmounted(() => {
                   <n-tooltip v-for="key in group.keys" :key="key" placement="right" :delay="450" :disabled="page === key">
                     <template #trigger>
                       <button class="nav-item" :aria-current="page === key ? 'page' : undefined"
-                        :aria-label="key === 'approvals' && approvalCount ? `审批中心，${approvalCount} 条待审批` : pages[key].label"
+                        :aria-label="key === 'approvals' && approvalCount ? `审批中心，${approvalCount} 条待审批` : key==='desk' && deskCount ? `AI 工作台，${deskCount} 项未确认` : pages[key].label"
                         @click="navigate(key)">
                         <n-icon :component="pages[key].icon" size="19" />
                         <span class="nav-label">{{ pages[key].label }}</span>
                         <span v-if="key === 'approvals' && approvalCount" class="nav-count" aria-hidden="true">{{ approvalCount }}</span>
+                        <span v-if="key === 'desk' && deskCount" class="nav-count" aria-hidden="true">{{ deskCount > 99 ? '99+' : deskCount }}</span>
                       </button>
                     </template>
                     {{ pages[key].label }}

@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ServerDesk",
-  "version": "0.2.8",
+  "version": "0.3.0",
   "identifier": "com.qsmx.serverdesk",
   "build": {
-    "beforeDevCommand": "pnpm dev",
+    "beforeDevCommand": "cargo build --locked -p serverdesk-mcp && node scripts/stage-sidecar.mjs --debug && pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build && cargo build --release -p serverdesk-mcp && node scripts/stage-sidecar.mjs",
+    "beforeBuildCommand": "pnpm build && cargo build --locked --release -p serverdesk-mcp && node scripts/stage-sidecar.mjs --release",
     "frontendDist": "../dist"
   },
   "app": {

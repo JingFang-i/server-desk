@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { NButton, NInput, NInputNumber, NModal, NRadioButton, NRadioGroup, NTag } from "naive-ui";
+import { NButton, NInput, NModal, NRadioButton, NRadioGroup } from "naive-ui";
+import { reviewAttempts, reviewIssue } from "../api/review";
+import ReviewBudget from "./ReviewBudget.vue";
+import ReviewVerdicts from "./ReviewVerdicts.vue";
 import { api, type ReviewConfig, type ReviewTestResult } from "../api";
 
 const props = defineProps<{
@@ -12,6 +15,7 @@ const props = defineProps<{
 const show = defineModel<boolean>("show", { required: true });
 const timeoutMs = defineModel<number>("timeoutMs", { required: true });
 const maxTokens = defineModel<number>("maxTokens", { required: true });
+const retryTruncated = defineModel<boolean>("retryTruncated", { required: true });
 const prompt = defineModel<string>("prompt", { required: true });
 const emit = defineEmits<{ validated: [passed: boolean] }>();
 const mode = ref<"command" | "validation">("command");
@@ -20,10 +24,6 @@ const running = ref(false);
 const result = ref<ReviewTestResult | null>(null);
 const error = ref("");
 let revision = 0;
-const labels: Record<string, string> = {
-  allow: "放行", review: "建议审批", deny: "建议拒绝", approval: "需审批",
-  blocked: "拦截", error: "降级", skipped: "未送审",
-};
 watch(show, (opened) => {
   if (opened) mode.value = props.needsValidation ? "validation" : "command";
 });
@@ -81,19 +81,12 @@ async function run() {
         <p class="hint">可送审的样本会发给上方模型。仅模拟单机命令判定，不连接服务器或执行命令。</p>
       </template>
       <p v-else class="hint">用固定只读样本 <code>uptime</code> 验证当前草稿。模型返回完整的放行判定后，可在设置页保存启用。</p>
+      <div class="hint">超时 {{ config.timeoutMs }} ms · 输出预算 {{ config.maxTokens }} token · {{ config.retryTruncated ? "截断时可提高预算重试一次，可能增加费用" : "截断重试已关闭" }}</div>
       <details class="parameters">
         <summary>调整草稿参数</summary>
-        <div class="fields">
-          <label>超时（ms）
-            <n-input-number :value="timeoutMs" :min="1000" :max="30000" :step="500" @update:value="v => { if (v !== null) timeoutMs = v; }" />
-          </label>
-          <label>输出 token 预算
-            <n-input-number :value="maxTokens" :min="64" :max="4096" :step="64" @update:value="v => { if (v !== null) maxTokens = v; }" />
-          </label>
-        </div>
+        <ReviewBudget v-model:timeout-ms="timeoutMs" v-model:max-tokens="maxTokens" v-model:retry-truncated="retryTruncated" />
         <p class="hint">
-          本地模型（Ollama / LM Studio）建议超时 20000–30000ms、输出预算 512 左右：模型不收尾时会写满预算，
-          预算越大越容易先撞超时。自定义提示词若缺少 JSON 示例，小模型容易一路写下去不收尾。
+          本地模型响应较慢时，可尝试将超时调整到 20000–30000 ms，并在自定义提示词中加入简短的 JSON 示例。
         </p>
         <label>系统提示词
           <n-input v-model:value="prompt" type="textarea" :rows="4" :input-props="{ 'aria-label': '调试系统提示词' }" />
@@ -108,16 +101,16 @@ async function run() {
       </div>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <section v-if="result" class="result" aria-live="polite">
-        <div class="stages">
-          <div v-for="[label, value] in [['静态判定', result.staticVerdict], ['模型判定', result.aiVerdict], ['最终判定', result.finalVerdict]]" :key="label">
-            <span>{{ label }}</span>
-            <n-tag size="small" :bordered="false" :type="value === 'allow' ? 'success' : value === 'blocked' || value === 'deny' ? 'error' : 'warning'">{{ labels[value] }}</n-tag>
-          </div>
-        </div>
+        <ReviewVerdicts :result="result" />
         <strong v-if="mode === 'validation'">{{ result.ok ? "配置验证通过" : "配置验证未通过" }}</strong>
+        <div v-if="result.errorCode" class="issue">
+          <strong>{{ reviewIssue(result.errorCode) }}</strong> <code>{{ result.errorCode }}</code>
+        </div>
         <p v-if="result.error" class="error">{{ result.error }}</p>
         <p v-if="result.reason && result.reason !== result.error">{{ result.reason }}</p>
-        <small v-if="result.aiVerdict !== 'skipped'">{{ result.model || config.model }} · {{ result.latencyMs }} ms</small>
+        <small v-if="result.attempts">
+          {{ result.model || config.model }} · {{ result.latencyMs }} ms · {{ reviewAttempts(result) }}
+        </small>
       </section>
     </div>
   </n-modal>
@@ -126,17 +119,18 @@ async function run() {
 <style scoped>
 .debug-modal { width: min(660px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow: auto; }
 .debug-body { display: grid; gap: 14px; }
-.target, .sample-bar, .run-row, .stages { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.target span, .hint, small, .stages span { color: var(--muted); font-size: 12px; }
+.target, .sample-bar, .run-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.target span, .hint, small { color: var(--muted); font-size: 12px; }
 .target { overflow-wrap: anywhere; }
 .sample-bar { justify-content: space-between; margin-bottom: -8px; }
 p { margin: 0; }
 .parameters, .result { border-top: 1px solid var(--line); padding-top: 12px; }
-summary { cursor: pointer; }
-.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
+summary { cursor: pointer; margin-bottom: 8px; }
 .parameters label, .result { display: grid; gap: 6px; }
 .parameters p { margin-top: 6px; }
-.stages { gap: 24px; margin-bottom: 6px; }
-.stages > div { display: grid; justify-items: start; gap: 4px; }
+.result { overflow-wrap: anywhere; }
+.result p, .error { user-select: text; -webkit-user-select: text; }
+.issue { color: var(--warning); }
+.issue code { font-size: 12px; }
 .error { color: var(--danger); overflow-wrap: anywhere; }
 </style>

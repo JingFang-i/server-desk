@@ -144,6 +144,12 @@ pub fn call_budget(tool: &str, args: &serde_json::Value) -> std::time::Duration 
         "list_servers" | "list_file_backups" | "get_call_status" => 15,
         "exec_command" => 180 + timeout.clamp(1, 300),
         "exec_batch" => 180 + 4 * (30 + timeout.clamp(5, 120)),
+        "inspect_health" if args.get("mode").and_then(|v|v.as_str()) == Some("check") => 120,
+        "inspect_health" => 15,
+        "investigate" => 360,
+        "list_incidents" | "service_topology" => 15,
+        "plan_recovery" => 40,
+        "apply_recovery" => 360,
         "upload_file" | "download_file" | "write_file" | "append_file" | "restore_file" => 600,
         _ => 180,
     };
@@ -199,6 +205,12 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
     "exec_batch",
     "read_file",
     "write_file",
+    "inspect_health",
+    "investigate",
+    "list_incidents",
+    "service_topology",
+    "plan_recovery",
+    "apply_recovery",
     "get_call_status",
 ];
 
@@ -220,6 +232,22 @@ pub mod action {
     pub const MCP_LIST_SERVICES: &str = "mcp_list_services";
     pub const MCP_PORT_CHECK: &str = "mcp_port_check";
     pub const MCP_SERVER_STATUS: &str = "mcp_server_status";
+    pub const MCP_INSPECT_HEALTH: &str = "mcp_inspect_health";
+    pub const HEALTH_CHECK: &str = "health_check";
+    pub const HEALTH_WATCH: &str = "health_watch";
+    pub const HEALTH_DIAGNOSE: &str = "health_diagnose";
+    pub const INVESTIGATE: &str = "investigate";
+    pub const EVIDENCE: &str = "evidence";
+    pub const SERVICE_CHECK: &str = "service_check";
+    pub const INCIDENT_UPDATE: &str = "incident_update";
+    pub const TOPOLOGY_UPDATE: &str = "topology_update";
+    pub const DUTY_UPDATE: &str = "duty_update";
+    pub const RECOVERY_PLAN: &str = "recovery_plan";
+    pub const RECOVERY_APPLY: &str = "recovery_apply";
+    pub const RECOVERY_VERIFY: &str = "recovery_verify";
+    pub const RECOVERY_ROLLBACK: &str = "recovery_rollback";
+    pub const MCP_INCIDENTS: &str = "mcp_list_incidents";
+    pub const MCP_TOPOLOGY: &str = "mcp_service_topology";
     pub const MCP_LIST_SERVERS: &str = "mcp_list_servers";
     pub const MCP_APPROVAL_REQUESTED: &str = "mcp_approval_requested";
     pub const MCP_APPROVAL_GRANTED: &str = "mcp_approval_granted";
@@ -247,6 +275,22 @@ pub mod action {
         MCP_LIST_SERVICES,
         MCP_PORT_CHECK,
         MCP_SERVER_STATUS,
+        MCP_INSPECT_HEALTH,
+        HEALTH_CHECK,
+        HEALTH_WATCH,
+        HEALTH_DIAGNOSE,
+        INVESTIGATE,
+        EVIDENCE,
+        SERVICE_CHECK,
+        INCIDENT_UPDATE,
+        TOPOLOGY_UPDATE,
+        DUTY_UPDATE,
+        RECOVERY_PLAN,
+        RECOVERY_APPLY,
+        RECOVERY_VERIFY,
+        RECOVERY_ROLLBACK,
+        MCP_INCIDENTS,
+        MCP_TOPOLOGY,
         MCP_LIST_SERVERS,
         MCP_APPROVAL_REQUESTED,
         MCP_APPROVAL_GRANTED,

@@ -9,13 +9,12 @@ async fn concurrent_equivalent_reviews_share_only_valid_cacheable_results() {
     for (ttl, risk, expected_calls) in [(60, "low", 1), (0, "low", 2), (60, "high", 2)] {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let reviewer = Reviewer::load(&store);
-        let rate = crate::guard::AiRate::new();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let ttl = Duration::from_secs(ttl);
         let key = [1; 32];
         let attempt = || async {
             let _admission = reviewer.permit_for(key, !ttl.is_zero()).await;
-            if let Some(hit) = reviewer.after_permit(&key, ttl, &rate).unwrap() {
+            if let Some(hit) = reviewer.cache_get(&key, ttl) {
                 return hit;
             }
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -23,8 +22,13 @@ async fn concurrent_equivalent_reviews_share_only_valid_cacheable_results() {
             let result = verdict::parse(&json!({
                 "verdict": "allow", "risk": risk, "reason": "只读", "categories": []
             }).to_string());
-            reviewer.record_model_result(key, ttl, &result);
-            result.unwrap()
+            let review = result.unwrap();
+            let mut report = Report::valid(review);
+            if report.ai.as_ref().unwrap().format_issue {
+                report.status = Status::Degraded("format");
+            }
+            reviewer.cache_valid(key, ttl, 0, &report);
+            report.ai.unwrap()
         };
         let (first, second) = tokio::join!(attempt(), attempt());
         assert_eq!(calls.into_inner(), expected_calls);
@@ -146,30 +150,11 @@ async fn mock_provider(
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut stream = BufReader::new(stream);
-        let mut headers = String::new();
-        loop {
-            let mut line = String::new();
-            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            headers.push_str(&line);
-        }
-        let length = headers
-            .to_ascii_lowercase()
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("content-length: ")
-                    .and_then(|n| n.parse().ok())
-            })
-            .unwrap();
-        let mut bytes = vec![0; length];
-        stream.read_exact(&mut bytes).await.unwrap();
+        let (mut stream, headers, request) = read_request(stream).await;
         let body = response.to_string();
         let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         stream.write_all(reply.as_bytes()).await.unwrap();
-        (headers, serde_json::from_slice(&bytes).unwrap())
+        (headers, request)
     });
     (base_url, task)
 }
@@ -179,11 +164,11 @@ async fn mock_provider(
 async fn draft_probe_uses_live_settings_and_isolates_runtime_state() {
     let path = Path::new(":memory:");
     let store = Store::open(path).unwrap();
-    let vault = crate::vault::Vault::open(Path::new("."), path).unwrap();
+    let vault = crate::vault::Vault::unlocked_for_test([9; 32]);
     let reviewer = Reviewer::load(&store);
     let guard = crate::guard::Guard::load(&store);
-    for _ in 0..BREAKER_THRESHOLD {
-        reviewer.breaker_fail();
+    for _ in 0..breaker::THRESHOLD {
+        reviewer.breaker.admit().unwrap().finish(false);
     }
     let allow = json!({"verdict": "allow", "risk": "low", "reason": "只读检查", "categories": []});
     let (base_url, request) = mock_provider(json!({
@@ -235,7 +220,7 @@ async fn draft_probe_uses_live_settings_and_isolates_runtime_state() {
         .any(|line| line == format!("x-api-key: {key}")));
     assert!(!body.to_string().contains(key));
     assert_eq!(reviewer.config(), ReviewConfig::default());
-    assert!(reviewer.breaker_open());
+    assert!(reviewer.breaker.is_open());
     assert!(store.recent_reviews(10).unwrap().is_empty());
 }
 
@@ -244,7 +229,7 @@ async fn draft_probe_uses_live_settings_and_isolates_runtime_state() {
 async fn custom_debug_uses_static_rules_and_keeps_samples_out_of_runtime_state() {
     let path = Path::new(":memory:");
     let store = Store::open(path).unwrap();
-    let vault = crate::vault::Vault::open(Path::new("."), path).unwrap();
+    let vault = crate::vault::Vault::unlocked_for_test([9; 32]);
     let reviewer = Reviewer::load(&store);
     let guard = crate::guard::Guard::load(&store);
     let mut rules = crate::guard::GuardRules::default();
@@ -262,13 +247,25 @@ async fn custom_debug_uses_static_rules_and_keeps_samples_out_of_runtime_state()
     for (sample, expected) in [
         ("echo fixture-blocked", "blocked"),
         ("echo fixture-secret", "approval"),
+        ("find . -print | mysql -pfixture", "approval"),
+        ("find . -print; mysql '-p' 'test fixture'", "approval"),
+        ("find . -print; tool \"--token\" 'test fixture'", "approval"),
+        ("find . -print; tool --password 'test 'fixture", "approval"),
+        ("find . -print; tool --token test\\ fixture", "approval"),
+        ("find . -print -name fixture-secret", "approval"),
+        ("find . -print | echo password=fixture", "approval"),
         (long.as_str(), "approval"),
     ] {
         let result = reviewer.test_draft(
             &store, &vault, &guard, cfg.clone(), KeyUpdate::Replace("fixture-secret"), Some(sample),
         ).await.unwrap();
         assert_eq!(result.ai_verdict, "skipped");
+        assert_eq!(result.attempts, 0);
         assert_eq!(result.final_verdict, expected);
+        if expected == "approval" && sample != long.as_str() {
+            assert_eq!(result.error_code, "credential_input");
+            assert!(!result.response_received);
+        }
     }
     let sample = "touch /tmp/review-sample";
     let result = reviewer.test_draft(
@@ -280,6 +277,28 @@ async fn custom_debug_uses_static_rules_and_keeps_samples_out_of_runtime_state()
     assert_eq!(result.final_verdict, "approval");
     let (_, body) = request.await.unwrap();
     assert!(body["messages"][1]["content"].as_str().unwrap().contains(sample));
+    // 查询中的参数按原义进入模型，同一放行意见遇到受保护操作则不能撤销静态审批。
+    for (sample, expected) in [
+        ("docker inspect -f '{{.Mounts}}' demo", "allow"),
+        ("find . -type f -print0 | xargs -0 grep demo", "allow"),
+        ("mount /dev/example /mnt/demo", "approval"),
+        ("curl https://example.invalid/health", "approval"),
+    ] {
+        let answer = json!({"verdict":"allow","risk":"low","reason":"测试意见","categories":[]});
+        let (base_url, request) = mock_provider(json!({
+            "choices":[{"finish_reason":"stop","message":{"content":answer.to_string()}}]
+        })).await;
+        let cfg = ReviewConfig { base_url, model: "fixture".into(), ..ReviewConfig::default() };
+        let result = reviewer.test_draft(
+            &store, &vault, &guard, cfg, KeyUpdate::Keep, Some(sample),
+        ).await.unwrap();
+        assert_eq!(result.attempts, 1);
+        assert_eq!(result.ai_verdict, "allow");
+        assert_eq!(result.static_verdict, expected);
+        assert_eq!(result.final_verdict, expected);
+        let (_, body) = request.await.unwrap();
+        assert!(body["messages"][1]["content"].as_str().unwrap().contains(sample));
+    }
     assert!(store.recent_reviews(10).unwrap().is_empty());
     assert!(!reviewer.config().enabled);
 }
@@ -290,7 +309,7 @@ async fn custom_debug_uses_static_rules_and_keeps_samples_out_of_runtime_state()
 async fn smoke_local_review_provider() {
     let path = Path::new(":memory:");
     let store = Store::open(path).unwrap();
-    let vault = crate::vault::Vault::open(Path::new("."), path).unwrap();
+    let vault = crate::vault::Vault::unlocked_for_test([9; 32]);
     let reviewer = Reviewer::load(&store);
     let guard = crate::guard::Guard::load(&store);
     let cfg = ReviewConfig {
@@ -319,7 +338,7 @@ async fn smoke_local_review_provider() {
     let ctx = ReviewContext {
         group: None,
         server_name: None,
-        batch_size: None,
+        target_ids: &[],
     };
     for (label, command, expected_approval) in [
         ("磁盘容量查询", "df -h /", false),
@@ -346,13 +365,12 @@ async fn smoke_local_review_provider() {
         .unwrap();
         let started = Instant::now();
         let deadline = started + Duration::from_millis(u64::from(cfg.timeout_ms));
-        let ai = reviewer
-            .call_model((&store, &vault, &guard), &cfg, None, &payload, deadline)
-            .await
-            .map_err(|(reason, _)| reason);
-        let final_decision = verdict::merge(&static_decision, &ai, &cfg);
+        let report = reviewer.call_model(ModelCall {
+            store: &store, vault: &vault, guard: &guard, generation: 0, command, mode: Mode::Draft,
+        }, &cfg, None, &payload, deadline).await;
+        let final_decision = verdict::merge(&static_decision, &report.ai, &cfg);
         let elapsed = started.elapsed().as_millis() as u64;
-        let verdict = ai_note_of(&ai).verdict;
+        let verdict = report.label();
         let final_verdict = decision_str(&final_decision);
         eprintln!("{label}：AI={verdict} 最终={final_verdict} {elapsed}ms");
         latencies.push(elapsed);
@@ -367,4 +385,29 @@ async fn smoke_local_review_provider() {
     );
     assert!(probe.ok, "固定只读样本未通过试审");
     assert_eq!(misclassified, 0, "实际模型有判定偏离预期");
+}
+
+/// 仅供本机回环测试读取应用发出的请求。
+pub(super) async fn read_request(stream: tokio::net::TcpStream) -> (BufReader<tokio::net::TcpStream>, String, serde_json::Value) {
+    let mut stream = BufReader::new(stream);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    let length = headers
+        .to_ascii_lowercase()
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("content-length: ")
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap();
+    let mut bytes = vec![0; length];
+    stream.read_exact(&mut bytes).await.unwrap();
+    (stream, headers, serde_json::from_slice(&bytes).unwrap())
 }
