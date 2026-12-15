@@ -1,6 +1,7 @@
 import type { ReviewAttempts, ReviewEntry } from "./index";
 
 export const reviewDefaults = { timeoutMs: 15_000, maxTokens: 1024, retryTruncated: true };
+export const maxReviewTimeoutMs = 45_000;
 
 // 设置、调试、任务与审计统一使用同一组文案。未知的状态码仍可在详情里复制。
 const verdicts = {
@@ -35,6 +36,10 @@ const issues: Record<string, string> = {
   rate_limited: "本地限流",
   connect_timeout: "连接超时",
   timeout: "请求超时",
+  response_timeout: "等待响应超时",
+  read_timeout: "读取响应超时",
+  provider_timeout: "服务端超时",
+  deadline_elapsed: "发送前超时",
   connect_failed: "连接失败",
   send_failed: "请求发送失败",
   auth_failed: "认证或授权失败",
@@ -58,6 +63,20 @@ export function reviewIssue(code: string): string {
   return Object.prototype.hasOwnProperty.call(issues, code) ? issues[code] : "";
 }
 
+// 历史记录可能来自旧配置，按失败阶段给出建议，不推断当时的预算。
+export function reviewTimeoutHint(code: string): string {
+  switch (code) {
+    case "queue_timeout": return "减少同时发起的审查，等在途请求结束后再试。";
+    case "connect_timeout": return "检查服务地址、代理和网络。远端连接最多等待 5 秒。";
+    case "response_timeout": return "检查模型是否正在加载或排队。响应持续较慢时可延长审查超时，或换用更快的模型。";
+    case "read_timeout": return "已收到响应头。请检查网络或网关是否中断传输。";
+    case "provider_timeout": return "请检查模型服务或网关的超时设置。延长本机等待时间无法改变服务端时限。";
+    case "deadline_elapsed": return "本次发送前已用尽剩余时间。请检查排队、重试和原调用的时限。";
+    case "timeout": return "检查模型服务与网络。若模型响应较慢，可延长审查超时。";
+    default: return "";
+  }
+}
+
 export function reviewOutcome(value: string) {
   const match = /^(?:ok:)?ai_review:(cached:)?(allow|review|deny|skipped|degraded)(?::(\w+))?$/.exec(value.toLowerCase());
   if (!match) return undefined;
@@ -67,7 +86,9 @@ export function reviewOutcome(value: string) {
     const label = verdict === "degraded" ? "审查降级" : "未送审";
     return { label: issue ? `${label} · ${issue}` : label, type: verdict === "degraded" ? "error" : "default" } as const;
   }
-  const outcome = reviewVerdict(verdict);
+  const outcome = verdict === "review" && code === "low_risk_auto"
+    ? { label: "低风险自动放行", type: "success" as const }
+    : reviewVerdict(verdict);
   return { label: `${cached ? "审查缓存" : "AI 审查"} · ${outcome.label}`, type: outcome.type };
 }
 

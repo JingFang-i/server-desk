@@ -45,9 +45,10 @@ impl ClientError {
             Self::InvalidEndpoint => "invalid_endpoint",
             Self::RequestBuild => "request_build",
             Self::ConnectTimeout => "connect_timeout",
-            Self::DeadlineElapsed | Self::Timeout | Self::ReadTimeout | Self::Http(408) => {
-                "timeout"
-            }
+            Self::DeadlineElapsed => "deadline_elapsed",
+            Self::Timeout => "response_timeout",
+            Self::ReadTimeout => "read_timeout",
+            Self::Http(408 | 504) => "provider_timeout",
             Self::ConnectFailed => "connect_failed",
             Self::SendFailed => "send_failed",
             Self::Http(401 | 403) => "auth_failed",
@@ -69,7 +70,7 @@ impl ClientError {
             Self::RequestBuild => "无法构造审查请求，请检查地址和 API Key 格式",
             Self::DeadlineElapsed => "发送前已用尽审查等待时间",
             Self::ConnectTimeout => "连接审查服务超时，请检查网络和服务地址",
-            Self::Timeout => "等待审查响应超时，请检查服务延迟或调大审查超时",
+            Self::Timeout => "等待审查服务返回响应头超时",
             Self::ConnectFailed => "无法连接审查服务，请检查网络和服务地址",
             Self::SendFailed => "审查请求发送失败，请检查网络和服务状态",
             Self::Http(status) => {
@@ -77,12 +78,13 @@ impl ClientError {
                     401 | 403 => "审查服务拒绝访问，请检查 API Key 和模型权限",
                     408 => "审查服务报告请求超时",
                     429 => "审查服务限流，请检查配额或稍后再试",
+                    504 => "网关等待上游模型服务超时",
                     500..=599 => "审查服务暂时不可用",
                     _ => "审查服务请求失败，请检查接口协议、模型和参数",
                 };
                 return format!("{reason}（HTTP {status}）");
             }
-            Self::ReadTimeout => "读取审查响应超时，请检查网络或调大审查超时",
+            Self::ReadTimeout => "已收到响应头，读取审查正文超时",
             Self::ReadFailed => "读取审查响应失败",
             Self::ResponseTooLarge => "审查响应超过 64 KiB",
             Self::InvalidEncoding => "审查响应编码无效，需要 UTF-8",
@@ -426,19 +428,20 @@ mod tests {
         for (error, code, received, failure) in [
             (InvalidEndpoint, "invalid_endpoint", false, false),
             (RequestBuild, "request_build", false, false),
-            (DeadlineElapsed, "timeout", false, false),
+            (DeadlineElapsed, "deadline_elapsed", false, false),
             (ConnectTimeout, "connect_timeout", false, true),
-            (Timeout, "timeout", false, true),
+            (Timeout, "response_timeout", false, true),
             (ConnectFailed, "connect_failed", false, true),
             (SendFailed, "send_failed", false, true),
             (Http(400), "http_error", true, false),
             (Http(401), "auth_failed", true, false),
             (Http(403), "auth_failed", true, false),
             (Http(404), "http_error", true, false),
-            (Http(408), "timeout", true, true),
+            (Http(408), "provider_timeout", true, true),
             (Http(429), "provider_rate_limited", true, true),
             (Http(503), "provider_unavailable", true, true),
-            (ReadTimeout, "timeout", true, true),
+            (Http(504), "provider_timeout", true, true),
+            (ReadTimeout, "read_timeout", true, true),
             (ReadFailed, "read_failed", true, true),
             (ResponseTooLarge, "response_too_large", true, false),
             (InvalidEncoding, "invalid_encoding", true, false),

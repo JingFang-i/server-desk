@@ -190,10 +190,79 @@ fn duplicate_configuration_fields_cannot_silently_disable_review() {
     for invalid in [
         r#"{"enabled":true,"enabled":false}"#,
         r#"{"enabled":false,"maxTokens":512,"maxTokens":1024}"#,
+        r#"{"enabled":false,"lowRiskManualApproval":true,"low_risk_manual_approval":false}"#,
     ] {
         store.set_meta(config::META_CONFIG, invalid).unwrap();
         assert!(Reviewer::load(&store).load_error().is_some());
     }
+}
+
+#[test]
+fn disabling_low_risk_approval_requires_current_consent() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let vault = crate::vault::Vault::unlocked_for_test([7; 32]);
+    let guard = crate::guard::Guard::load(&store);
+    let reviewer = Reviewer::load(&store);
+    let save = |cfg: ReviewConfig, acknowledged| {
+        reviewer.save_draft(
+            &store,
+            &vault,
+            &guard,
+            cfg,
+            KeyUpdate::Keep,
+            SaveOptions {
+                saved_action: None,
+                low_risk_acknowledged: acknowledged,
+            },
+        )
+    };
+    let mut cfg = ReviewConfig {
+        enabled: true,
+        model: "fixture".into(),
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        low_risk_manual_approval: false,
+        ..Default::default()
+    };
+    let generation = || reviewer.request_settings(&store, &vault).1;
+    let initial = generation();
+    assert!(!reviewer.low_risk_authorized(initial));
+    assert!(save(cfg.clone(), false).unwrap_err().contains("免责声明"));
+    assert_eq!(generation(), initial);
+    assert!(reviewer.config().low_risk_manual_approval);
+    assert!(store.get_meta(config::META_CONFIG).unwrap().is_none());
+
+    assert_eq!(save(cfg.clone(), true).unwrap(), cfg);
+    let first_consent = generation();
+    assert!(first_consent > initial);
+    assert!(reviewer.low_risk_authorized(first_consent));
+    let info = Reviewer::load(&store).info(&store, &vault);
+    let wire = serde_json::to_value(info).unwrap();
+    assert_eq!(wire["lowRiskManualApproval"], false);
+    assert!(wire.get("lowRiskAcknowledged").is_none());
+    cfg.timeout_ms += 100;
+    save(cfg.clone(), false).unwrap();
+    assert!(!reviewer.low_risk_authorized(first_consent));
+    assert!(reviewer.low_risk_authorized(generation()));
+    assert_eq!(config::load_config(&store).unwrap(), cfg);
+
+    // 暂停后重新启用也需确认，普通编辑、恢复人工审批则始终可用。
+    cfg.enabled = false;
+    save(cfg.clone(), false).unwrap();
+    assert!(!reviewer.low_risk_authorized(generation()));
+    cfg.enabled = true;
+    assert!(save(cfg.clone(), false).is_err());
+    assert!(!Reviewer::load(&store).config().enabled);
+    save(cfg.clone(), true).unwrap();
+    let reenabled = generation();
+    assert!(reviewer.low_risk_authorized(reenabled));
+    let stale = cfg.clone();
+    cfg.low_risk_manual_approval = true;
+    save(cfg.clone(), false).unwrap();
+    assert!(!reviewer.low_risk_authorized(reenabled));
+    assert!(!reviewer.low_risk_authorized(generation()));
+    assert!(save(stale, false).is_err());
+    assert_eq!(reviewer.config(), cfg);
+    assert_eq!(config::load_config(&store).unwrap(), cfg);
 }
 
 #[test]
@@ -209,6 +278,7 @@ fn disabled_recovery_preserves_hidden_settings_and_cannot_clear_a_healthy_key() 
         timeout_ms: 4500,
         max_tokens: 128,
         retry_truncated: false,
+        low_risk_manual_approval: false,
         ..Default::default()
     };
     config::save_config(&store, &saved, Some("unreadable")).unwrap();
@@ -218,6 +288,7 @@ fn disabled_recovery_preserves_hidden_settings_and_cannot_clear_a_healthy_key() 
     let mut hidden: ReviewConfig =
         serde_json::from_value(serde_json::to_value(info).unwrap()).unwrap();
     hidden.enabled = false;
+    hidden.low_risk_manual_approval = true;
     assert!(hidden.validate().is_err());
     let clear = || {
         reviewer.save_draft(
@@ -226,7 +297,10 @@ fn disabled_recovery_preserves_hidden_settings_and_cannot_clear_a_healthy_key() 
             &guard,
             hidden.clone(),
             KeyUpdate::Clear,
-            Some(SavedAction::ClearUnreadable),
+            SaveOptions {
+                saved_action: Some(SavedAction::ClearUnreadable),
+                ..Default::default()
+            },
         )
     };
     assert!(clear().is_err(), "启用中不允许清除");
@@ -237,7 +311,10 @@ fn disabled_recovery_preserves_hidden_settings_and_cannot_clear_a_healthy_key() 
             &guard,
             hidden.clone(),
             KeyUpdate::Keep,
-            Some(SavedAction::Disable),
+            SaveOptions {
+                saved_action: Some(SavedAction::Disable),
+                ..Default::default()
+            },
         )
         .unwrap();
     saved.enabled = false;
@@ -258,7 +335,7 @@ fn disabled_recovery_preserves_hidden_settings_and_cannot_clear_a_healthy_key() 
             &guard,
             saved.clone(),
             KeyUpdate::Replace("fixture-healthy-key"),
-            None,
+            SaveOptions::default(),
         )
         .unwrap();
     assert!(clear().is_err(), "过期的清除操作不能误删新密钥");
@@ -304,7 +381,14 @@ async fn public_configuration_is_checked_before_saving_or_sending() {
         },
     ] {
         let err = reviewer
-            .save_draft(&store, &vault, &guard, cfg.clone(), KeyUpdate::Keep, None)
+            .save_draft(
+                &store,
+                &vault,
+                &guard,
+                cfg.clone(),
+                KeyUpdate::Keep,
+                SaveOptions::default(),
+            )
             .unwrap_err();
         assert!(!err.contains("fixture-sensitive-value"));
         assert!(store.get_meta(config::META_CONFIG).unwrap().is_none());

@@ -100,7 +100,7 @@ pub struct ReviewConfig {
     pub base_url: String,
     pub model: String,
     pub protocol: Protocol,
-    /// 单次审查请求总超时（毫秒），保存时钳制到 1000–30000
+    /// 单次命令审查总超时（毫秒），保存时钳制到 1000–45000。
     #[serde(alias = "timeout_ms")]
     pub timeout_ms: u32,
     /// 送审文本（脱敏后）长度上限（字节），保存时钳制到 1024–65536
@@ -118,6 +118,9 @@ pub struct ReviewConfig {
     pub failure_policy: FailurePolicy,
     #[serde(alias = "deny_mode")]
     pub deny_mode: DenyMode,
+    /// 保留原有人工审批。缺失此项的旧配置不能默认开启低风险自动处理。
+    #[serde(alias = "low_risk_manual_approval")]
+    pub low_risk_manual_approval: bool,
     /// Phase 2 预留：文件类工具（write/append/upload）是否送审
     #[serde(alias = "review_files")]
     pub review_files: bool,
@@ -153,6 +156,7 @@ impl Default for ReviewConfig {
             retry_truncated: true,
             failure_policy: FailurePolicy::default(),
             deny_mode: DenyMode::default(),
+            low_risk_manual_approval: true,
             review_files: false,
             send_server_context: false,
             cache_ttl_secs: 1800,
@@ -186,9 +190,8 @@ impl ReviewConfig {
     pub fn normalized(mut self) -> Self {
         self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
         self.model = self.model.trim().to_string();
-        // 上限 30s：本地小模型（Ollama/LM Studio）首 token 前要评估 2K+ token 的提示词，
-        // 且模型不收尾时输出预算远大于云端，4~15s 会在模型还在生成时被判超时。
-        self.timeout_ms = self.timeout_ms.clamp(1000, 30000);
+        // 慢网关允许更长的等待。单机调用的 180 秒额外预算仍为审批和建连留出 135 秒。
+        self.timeout_ms = self.timeout_ms.clamp(1_000, 45_000);
         self.max_input_bytes = self.max_input_bytes.clamp(1024, 65536);
         self.max_tokens = self.max_tokens.clamp(64, 4096);
         self.cache_ttl_secs = self.cache_ttl_secs.min(86400);
@@ -365,6 +368,7 @@ pub struct ReviewInfo {
     pub approval_stats: Option<crate::approvals::ApprovalStats>,
     pub failure_policy: FailurePolicy,
     pub deny_mode: DenyMode,
+    pub low_risk_manual_approval: bool,
     pub review_files: bool,
     pub send_server_context: bool,
     pub cache_ttl_secs: u64,
@@ -408,6 +412,7 @@ impl ReviewInfo {
             approval_stats: None,
             failure_policy: cfg.failure_policy,
             deny_mode: cfg.deny_mode,
+            low_risk_manual_approval: cfg.low_risk_manual_approval,
             review_files: cfg.review_files,
             send_server_context: cfg.send_server_context,
             cache_ttl_secs: cfg.cache_ttl_secs,
@@ -429,6 +434,7 @@ mod tests {
         let c = ReviewConfig::default();
         assert!(!c.enabled, "默认关闭：未配置时行为与 R7 一致");
         assert_eq!(c.deny_mode, DenyMode::Escalate, "D1：deny 转人工审批");
+        assert!(c.low_risk_manual_approval);
         assert_eq!(
             c.failure_policy,
             FailurePolicy::Escalate,
@@ -443,6 +449,7 @@ mod tests {
         c.failure_policy = FailurePolicy::Block;
         c.retry_truncated = false;
         c.deny_mode = DenyMode::Reject;
+        c.low_risk_manual_approval = false;
         c.protocol = Protocol::Anthropic;
         let json = serde_json::to_string(&c).unwrap();
         let back: ReviewConfig = serde_json::from_str(&json).unwrap();
@@ -479,6 +486,7 @@ mod tests {
         assert_eq!(info["retryTruncated"], true);
         assert_eq!(info["timeoutMs"], 8500);
         assert_eq!(info["failurePolicy"], "block");
+        assert_eq!(info["lowRiskManualApproval"], true);
         assert_eq!(info["sendServerContext"], true);
         let request: ReviewConfig = serde_json::from_value(info).unwrap();
         assert_eq!(request, saved);
@@ -491,15 +499,16 @@ mod tests {
         assert_eq!(back.timeout_ms, 15_000);
         assert_eq!(back.max_tokens, 1024);
         assert!(back.retry_truncated);
+        assert!(back.low_risk_manual_approval);
         assert_eq!(back.deny_mode, DenyMode::Escalate);
     }
 
     #[test]
-    fn normalized_allows_long_timeout_for_local_models() {
-        // 本地小模型首 token 前要评估长提示词，超时上限放宽到 30s。
-        let mut c = ReviewConfig::default();
-        c.timeout_ms = 999_999;
-        assert_eq!(c.normalized().timeout_ms, 30000);
+    fn longer_model_timeout_is_explicit_and_bounded() {
+        for (requested, expected) in [(15_000, 15_000), (30_000, 30_000), (42_500, 42_500), (999_999, 45_000)] {
+            let c = ReviewConfig { timeout_ms: requested, ..Default::default() };
+            assert_eq!(c.normalized().timeout_ms, expected);
+        }
     }
 
     #[test]

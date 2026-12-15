@@ -292,6 +292,8 @@ export interface ReviewConfig {
   retryTruncated: boolean;
   failurePolicy: ReviewFailurePolicy;
   denyMode: ReviewDenyMode;
+  /** 低风险只读查询被模型建议复核时仍需人工审批。旧配置默认开启。 */
+  lowRiskManualApproval: boolean;
   reviewFiles: boolean;
   /** 是否把服务器分组/名称一并发给模型（D3：默认 false） */
   sendServerContext: boolean;
@@ -484,8 +486,11 @@ export const api = {
   approvalNotificationTest: () => invoke<string>("approval_notification_test"),
   // AI 智能审查（R8）
   aiReviewInfo: () => invoke<ReviewInfo>("ai_review_info"),
-  aiReviewSave: (config: ReviewConfig, apiKey?: string, clearKey = false, savedAction?: "disable" | "clearUnreadable") =>
-    invoke<ReviewInfo>("ai_review_save", { config, apiKey: apiKey ?? null, clearKey, savedAction: savedAction ?? null }),
+  aiReviewSave: (config: ReviewConfig, apiKey?: string, clearKey = false,
+    savedAction?: "disable" | "clearUnreadable", lowRiskAcknowledged = false) =>
+    invoke<ReviewInfo>("ai_review_save", {
+      config, apiKey: apiKey ?? null, clearKey, savedAction: savedAction ?? null, lowRiskAcknowledged,
+    }),
   aiReviewTest: (config: ReviewConfig, apiKey?: string, clearKey = false, sample?: string) =>
     invoke<ReviewTestResult>("ai_review_test", { config, apiKey: apiKey ?? null, clearKey, sample: sample ?? null }),
   aiReviewRecent: (limit?: number) => invoke<ReviewEntry[]>("ai_review_recent", { limit }),

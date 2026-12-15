@@ -9,6 +9,7 @@ import {
   NIcon,
   NInput,
   NInputNumber,
+  NModal,
   NSelect,
   NSwitch,
   NTag,
@@ -128,6 +129,33 @@ const debuggerOpen = ref(false);
 const draftValidated = ref(false);
 let rvDraftVersion = 0;
 
+// 确认仅属于当次草稿。重新启用 AI 时，即使上次关闭了低风险人工审批，也先恢复人工审批。
+const rvLowRiskChoice = ref<"manual" | "acknowledged">();
+const rvLowRiskConfirming = ref(false);
+const rvSavedLowRiskManual = computed(() => rv.value?.lowRiskManualApproval !== false);
+const rvLowRiskManual = computed(() => !rvEnabled.value || (rvLowRiskChoice.value
+  ? rvLowRiskChoice.value === "manual"
+  : rvSavedLowRiskManual.value || !rv.value?.enabled));
+const rvCanChangeLowRisk = computed(() => !!rv.value && rvEnabled.value && !rv.value.keyUnreadable &&
+  !rvLoading.value && !rvSaving.value);
+
+watch(rvEnabled, () => {
+  rvLowRiskConfirming.value = false;
+  rvLowRiskChoice.value = undefined;
+}, { flush: "sync" });
+
+function changeLowRisk(manual: boolean) {
+  if (!rvCanChangeLowRisk.value) return;
+  if (manual) rvLowRiskChoice.value = "manual";
+  else rvLowRiskConfirming.value = true;
+}
+
+function acknowledgeLowRisk() {
+  if (!rvLowRiskConfirming.value || !rvCanChangeLowRisk.value) return;
+  rvLowRiskChoice.value = "acknowledged";
+  rvLowRiskConfirming.value = false;
+}
+
 const providerPresets: {
   label: string; baseUrl: string; model: string; protocol?: ReviewProtocol;
 }[] = [
@@ -225,6 +253,7 @@ const rvDraft = computed<Omit<ReviewConfig, "enabled">>(() => ({
   retryTruncated: rvRetryTruncated.value,
   failurePolicy: rvFailurePolicy.value as ReviewConfig["failurePolicy"],
   denyMode: rvDenyMode.value as ReviewConfig["denyMode"],
+  lowRiskManualApproval: rvLowRiskManual.value,
   reviewFiles: rv.value?.reviewFiles ?? false,
   sendServerContext: rvSendCtx.value,
   cacheTtlSecs: rv.value?.cacheTtlSecs ?? 1800,
@@ -254,7 +283,7 @@ const rvNeedsTest = computed(() => {
 const rvSaveNeedsTest = computed(() => !rv.value?.keyUnreadable && rvNeedsTest.value && !draftValidated.value);
 const rvCanSave = computed(() => {
   const info = rv.value;
-  if (!info || rvSaving.value) return false;
+  if (!info || rvSaving.value || rvLowRiskConfirming.value) return false;
   if (info.keyUnreadable) return !rvEnabled.value && (info.enabled || rvClearKey.value);
   return !rvSaveNeedsTest.value;
 });
@@ -268,10 +297,11 @@ async function saveReview() {
   const cfg: ReviewConfig = { ...(savedAction ? saved : rvDraft.value), enabled };
   const key = savedAction ? undefined : rvKeyInput.value.trim() || undefined;
   const clear = savedAction !== "disable" && rvClearKey.value;
+  const acknowledged = !savedAction && rvLowRiskChoice.value === "acknowledged";
   const version = rvDraftVersion;
   rvSaving.value = true;
   try {
-    const info = await api.aiReviewSave(cfg, key, clear, savedAction);
+    const info = await api.aiReviewSave(cfg, key, clear, savedAction, acknowledged);
     if (saved.keyUnreadable || info.keyUnreadable || (!savedAction && version === rvDraftVersion)) {
       fillReviewForm(info);
     } else {
@@ -289,6 +319,8 @@ async function saveReview() {
   } catch (e) {
     message.error(String(e));
   } finally {
+    // 保存失败时显示实际策略。不得在下次保存其他字段时沿用旧确认。
+    rvLowRiskChoice.value = undefined;
     rvSaving.value = false;
   }
 }
@@ -753,6 +785,40 @@ async function copy(text: string, label: string) {
         <n-button v-if="!rv && !rvLoading" size="small" @click="loadReview">重新读取</n-button>
         <n-switch v-if="rv && (!rv.keyUnreadable || rv.enabled)" v-model:value="rvEnabled" :disabled="rvSaving" aria-label="启用 AI 审查" />
       </div>
+      <div v-if="rv && !rv.keyUnreadable" class="row">
+        <div class="label">
+          <div class="field-title">
+            低风险仍需人工审批
+            <n-tag v-if="rvEnabled && rvLowRiskManual !== rvSavedLowRiskManual" size="tiny" type="warning">待保存</n-tag>
+          </div>
+          <div v-if="!rvEnabled" class="desc">启用 AI 审查后可调整。重新启用时默认保留人工审批。</div>
+          <div v-else-if="rvLowRiskManual" class="desc">
+            当 AI 将只读查询判为低风险但建议复核时，仍由你批准。关闭后，符合条件的查询可自动执行。
+          </div>
+          <div v-else class="desc low-risk-warning">
+            {{ rvSavedLowRiskManual || !rv.enabled ? "保存后，" : "" }}本机规则允许的低风险只读查询可自动执行。严格分组和强制审批规则仍然有效。
+          </div>
+        </div>
+        <n-switch :value="rvLowRiskManual" aria-label="低风险仍需人工审批"
+          :disabled="!rvCanChangeLowRisk || rvLowRiskConfirming" @update:value="changeLowRisk" />
+      </div>
+      <n-modal v-model:show="rvLowRiskConfirming" preset="card" title="关闭低风险人工审批？"
+        size="small" :mask-closable="false" style="width:min(460px,92vw)">
+        <div class="low-risk-notice">
+          <n-alert type="warning" title="风险提示">
+            对本机规则允许的只读查询，若 AI 判定风险低但建议人工确认，ServerDesk 可以直接执行。AI 可能误判，查询也可能暴露敏感信息或增加服务器负载。
+          </n-alert>
+          <p>严格分组和强制审批规则仍然有效。AI 建议拒绝或审查异常时，仍按原策略处理。</p>
+          <p><strong>免责声明</strong><br />ServerDesk 无法保证每次判断都准确。请仅在已获授权的环境中使用，并自行承担自动执行的风险和后果。</p>
+          <p class="desc">确认后还需点击「保存 AI 审查配置」才会生效。</p>
+        </div>
+        <template #footer>
+          <div class="controls low-risk-actions">
+            <n-button @click="rvLowRiskConfirming = false">取消</n-button>
+            <n-button type="warning" :disabled="!rvCanChangeLowRisk" @click="acknowledgeLowRisk">我已了解风险，确认关闭</n-button>
+          </div>
+        </template>
+      </n-modal>
       <ReviewHealth v-if="rv" :info="rv" />
       <div v-if="rv?.keyUnreadable && !rv.enabled" class="row">
         <div class="label">清除已保存的 API Key<div class="desc">仅删除无法读取的密钥，保留原服务配置。</div></div>
@@ -1097,6 +1163,10 @@ async function copy(text: string, label: string) {
   line-height: 1.6;
 }
 .desc[role="alert"] { color: var(--danger); }
+.low-risk-warning { color: var(--warning); }
+.low-risk-notice { display: grid; gap: 12px; line-height: 1.65; }
+.low-risk-notice p { margin: 0; }
+.low-risk-actions { justify-content: flex-end; }
 .pre, .rules-input {
   background: var(--canvas);
   border-radius: var(--radius-control);

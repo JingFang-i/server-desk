@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { NButton, NInputNumber, NSwitch } from "naive-ui";
-import { reviewDefaults } from "../api/review";
+import { maxReviewTimeoutMs, reviewDefaults } from "../api/review";
+import ReviewTimeoutButton from "./ReviewTimeoutButton.vue";
 import SettingHelp from "./SettingHelp.vue";
 
+defineProps<{ embedded?: boolean }>();
 const timeoutMs = defineModel<number>("timeoutMs", { required: true });
 const maxTokens = defineModel<number>("maxTokens", { required: true });
 const retryTruncated = defineModel<boolean>("retryTruncated", { required: true });
@@ -17,17 +19,18 @@ function applyRecommended() {
   <section class="budget" aria-label="审查预算">
     <header>
       <strong>审查预算</strong>
-      <small>建议 {{ reviewDefaults.timeoutMs }} ms、{{ reviewDefaults.maxTokens }} token，保存后生效。</small>
+      <small>应用建议值会恢复默认的 {{ reviewDefaults.timeoutMs }} ms 和 {{ reviewDefaults.maxTokens }} token。</small>
       <n-button size="small" :disabled="timeoutMs === reviewDefaults.timeoutMs && maxTokens === reviewDefaults.maxTokens"
         @click="applyRecommended">应用建议值</n-button>
     </header>
     <div class="fields">
       <div>
-        <div class="title">
+        <div class="title timeout-title">
           审查超时
-          <SettingHelp label="审查超时">单次审查最长等待时间，含排队、初次请求和重试。超时后按失败策略处理。</SettingHelp>
+          <SettingHelp label="审查超时">排队、初次请求与重试共用 1–45 秒的预算，并受原调用时限约束。延长超时仅修改草稿，不会发起请求。</SettingHelp>
+          <span v-if="!embedded" class="extension"><ReviewTimeoutButton v-model="timeoutMs" /></span>
         </div>
-        <n-input-number :value="timeoutMs" :min="1000" :max="30000" :step="500" :precision="0"
+        <n-input-number :value="timeoutMs" :min="1000" :max="maxReviewTimeoutMs" :step="500" :precision="0"
           :input-props="{ 'aria-label': '审查超时' }" @update:value="v => { if (v !== null) timeoutMs = v; }">
           <template #suffix>ms</template>
         </n-input-number>
@@ -65,6 +68,8 @@ strong { color: var(--text); }
 small { font-size: 12px; color: var(--muted); }
 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-block: 12px; }
 .fields .title { margin-bottom: 5px; }
+.timeout-title { flex-wrap: wrap; }
+.extension { margin-inline-start: auto; }
 .retry { justify-content: space-between; }
 @container (max-width: 380px) {
   .fields { grid-template-columns: 1fr; }

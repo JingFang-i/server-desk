@@ -4,16 +4,29 @@ use super::{history::History, *};
 /// 审查步骤的结构化输出：合并后的最终判定 + 给审批卡展示的 AI 意见。
 pub struct ReviewOutcome {
     pub decision: Decision,
+    /// 免审只对本次配置快照有效，SSH 排队或建连后发送前再次核对。
+    pub(crate) low_risk_generation: Option<u64>,
     /// None = 审查未介入（关闭或静态硬拒跳过）；Some = 有意见可展示
     pub ai_note: Option<crate::approvals::ApprovalReview>,
 }
 
 impl ReviewOutcome {
-    fn plain(decision: Decision) -> Self {
+    pub(crate) fn plain(decision: Decision) -> Self {
         Self {
             decision,
+            low_risk_generation: None,
             ai_note: None,
         }
+    }
+}
+
+impl Reviewer {
+    pub(crate) fn low_risk_authorized(&self, generation: u64) -> bool {
+        let settings = self.cfg.read().unwrap_or_else(|p| p.into_inner());
+        settings.generation == generation
+            && settings.load_error.is_none()
+            && settings.config.enabled
+            && !settings.config.low_risk_manual_approval
     }
 }
 
@@ -70,7 +83,7 @@ pub(crate) async fn review_and_merge(
         {
             report.invalidate_access();
         }
-        let decision = report.command_decision(tool, command, &static_decision, &cfg);
+        let result = report.command_decision(tool, command, &static_decision, &cfg);
         report.record(
             state,
             History {
@@ -82,12 +95,13 @@ pub(crate) async fn review_and_merge(
                 static_verdict: static_str,
                 config: &cfg,
             },
-            &decision,
+            &result,
             started.elapsed().as_millis() as i64,
         );
         ReviewOutcome {
-            decision,
-            ai_note: (!matches!(static_decision, Decision::Blocked(_))).then(|| report.note()),
+            low_risk_generation: result.low_risk_auto().then_some(generation),
+            ai_note: (!matches!(static_decision, Decision::Blocked(_))).then(|| report.note(&result)),
+            decision: result.decision,
         }
     };
     if matches!(static_decision, Decision::Blocked(_)) {

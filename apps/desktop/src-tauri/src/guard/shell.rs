@@ -4,6 +4,9 @@
 use regex::Regex;
 use std::ops::Range;
 
+mod query;
+pub(crate) use query::low_risk_query;
+
 /// 为智能审查提供单向的写入证据。没有匹配到绝不能推断命令安全。
 /// 忽略引号和反斜杠中的文字，区分丢弃输出、合并文件描述符与真正的文件重定向。
 pub(crate) fn file_output(text: &str) -> bool {
@@ -249,6 +252,10 @@ pub(super) struct Script<'a>(Vec<Command<'a>>);
 
 impl<'a> Script<'a> {
     pub(super) fn parse(text: &'a str) -> Option<Self> {
+        Self::parse_with_background(text, true)
+    }
+
+    fn parse_with_background(text: &'a str, allow_background: bool) -> Option<Self> {
         if text.len() > 65_536 {
             return None;
         }
@@ -270,6 +277,9 @@ impl<'a> Script<'a> {
                 ' ' | '\t' => pos += 1,
                 ';' | '\n' | '|' | '&' => {
                     let double = rest.starts_with("||") || rest.starts_with("&&");
+                    if !allow_background && ch == '&' && !double {
+                        return None;
+                    }
                     if !words.is_empty() {
                         commands.push(Command {
                             words: std::mem::take(&mut words),

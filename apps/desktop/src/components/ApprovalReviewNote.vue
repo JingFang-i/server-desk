@@ -27,6 +27,7 @@ const riskLabels = { low: "低风险", medium: "中风险", high: "高风险", c
       <n-tag v-if="note.risk" size="small" :bordered="false">{{ riskLabels[note.risk] }}</n-tag>
       <span v-if="note.cached">缓存结论</span>
     </div>
+    <strong v-if="note.verdict === 'allow' && note.risk === 'low'">本机规则要求审批，低风险自动执行设置不适用。</strong>
     <span>{{ note.reason }}</span>
   </div>
 </template>

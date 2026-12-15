@@ -42,7 +42,7 @@ impl Reviewer {
             return Err("请输入 1 至 65536 字节的调试命令".into());
         }
         let raw = cfg;
-        let cfg = raw.clone().normalized();
+        let mut cfg = raw.clone().normalized();
         cfg.validate()?;
         cfg.endpoint()?;
         if cfg.model.is_empty() {
@@ -108,6 +108,9 @@ impl Reviewer {
                 }
             }
         };
+        // 自定义试审模拟启用后的策略，固定连通性样本仍验证模型是否真的判为放行。
+        // 仅修改隔离的草稿，不改变当前审查状态或产生执行授权。
+        cfg.enabled = sample.is_some();
         let final_decision = report.command_decision(
             shared::action::MCP_EXEC_COMMAND,
             command,
@@ -134,8 +137,8 @@ impl Reviewer {
             latency_ms: started.elapsed().as_millis() as u64,
             model,
             ai_verdict: report.label(),
-            final_verdict: decision_str(&final_decision),
-            reason: report.reason(),
+            final_verdict: decision_str(&final_decision.decision),
+            reason: final_decision.reason(&report),
             error,
             error_code,
             attempts: report.usage.attempts,

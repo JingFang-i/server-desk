@@ -258,6 +258,8 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
           }
           return window.fixture.testReview;
         case "ai_review_save":
+          window.fixture.lowRiskChange = [args.config.lowRiskManualApproval, args.lowRiskAcknowledged];
+          if (window.fixture.rejectReviewSave) throw new Error("模拟审批设置保存失败");
           window.fixture.savedReview = args.config;
           window.fixture.keyChange = [args.savedAction, args.clearKey, !!args.apiKey];
           if (window.fixture.deferReviewSave) {
@@ -606,6 +608,64 @@ async function checkChimes(main, pelican) {
   console.log("通过 · 三类提醒独立选音，跨天免打扰、离线导入、试听和移除生效");
 }
 
+async function checkLowRisk(context) {
+  const main = await context.newPage();
+  await main.addInitScript(installTauri, { label: "main" });
+  await main.goto(origin);
+  await main.locator("nav").getByRole("button", { name: "设置" }).click();
+  const area = main.locator("#sec-review");
+  const toggle = area.getByRole("switch", { name: "低风险仍需人工审批" });
+  const enabled = area.getByRole("switch", { name: "启用 AI 审查" });
+  const save = area.getByRole("button", { name: "保存 AI 审查配置" });
+  const confirm = main.getByRole("button", { name: "我已了解风险，确认关闭" });
+  const sent = () => main.evaluate(() => window.fixture.lowRiskChange);
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute("aria-checked"), "true", "旧配置必须保留人工审批");
+  await toggle.click();
+  await main.getByText("风险提示", { exact: true }).waitFor();
+  await main.getByText("免责声明", { exact: true }).waitFor();
+  assert.equal(await toggle.getAttribute("aria-checked"), "true", "确认前不改变草稿");
+  await main.getByRole("button", { name: "取消", exact: true }).click();
+  await confirm.waitFor({ state: "hidden" });
+  assert.equal(await sent(), undefined);
+  assert.equal(await toggle.getAttribute("aria-checked"), "true");
+
+  await toggle.click();
+  await confirm.click();
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  assert.equal(await sent(), undefined, "仅确认风险不会立即保存");
+  await main.evaluate(() => { window.fixture.rejectReviewSave = true; });
+  await save.click();
+  await main.getByText(/模拟审批设置保存失败/).waitFor();
+  assert.deepEqual(await sent(), [false, true]);
+  assert.equal(await toggle.getAttribute("aria-checked"), "true", "失败后恢复实际设置");
+  await main.evaluate(() => { window.fixture.rejectReviewSave = false; });
+  await save.click();
+  assert.deepEqual(await sent(), [true, false], "保存失败后不得沿用旧确认");
+
+  await toggle.click();
+  await confirm.click();
+  await area.getByRole("button", { name: "打开调试面板" }).click();
+  await main.getByRole("button", { name: "运行调试" }).click();
+  await main.waitForFunction(() => window.fixture.testConfig?.lowRiskManualApproval === false);
+  await main.keyboard.press("Escape");
+  await save.click();
+  assert.deepEqual(await sent(), [false, true]);
+  await save.click();
+  assert.deepEqual(await sent(), [false, false], "再次保存同一策略时不重复声明用户确认");
+  await enabled.click();
+  await save.click();
+  await enabled.click();
+  assert.equal(await toggle.getAttribute("aria-checked"), "true", "重新启用前不能自动恢复免审");
+  await toggle.click();
+  await confirm.waitFor();
+  await main.keyboard.press("Escape");
+  await confirm.waitFor({ state: "hidden" });
+  assert.equal(await toggle.getAttribute("aria-checked"), "true");
+  await main.close();
+  console.log("通过 · 低风险免审须确认风险和免责声明，取消、保存失败和重新启用不会意外放行");
+}
+
 async function checkReview(main) {
   const area = main.locator("#sec-review");
   const health = area.getByRole("region", { name: "审查健康" });
@@ -657,6 +717,8 @@ async function checkReview(main) {
       { id: 1, ts, requestId: "review-demo", source: "ai", action: "ai_review", outcome: "ai_review:degraded:empty_output" },
       { id: 2, ts, requestId: "review-demo", source: "ai", action: "ai_review", outcome: "ok:ai_review:skipped:credential_input" },
       { id: 3, ts, requestId: "review-demo", source: "ai", action: "ai_review", outcome: "ai_review:degraded:call_ended" },
+      { id: 4, ts, requestId: "review-demo", source: "ai", action: "ai_review", outcome: "ok:ai_review:review:low_risk_auto" },
+      { id: 5, ts, requestId: "review-demo", source: "ai", action: "ai_review", outcome: "ok:ai_review:cached:review:low_risk_auto" },
     ];
   });
   await refresh.click();
@@ -695,6 +757,26 @@ async function checkReview(main) {
 
   const save = area.getByRole("button", { name: "保存 AI 审查配置" });
   assert.equal(await area.getByLabel("审查超时", { exact: true }).inputValue(), "4000");
+  await main.evaluate(() => {
+    window.fixture.reviews = ["provider_timeout", "connect_timeout", "queue_timeout", "deadline_elapsed", "read_timeout"]
+      .map((error, id) => ({ ...window.fixture.reviews[0], id: id + 1, error, reason: "" }));
+  });
+  await refresh.click();
+  await health.getByText("最近降级 · 服务端超时").waitFor();
+  await health.getByText(/检查模型服务或网关的超时设置/).waitFor();
+  await health.locator("summary").click();
+  for (const label of ["连接超时", "排队超时", "发送前超时", "读取响应超时"]) {
+    await health.locator("article").getByText(label, { exact: true }).waitFor();
+  }
+  await health.locator("summary").click();
+  await area.getByRole("button", { name: "延长至 30 秒" }).click();
+  assert.equal(await area.getByLabel("审查超时", { exact: true }).inputValue(), "30000");
+  await area.getByRole("button", { name: "延长至 45 秒" }).click();
+  assert.equal(await area.getByLabel("审查超时", { exact: true }).inputValue(), "45000");
+  assert.equal(await area.getByLabel("输出 token 预算", { exact: true }).inputValue(), "120");
+  assert.equal(await area.getByRole("button", { name: /延长至/ }).count(), 0);
+  assert.equal(await main.evaluate(() => window.fixture.testConfig), undefined, "延长超时不能自动送审");
+  assert(await save.isDisabled(), "超时变化应要求验证");
   await area.getByRole("button", { name: "应用建议值" }).click();
   assert(await save.isDisabled());
   await main.evaluate(() => { window.fixture.health = {}; });
@@ -707,6 +789,18 @@ async function checkReview(main) {
   await run.click();
   await main.locator(".result").getByText("timeout").waitFor();
   assert.equal(await main.evaluate(() => window.fixture.testConfig.retryTruncated), true);
+  const debug = main.locator(".debug-body");
+  await debug.getByRole("button", { name: "延长至 30 秒" }).click();
+  assert.equal(await debug.locator(".result").count(), 0, "变更超时应撤掉旧调试结论");
+  assert.equal(await main.evaluate(() => window.fixture.testConfig.timeoutMs), 15000, "延长后应等待主动重试");
+  await main.evaluate(() => { window.fixture.testReview.errorCode = "response_timeout"; });
+  await run.click();
+  await debug.getByText("等待响应超时", { exact: true }).waitFor();
+  await debug.getByText(/检查模型是否正在加载或排队/).waitFor();
+  await debug.getByRole("button", { name: "延长至 45 秒" }).click();
+  await debug.getByText("已达 45 秒上限").waitFor();
+  assert.equal(await main.evaluate(() => window.fixture.testConfig.timeoutMs), 30000);
+  console.log("通过 · 区分超时阶段，设置与调试仅延长等待上限，保留输出预算且不自动请求");
   await main.evaluate(() => {
     window.fixture.testReview = { ...window.fixture.testReview, ok: true, aiVerdict: "allow", finalVerdict: "allow",
       attempts: 2, budgetRetried: true, error: "", errorCode: "", tokenBudget: 2048 };
@@ -718,6 +812,7 @@ async function checkReview(main) {
   await refresh.click();
   await health.getByText("未熔断").waitFor();
   await save.click();
+  assert.equal(await main.evaluate(() => window.fixture.savedReview.timeoutMs), 45000);
   assert.equal(await main.evaluate(() => window.fixture.savedReview.maxTokens), 1024);
   await area.getByRole("switch", { name: "输出截断时重试" }).click();
   assert(await save.isDisabled(), "切换重试策略后应重新验证");
@@ -737,6 +832,8 @@ async function checkReview(main) {
   console.log("通过 · 新旧审查记录、熔断与模型统计口径，刷新不覆盖草稿，调试呈现错误码与重试");
 
   await main.locator("nav").getByRole("button", { name: "审计日志" }).click();
+  await main.locator(".audit-page").getByText("AI 审查 · 低风险自动放行", { exact: true }).waitFor();
+  await main.locator(".audit-page").getByText("审查缓存 · 低风险自动放行", { exact: true }).waitFor();
   const failed = main.locator(".audit-page tr").filter({ hasText: "审查降级 · 模型正文为空" });
   await failed.getByRole("button", { name: "详情" }).click();
   await main.locator(".detail-grid").getByText("ai_review:degraded:empty_output").waitFor();
@@ -818,6 +915,7 @@ async function checkShortcuts(main, pelican) {
   const card = main.locator(".approval-item.is-target:focus").filter({ hasText: "测试请求" });
   await card.getByText("静态规则 · curl").waitFor();
   await card.getByText("AI 未发现额外风险").waitFor();
+  await card.getByText(/本机规则要求审批，低风险自动执行设置不适用/).waitFor();
   assert(await card.getByRole("button", { name: "批准执行" }).isEnabled());
   await main.evaluate(() => window.fixture.approval(true, {
     id: "pending", approvalReason: "AI 建议人工确认",
@@ -1687,6 +1785,7 @@ try {
   context.on("page", page => page.on("pageerror", error => errors.push(error.message)));
   context.setDefaultTimeout(8000);
   await serveInMemory(context);
+  await checkLowRisk(context);
   await checkAccountAndHistory(context);
   await checkBubbles(context);
   const pelican = await context.newPage();

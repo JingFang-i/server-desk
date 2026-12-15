@@ -57,6 +57,8 @@ struct Settings {
     config: ReviewConfig,
     generation: u64,
     load_error: Option<String>,
+    /// 仅在当前配置下短暂记住已验证可用的网关兼容格式，不持久化请求或响应。
+    plain_json_until: Option<Instant>,
 }
 
 /// 这两项操作直接作用于存量配置，不信任表单中为保护密钥而置空的字段。
@@ -65,6 +67,13 @@ struct Settings {
 pub(crate) enum SavedAction {
     Disable,
     ClearUnreadable,
+}
+
+/// 仅用于本次保存。风险确认不能混入可回显、可复用的审查配置。
+#[derive(Default)]
+pub(crate) struct SaveOptions {
+    pub saved_action: Option<SavedAction>,
+    pub low_risk_acknowledged: bool,
 }
 
 /// 空白输入沿用原凭据，只有显式清除才删除。
@@ -101,6 +110,8 @@ pub struct Reviewer {
     http: Option<reqwest::Client>,
     local_http: Option<reqwest::Client>,
     cache: Mutex<VerdictCache>,
+    /// 只通知缓存发生了写入，等待者仍须用自己的请求键、有效期和授权取结果。
+    cache_updated: tokio::sync::watch::Sender<()>,
     breaker: Breaker,
     sem: Arc<Semaphore>,
     /// 每个在途项都持有一个模型并发许可，表的大小天然受 REVIEW_CONCURRENCY 约束。
@@ -130,9 +141,9 @@ impl Reviewer {
             Ok(config) => (config, None),
             Err(error) => (ReviewConfig::default(), Some(error)),
         };
-        let builder = || {
+        let builder = |connect_timeout| {
             reqwest::Client::builder()
-                .connect_timeout(Duration::from_millis(1500))
+                .connect_timeout(connect_timeout)
                 .redirect(reqwest::redirect::Policy::none())
         };
         Self {
@@ -140,10 +151,12 @@ impl Reviewer {
                 config,
                 generation: 0,
                 load_error,
+                plain_json_until: None,
             }),
-            http: builder().build().ok(),
-            local_http: builder().no_proxy().build().ok(),
+            http: builder(Duration::from_secs(5)).build().ok(),
+            local_http: builder(Duration::from_millis(1500)).no_proxy().build().ok(),
             cache: Mutex::new(VerdictCache::new(CACHE_CAP)),
+            cache_updated: tokio::sync::watch::channel(()).0,
             breaker: Breaker::default(),
             sem: Arc::new(Semaphore::new(REVIEW_CONCURRENCY)),
             in_flight: Mutex::new(HashMap::new()),
@@ -214,6 +227,7 @@ impl Reviewer {
         Ok(key)
     }
 
+    /// 返回本次写入的配置快照，使审计不受另一窗口的后续保存影响。
     pub(crate) fn save_draft(
         &self,
         store: &Store,
@@ -221,12 +235,12 @@ impl Reviewer {
         guard: &crate::guard::Guard,
         cfg: ReviewConfig,
         update: KeyUpdate<'_>,
-        saved_action: Option<SavedAction>,
-    ) -> Result<(), String> {
+        options: SaveOptions,
+    ) -> Result<ReviewConfig, String> {
         if !vault.is_unlocked() {
             return Err("请先解锁保险库".into());
         }
-        if let Some(action) = saved_action {
+        if let Some(action) = options.saved_action {
             let mut settings = self.cfg.write().unwrap_or_else(|p| p.into_inner());
             let mut saved = settings.config.clone();
             match (action, update) {
@@ -256,24 +270,44 @@ impl Reviewer {
                 }
                 _ => return Err("审查配置或密钥状态已变化，请刷新设置后重试".into()),
             }
-            return Ok(());
+            return Ok(settings.config.clone());
         }
 
         // 检查未截断的原始字段，避免提示词恰在密钥中间被截断后漏检。
         if let Some(field) = cfg.sensitive_field(&|text| guard.sanitize(text)) {
             return Err(format!("{field}可能含有凭据，请移除敏感内容后再保存"));
         }
-        self.set_config(store, vault, cfg, update)
+        self.persist_config(store, vault, cfg, update, options.low_risk_acknowledged)
     }
 
+    #[cfg(test)]
     fn set_config(
         &self,
         store: &Store,
         vault: &crate::vault::Vault,
         cfg: ReviewConfig,
         update: KeyUpdate<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<ReviewConfig, String> {
+        self.persist_config(store, vault, cfg, update, false)
+    }
+
+    fn persist_config(
+        &self,
+        store: &Store,
+        vault: &crate::vault::Vault,
+        cfg: ReviewConfig,
+        update: KeyUpdate<'_>,
+        low_risk_acknowledged: bool,
+    ) -> Result<ReviewConfig, String> {
         let mut settings = self.cfg.write().unwrap_or_else(|p| p.into_inner());
+        // 在同一写锁内比较真实旧值，防止过时表单在用户恢复人工审批后又将它关闭。
+        let previous = &settings.config;
+        if !cfg.low_risk_manual_approval
+            && (previous.low_risk_manual_approval || (!previous.enabled && cfg.enabled))
+            && !low_risk_acknowledged
+        {
+            return Err("关闭低风险人工审批前，请先阅读并确认风险提示和免责声明".into());
+        }
         if let Ok(Some(key)) = display::display_key(store, vault) {
             check_config_key(&cfg, &key)?;
         }
@@ -301,7 +335,7 @@ impl Reviewer {
         };
         save_config(store, &cfg, key_blob.as_deref())?;
         self.replace_settings(&mut settings, cfg);
-        Ok(())
+        Ok(settings.config.clone())
     }
 
     pub fn reset(&self, store: &Store, vault: &crate::vault::Vault) -> Result<(), String> {
@@ -319,6 +353,7 @@ impl Reviewer {
 
     fn invalidate_runtime(&self, settings: &mut Settings) {
         settings.generation += 1;
+        settings.plain_json_until = None;
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.breaker.reset();
     }
@@ -330,7 +365,7 @@ impl Reviewer {
         info
     }
 
-    /// 复用的 HTTP 连接池（连接超时 1.5s；总超时按每次请求的配置）。
+    /// 远端为 DNS、代理和 TLS 握手预留最多 5 秒，回环连接最多 1.5 秒。两者均受剩余总时间约束。
     pub fn http(&self, cfg: &ReviewConfig) -> Result<&reqwest::Client, String> {
         let url = cfg.endpoint()?;
         let client = if config::is_loopback(&url) {
@@ -394,6 +429,7 @@ impl Reviewer {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .put(key, value);
+        self.cache_updated.send_replace(());
     }
 
     /// 等待期间同一命令可能已经得到有效判定，必须先查缓存，再申请服务许可和限流额度。
@@ -409,6 +445,8 @@ impl Reviewer {
             return stop;
         }
         let ttl = Duration::from_secs(cfg.cache_ttl_secs);
+        // 先订阅再检查，避免同键结果恰好在查缓存与排队之间写入。
+        let mut updates = self.cache_updated.subscribe();
         if let Some(hit) = self.cache_get(&key, ttl) {
             return Report::valid(hit);
         }
@@ -420,17 +458,29 @@ impl Reviewer {
             + crate::ipc::remaining_budget()
                 .unwrap_or(timeout)
                 .min(timeout);
-        let Ok(_admission) =
-            tokio::time::timeout_at(deadline.into(), self.permit_for(key, !ttl.is_zero())).await
-        else {
-            // 超时和取得许可都有可能发生在锁库、撤销授权或规则变化之后。
-            return call
-                .interrupted(self)
-                .unwrap_or_else(|| Report::failed("queue_timeout", "等待审查并发额度超时"));
+        // 同键任务写入缓存后，无需等到其他慢请求交还并发许可。无关更新既不重排队也不重置超时。
+        let admission = tokio::time::timeout_at(deadline.into(), self.permit_for(key, !ttl.is_zero()));
+        tokio::pin!(admission);
+        let _admission = loop {
+            let ready = tokio::select! {
+                biased;
+                result = &mut admission => Some(result),
+                Ok(()) = updates.changed(), if !ttl.is_zero() => None,
+            };
+            if let Some(hit) = self.cache_get(&key, ttl) {
+                return call.interrupted(self).unwrap_or_else(|| Report::valid(hit));
+            }
+            match ready {
+                Some(Ok(permit)) => break permit,
+                Some(Err(_)) => {
+                    // 排队期间可能发生锁库、撤销授权或配置变化。
+                    return call.interrupted(self).unwrap_or_else(|| {
+                        Report::failed("queue_timeout", "等待审查并发额度超时")
+                    });
+                }
+                None => continue,
+            }
         };
-        if let Some(hit) = self.cache_get(&key, ttl) {
-            return call.interrupted(self).unwrap_or_else(|| Report::valid(hit));
-        }
         let generation = call.generation;
         let result = self
             .call_model(call, cfg, key_text, payload, deadline)

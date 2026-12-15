@@ -125,6 +125,70 @@ async fn queued_cache_hit_precedes_breaker_and_rate_limit() {
 }
 
 #[tokio::test]
+async fn same_key_cache_wakes_waiter_without_a_free_permit() {
+    // 分别覆盖先等到同键通知、从一开始就等并发许可两种时序。
+    for saturated in [false, true] {
+        let f = Fixture::new();
+        let (owner, _slot) = f.reviewer.permit_for([3; 32], true).await;
+        let occupy_rest = || {
+            f.reviewer
+                .sem
+                .try_acquire_many((REVIEW_CONCURRENCY - 1) as u32)
+                .unwrap()
+        };
+        let busy = saturated.then(occupy_rest);
+        let waiter = f.run();
+        tokio::pin!(waiter);
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("同键请求尚未完成"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let _busy = busy.unwrap_or_else(occupy_rest);
+        f.reviewer
+            .cache_put([4; 32], verdict::AiReview::manual_confirmation("其他请求"));
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("无关缓存不能结束本次等待"),
+            _ = tokio::task::yield_now() => {}
+        }
+        f.reviewer
+            .cache_put([3; 32], verdict::AiReview::manual_confirmation("当前请求"));
+        drop(owner);
+        // 保持全部许可被占用，模拟许可转给了其他慢请求。
+        let hit = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("同键结果已就绪，不应再次等待并发额度");
+        assert!(hit.cached());
+        assert_eq!(hit.reason(), "当前请求");
+        assert_eq!(hit.usage.attempts, 0);
+        assert_eq!(f.reviewer.sem.available_permits(), 0);
+    }
+}
+
+#[tokio::test]
+async fn queued_cache_notification_rechecks_authorization() {
+    let f = Fixture::new();
+    let _busy = f.reviewer.sem.try_acquire_many(REVIEW_CONCURRENCY as u32).unwrap();
+    let waiter = f.run();
+    tokio::pin!(waiter);
+    tokio::select! {
+        biased;
+        _ = &mut waiter => panic!("应当等待并发额度"),
+        _ = tokio::task::yield_now() => {}
+    }
+    f.vault.lock();
+    f.reviewer
+        .cache_put([3; 32], verdict::AiReview::manual_confirmation("旧结果"));
+    let result = tokio::time::timeout(Duration::from_millis(500), waiter)
+        .await
+        .expect("收到同键结果后应立即重新检查授权");
+    assert_eq!(result.status.code(), "access_changed");
+    assert!(!result.cached());
+    assert_eq!(result.usage.attempts, 0);
+}
+
+#[tokio::test]
 async fn queue_deadline_and_stale_generation_do_not_send_or_trip_breaker() {
     let mut f = Fixture::new();
     f.cfg.timeout_ms = 10;
@@ -263,7 +327,7 @@ async fn only_service_failures_trip_breaker_and_no_bad_output_is_cached() {
         "auth_failed",
         "provider_rate_limited",
         "provider_unavailable",
-        "timeout",
+        "provider_timeout",
         "breaker",
     ] {
         let report = f.run().await;
@@ -409,6 +473,81 @@ async fn completed_approval_preserves_received_result_but_forbids_retry() {
 
 #[tokio::test]
 #[ignore = "需要本机回环网络权限"]
+async fn verified_gateway_compatibility_saves_a_request_but_never_reuses_a_verdict() {
+    let mut f = Fixture::new();
+    f.cfg.cache_ttl_secs = 0;
+    let ok = || openai("stop", &answer().to_string());
+    let replies = f.serve(vec![
+        (400, json!({})), ok(), // 首次发现网关需要兼容格式
+        ok(), // 试审仍从默认格式开始
+        openai("stop", r#"{"verdict":"deny","reason":"拒绝","risk":"high","categories":[]}"#),
+        openai("stop", "{}"), // 异常判定作废兼容记录，不自动重发
+        (400, json!({})), ok(),
+        ok(), // 过期后重新尝试默认格式
+        (400, json!({})), ok(),
+    ]).await;
+    assert_eq!(f.run().await.usage.attempts, 2);
+    let draft = f.reviewer.test_draft(
+        &f.store, &f.vault, &f.guard, f.cfg.clone(), KeyUpdate::Keep, None,
+    ).await.unwrap();
+    assert!(draft.ok);
+    let deny = f.run().await;
+    assert_eq!(deny.usage.attempts, 1);
+    assert_eq!(deny.label(), "deny");
+    assert!(!deny.cached());
+    assert_eq!(f.run().await.status.code(), "format");
+    assert_eq!(f.run().await.usage.attempts, 2);
+    f.reviewer.cfg.write().unwrap().plain_json_until = Some(Instant::now());
+    assert_eq!(f.run().await.usage.attempts, 1);
+    assert_eq!(f.run().await.usage.attempts, 2);
+    assert!(f.reviewer.cfg.read().unwrap().plain_json_until.is_some());
+    f.reviewer.set_config(&f.store, &f.vault, f.cfg.clone(), KeyUpdate::Keep).unwrap();
+    assert!(f.reviewer.cfg.read().unwrap().plain_json_until.is_none());
+    let formats: Vec<_> = replies.await.unwrap().iter()
+        .map(|body| body.get("response_format").is_some()).collect();
+    assert_eq!(formats, [true, false, true, false, false, true, false, true, true, false]);
+}
+
+#[tokio::test]
+#[ignore = "需要本机回环网络权限"]
+async fn gateway_timeout_is_distinct_from_an_incomplete_body_and_is_not_retried() {
+    let mut f = Fixture::new();
+    let replies = f.serve(vec![
+        (408, json!({"message":"fixture-private"})),
+        (504, json!({"message":"fixture-private"})),
+    ]).await;
+    for code in [408, 504] {
+        let result = f.run().await;
+        assert_eq!(result.status.code(), "provider_timeout");
+        assert_eq!(result.usage.attempts, 1);
+        assert!(result.usage.received);
+        assert!(result.reason().contains(&format!("HTTP {code}")));
+        assert!(!result.reason().contains("fixture-private"));
+        assert!(matches!(result.decision(&Decision::Allow, &f.cfg), Decision::NeedsApproval(_)));
+    }
+    assert_eq!(replies.await.unwrap().len(), 2);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.cfg.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    f.cfg.timeout_ms = 1000;
+    let provider = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (mut stream, _, _) = probe_tests::read_request(socket).await;
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{").await.unwrap();
+        std::future::pending::<()>().await;
+    };
+    let report = tokio::select! {
+        result = f.run() => result,
+        _ = provider => unreachable!(),
+    };
+    assert_eq!(report.status.code(), "read_timeout");
+    assert!(report.usage.received);
+    assert_eq!(report.usage.attempts, 1);
+    assert_eq!(f.reviewer.breaker.snapshot().0, 3);
+}
+
+#[tokio::test]
+#[ignore = "需要本机回环网络权限"]
 async fn budget_retry_shares_deadline_and_reports_timeout() {
     let mut f = Fixture::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -435,7 +574,9 @@ async fn budget_retry_shares_deadline_and_reports_timeout() {
     })
     .await
     .expect("扩容不能重置审查超时");
-    assert_eq!(result.status.code(), "timeout");
+    assert_eq!(result.status.code(), "response_timeout");
+    assert!(result.reason().contains("第 2 次请求"));
+    assert!(result.reason().contains("1000 ms"));
     assert_eq!(result.usage.attempts, 2);
     assert!(result.usage.budget_retried);
     assert_eq!(f.reviewer.breaker.snapshot().0, 1);

@@ -170,13 +170,20 @@ fn enforce_group(guard: &Guard, store: &Store, id: &str, approved: bool) -> Tool
 }
 
 fn command_params(
-    state: &AppState,
+    state: &Arc<AppState>,
     cfg: &LoadedServer,
     command: &str,
     approved: bool,
+    low_risk_generation: Option<u64>,
 ) -> ConnParams {
     let command = command.to_owned();
+    let authorization = low_risk_generation.map(|generation| (Arc::downgrade(state), generation));
     guarded_params(state, cfg, move |guard, store, id| {
+        if let Some((app, generation)) = &authorization {
+            if !app.upgrade().is_some_and(|app| app.reviewer.low_risk_authorized(*generation)) {
+                return Err(ToolError::rejected("低风险免审设置已变更，请重新提交"));
+            }
+        }
         enforce(guard.evaluate(&command), approved)?;
         enforce_group(guard, store, id, approved)
     })
@@ -408,10 +415,9 @@ async fn review_command(
 ) {
     // 配置损坏时连静态审批也不能先入队，避免在修复前执行命令。
     if let Some(error) = state.reviewer.load_error() {
-        return (crate::review::ReviewOutcome {
-            decision: Decision::Blocked(format!("{error}，请在设置中重新保存")),
-            ai_note: None,
-        }, None);
+        return (crate::review::ReviewOutcome::plain(Decision::Blocked(
+            format!("{error}，请在设置中重新保存"),
+        )), None);
     }
     if let Decision::NeedsApproval(reason) = &decision {
         // 入队和审计只记录固定类别或内置规则名，不复制自定义规则文本。
@@ -427,10 +433,7 @@ async fn review_command(
             preview,
         );
         return (
-            crate::review::ReviewOutcome {
-                decision: Decision::NeedsApproval(reason),
-                ai_note: None,
-            },
+            crate::review::ReviewOutcome::plain(Decision::NeedsApproval(reason)),
             Some(rx),
         );
     }
@@ -620,7 +623,7 @@ pub async fn run_command(
             }
             Decision::Allow => {}
         }
-        params = command_params(state, &cfg, &command, approved);
+        params = command_params(state, &cfg, &command, approved, outcome.low_risk_generation);
     }
 
     let result = state
@@ -1564,6 +1567,7 @@ pub async fn exec_batch(
     let batch_label = format!("批量 ×{eligible_count} 台");
     let preview = batch_preview(&rows, &missing);
     let mut approved = false;
+    let mut low_risk_generation = None;
     if eligible_count > 0 {
 
         // 命令安全判定一次（泄露防护/黑名单/审批）；严格分组目标存在则整批强制审批
@@ -1592,6 +1596,7 @@ pub async fn exec_batch(
             &preview,
         )
         .await;
+        low_risk_generation = outcome.low_risk_generation;
         let decision = outcome.decision;
         match decision {
             Decision::Blocked(reason) => {
@@ -1674,7 +1679,7 @@ pub async fn exec_batch(
                     return entry;
                 }
             };
-            let params = command_params(&st, &cfg, &cmd, approved);
+            let params = command_params(&st, &cfg, &cmd, approved, low_risk_generation);
             let res = st.ssh.exec(&st.store, &r.id, &params, &cmd, timeout).await;
             match res {
                 Ok(x) => {

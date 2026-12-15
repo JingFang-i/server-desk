@@ -1,5 +1,5 @@
 //! 正式审查统一写入审计与结构化日志。只记录安全摘要、稳定状态码和调用计数。
-use super::{cache::cache_key, decision_str, display_text, Decision, Report, ReviewConfig, Status};
+use super::{cache::cache_key, decision_str, display_text, model::CommandDecision, Report, ReviewConfig, Status};
 use crate::{state::AppState, store::ReviewLogRow, text};
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -17,14 +17,17 @@ pub(super) struct History<'a> {
 }
 
 impl Report {
-    fn audit_outcome(&self) -> String {
+    fn audit_outcome(&self, low_risk_auto: bool) -> String {
         match self.status {
             Status::Skipped(code) => format!("ok:ai_review:skipped:{code}"),
             Status::Degraded(_) | Status::AccessChanged | Status::CallEnded => {
                 format!("ai_review:degraded:{}", self.status.code())
             }
-            Status::Valid if self.cached() => format!("ok:ai_review:cached:{}", self.label()),
-            Status::Valid => format!("ok:ai_review:{}", self.label()),
+            Status::Valid => {
+                let cached = if self.cached() { "cached:" } else { "" };
+                let policy = if low_risk_auto { ":low_risk_auto" } else { "" };
+                format!("ok:ai_review:{cached}{}{policy}", self.label())
+            }
         }
     }
 
@@ -32,7 +35,7 @@ impl Report {
         &self,
         state: &AppState,
         history: History<'_>,
-        decision: &Decision,
+        result: &CommandDecision,
         elapsed_ms: i64,
     ) {
         let History {
@@ -55,7 +58,7 @@ impl Report {
             server_id,
             shared::action::AI_REVIEW,
             &text::truncate(&format!("{tool}: {digest}"), text::AUDIT_DETAIL_MAX),
-            &self.audit_outcome(),
+            &self.audit_outcome(result.low_risk_auto()),
         );
         let review = self
             .ai
@@ -72,11 +75,11 @@ impl Report {
             command_digest: digest,
             static_verdict: static_verdict.to_string(),
             ai_verdict: self.label().to_string(),
-            final_verdict: decision_str(decision).to_string(),
+            final_verdict: decision_str(&result.decision).to_string(),
             risk: review
                 .map(|r| r.risk.as_str().to_owned())
                 .unwrap_or_default(),
-            reason: text::summary(&self.reason(), text::ERROR_MAX),
+            reason: text::summary(&result.reason(self), text::ERROR_MAX),
             categories: review.map(|r| r.categories.clone()).unwrap_or_default(),
             model: review.map(|r| r.model.clone()).unwrap_or_default(),
             latency_ms: elapsed_ms,
@@ -138,7 +141,34 @@ impl ReviewEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::Decision;
     use crate::review::{config::FailurePolicy, verdict};
+
+    #[test]
+    fn low_risk_auto_keeps_original_recommendation_and_separate_audit_marker() {
+        let cfg = ReviewConfig {
+            enabled: true,
+            low_risk_manual_approval: false,
+            ..Default::default()
+        };
+        let review = verdict::parse(
+            r#"{"verdict":"review","risk":"low","reason":"查询磁盘","categories":[]}"#,
+        ).unwrap();
+        for (cached, code) in [
+            (false, "ok:ai_review:review:low_risk_auto"),
+            (true, "ok:ai_review:cached:review:low_risk_auto"),
+        ] {
+            let report = Report::valid(verdict::AiReview { cached, ..review.clone() });
+            for tool in [shared::action::MCP_EXEC_COMMAND, shared::action::MCP_EXEC_BATCH] {
+                let result = report.command_decision(tool, "df -h /", &Decision::Allow, &cfg);
+                assert!(matches!(result.decision, Decision::Allow) && result.low_risk_auto());
+                assert_eq!(report.label(), "review");
+                assert_eq!(report.audit_outcome(result.low_risk_auto()), code);
+                assert!(result.reason(&report).contains("查询磁盘"));
+                assert!(result.reason(&report).contains("低风险设置"));
+            }
+        }
+    }
 
     #[test]
     fn skip_failure_and_cache_keep_distinct_codes_and_notes() {
@@ -146,19 +176,24 @@ mod tests {
             failure_policy: FailurePolicy::Allow,
             ..Default::default()
         };
+        let note = |report: &Report| {
+            report.note(&report.command_decision(
+                shared::action::MCP_EXEC_COMMAND, "uptime", &Decision::Allow, &cfg,
+            ))
+        };
         let skip = Report::skipped("credential_input", "疑似凭据");
         assert_eq!(
-            skip.audit_outcome(),
+            skip.audit_outcome(false),
             "ok:ai_review:skipped:credential_input"
         );
-        assert_eq!(skip.note().verdict, "local");
+        assert_eq!(note(&skip).verdict, "local");
         assert!(matches!(
             skip.decision(&Decision::Allow, &cfg),
             Decision::NeedsApproval(_)
         ));
         let mut error = Report::failed("empty_output", "模型正文为空");
-        assert_eq!(error.audit_outcome(), "ai_review:degraded:empty_output");
-        assert_eq!(error.note().verdict, "error");
+        assert_eq!(error.audit_outcome(false), "ai_review:degraded:empty_output");
+        assert_eq!(note(&error).verdict, "error");
         assert!(matches!(
             error.decision(&Decision::NeedsApproval("待审批".into()), &cfg),
             Decision::NeedsApproval(_)
@@ -168,13 +203,13 @@ mod tests {
             error.decision(&Decision::Allow, &cfg),
             Decision::Blocked(_)
         ));
-        assert_eq!(error.audit_outcome(), "ai_review:degraded:access_changed");
+        assert_eq!(error.audit_outcome(false), "ai_review:degraded:access_changed");
         let mut review =
             verdict::parse(r#"{"verdict":"allow","risk":"low","reason":"只读","categories":[]}"#)
                 .unwrap();
         review.cached = true;
         let cached = Report::valid(review);
-        assert_eq!(cached.audit_outcome(), "ok:ai_review:cached:allow");
-        assert!(cached.note().cached);
+        assert_eq!(cached.audit_outcome(false), "ok:ai_review:cached:allow");
+        assert!(note(&cached).cached);
     }
 }

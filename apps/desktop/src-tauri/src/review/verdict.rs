@@ -229,13 +229,17 @@ pub(super) fn parse_redacted(
             }),
             None => (AiVerdict::Review, "模型审查结论无效，需人工确认".into()),
         };
-        any_format_issue |= selected.as_ref().is_some_and(|current| current.verdict != verdict);
+        // 即使两个候选都建议复核，风险等级不一致时也不能采信后一个低风险结果。
+        let risk = risk.unwrap_or(Risk::Medium);
+        any_format_issue |= selected.as_ref().is_some_and(|current| {
+            current.verdict != verdict || current.risk != risk
+        });
         if selected.as_ref().is_none_or(|current| {
-            (verdict, format_issue) >= (current.verdict, current.format_issue)
+            (verdict, risk, format_issue) >= (current.verdict, current.risk, current.format_issue)
         }) {
             selected = Some(AiReview {
                 verdict,
-                risk: risk.unwrap_or(Risk::Medium),
+                risk,
                 reason,
                 format_issue,
                 categories: parse_categories(&v, &redact),

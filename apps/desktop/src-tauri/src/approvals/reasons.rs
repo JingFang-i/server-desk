@@ -33,7 +33,13 @@ impl ApprovalStats {
 const REVIEW_REASONS: &[(&str, &[&str])] = &[
     ("疑似凭据", &["credential_input"]),
     ("输入超出预算", &["input_budget"]),
-    ("审查超时", &["timeout", "connect_timeout", "queue_timeout"]),
+    (
+        "审查超时",
+        &[
+            "timeout", "connect_timeout", "queue_timeout", "deadline_elapsed",
+            "response_timeout", "read_timeout", "provider_timeout",
+        ],
+    ),
     ("审查服务熔断", &["breaker"]),
     ("审查限流", &["rate_limited", "provider_rate_limited"]),
     (
@@ -152,6 +158,10 @@ mod tests {
             ("response_too_large", "审查输出异常"),
             ("invalid_encoding", "审查输出异常"),
             ("provider_unavailable", "审查服务不可用"),
+            ("response_timeout", "审查超时"),
+            ("read_timeout", "审查超时"),
+            ("provider_timeout", "审查超时"),
+            ("deadline_elapsed", "审查超时"),
         ] {
             // 新版审批卡直接使用原因，旧审计按批量或单机请求的错误码恢复分类。
             assert_eq!(review_reason(code), label);

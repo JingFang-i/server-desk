@@ -161,6 +161,43 @@ async fn mock_provider(
 
 #[tokio::test]
 #[ignore = "需要本机回环网络权限"]
+async fn low_risk_draft_simulates_command_policy_without_authorizing_execution() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let vault = crate::vault::Vault::unlocked_for_test([9; 32]);
+    let reviewer = Reviewer::load(&store);
+    let guard = crate::guard::Guard::load(&store);
+    let review = json!({"verdict":"review","risk":"low","reason":"建议复核","categories":[]});
+    for (manual, sample, expected) in [
+        (true, Some("df -h /"), "approval"),
+        (false, Some("df -h /"), "allow"),
+        (false, Some("systemctl restart demo"), "approval"),
+        (false, Some("uptime > result"), "approval"),
+        (false, None, "approval"),
+    ] {
+        let (base_url, request) = mock_provider(json!({
+            "choices": [{"finish_reason":"stop","message":{"content":review.to_string()}}]
+        })).await;
+        let draft = ReviewConfig {
+            enabled: false,
+            low_risk_manual_approval: manual,
+            base_url,
+            model: "fixture".into(),
+            ..Default::default()
+        };
+        let result = reviewer.test_draft(&store, &vault, &guard, draft, KeyUpdate::Keep, sample)
+            .await.unwrap();
+        assert_eq!(result.ai_verdict, "review");
+        assert_eq!(result.final_verdict, expected);
+        assert_eq!(result.reason.contains("低风险设置"), expected == "allow");
+        assert_eq!(result.ok, sample.is_some());
+        request.await.unwrap();
+    }
+    assert!(reviewer.config().low_risk_manual_approval);
+    assert!(!reviewer.config().enabled);
+}
+
+#[tokio::test]
+#[ignore = "需要本机回环网络权限"]
 async fn draft_probe_uses_live_settings_and_isolates_runtime_state() {
     let path = Path::new(":memory:");
     let store = Store::open(path).unwrap();

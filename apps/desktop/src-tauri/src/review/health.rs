@@ -469,7 +469,8 @@ impl<'a> Diagnosis<'a> {
         if !cfg.enabled || reviewer.load_error().is_some() {
             return Err("请先在设置中配置并启用 AI 审查".into());
         }
-        let deadline = started + Duration::from_millis(u64::from(cfg.timeout_ms));
+        // 工作台外层 31 秒后回退本机研判，命令审查的延长设置不挤占诊断时间。
+        let deadline = started + Duration::from_millis(u64::from(cfg.timeout_ms.min(30_000)));
         let key = key.map_err(|_| "无法读取审查密钥，请检查保险库和模型设置")?;
         let key = key.as_deref().map(String::as_str);
         if key.is_none() && cfg.requires_key()? {

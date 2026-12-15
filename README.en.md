@@ -10,7 +10,7 @@ ServerDesk manages servers from your desktop. Check a group of Linux hosts yours
 >
 > Start in the Operations Center to find affected hosts. Open the AI Workbench to compare root filesystem usage and inode counts. After the change, check against the original sample to see which metrics recovered, which are still abnormal, and which need more evidence.
 
-This guide covers the **0.3.2 source tree**. Desktop targets include macOS 14+ on Apple Silicon, Windows 10/11 on x64, and Linux on x64 (Debian 12 and Ubuntu 22.04+). Check the version and architecture on the release page before downloading.
+This guide covers the **0.3.3 source tree**. Desktop targets include macOS 14+ on Apple Silicon, Windows 10/11 on x64, and Linux on x64 (Debian 12 and Ubuntu 22.04+). Check the version and architecture on the release page before downloading.
 
 ## Quick start
 
@@ -77,7 +77,7 @@ Keep SSH passwords, private keys, the vault password, and local connection token
 
 ### Verify the connection
 
-1. Reconnect the ServerDesk MCP server in your client. In 0.3.2, `tools/list` should return **23 tools**, including `inspect_health` and `investigate`. Tool discovery does not contact your hosts.
+1. Reconnect the ServerDesk MCP server in your client. In 0.3.3, `tools/list` should return **23 tools**, including `inspect_health` and `investigate`. Tool discovery does not contact your hosts.
 2. Ask the client to call `inspect_health` with `{"mode":"inbox"}`. This reads local records and checks that the client can reach the unlocked desktop app. An empty list may simply mean no samples have been collected.
 3. For fresh measurements, specify a host or group. Try a request like this in your AI client.
 
@@ -129,9 +129,15 @@ flowchart TD
 
 ### Why am I still asked to approve a command?
 
+The “低风险仍需人工审批” switch in Settings → AI review (设置 → AI 智能审查) is on by default, including after an upgrade. To let eligible queries run automatically, turn it off, read the warning and disclaimer, confirm, then save the AI review configuration. Turn it back on and save to restore manual review.
+
+This applies to single-host and batch commands when local rules permit the operation, each step is a recognized one-time read-only query such as `uptime && df -h /`, and a valid model response recommends review at low risk. Strict groups, mandatory approval rules and file writes retain their safeguards. Denials and review failures follow their existing policies. See the [approval settings and test cases](docs/r35-acceptance.md) (in Chinese).
+
 In the Approval Center, check the reason for the request separately from the AI recommendation. With review enabled, `credential_input` means the command may contain credentials. ServerDesk keeps it local and asks for human review. Older records with `call_failed` indicate a failed model request. Settings → AI review (设置 → AI 智能审查) shows recent review times and failure reasons for up to 100 reviews, including authentication errors, rate limits, timeouts, and response format issues.
 
 Reviews default to a **15,000 ms** timeout and **1,024 output tokens** for the first attempt. Failed reviews request human approval by default. Existing custom budgets are preserved. To restore the default budget, select 应用建议值, then use 打开调试面板 → 配置验证 to test the draft with the fixed sample `uptime`. Save after validation. The test contacts the configured model without connecting to a managed host or executing a command. See [review troubleshooting](docs/r21-acceptance.md) and [approval reasons](docs/r22-acceptance.md).
+
+If review health shows a response timeout (等待响应超时), select 延长至 30 秒 in the review budget, validate the draft, and save. The wait can be extended to 45 seconds without changing the token budget. For a server timeout (服务端超时, HTTP 408 or 504), check the model service or gateway. Increasing the client timeout cannot change an upstream limit.
 
 ## Desktop features and migration
 

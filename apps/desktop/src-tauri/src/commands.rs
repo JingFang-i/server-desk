@@ -850,6 +850,7 @@ pub fn ai_review_save(
     api_key: Option<String>,
     clear_key: Option<bool>,
     saved_action: Option<crate::review::SavedAction>,
+    low_risk_acknowledged: Option<bool>,
 ) -> Result<crate::review::ReviewInfo, String> {
     require_review_access(&window, &state)?;
     use crate::review::KeyUpdate;
@@ -859,8 +860,13 @@ pub fn ai_review_save(
         KeyUpdate::Clear => "已清除",
         KeyUpdate::Keep => "按服务配置处理",
     };
-    state.reviewer.save_draft(&state.store, &state.vault, &state.guard, config, update, saved_action)?;
-    let saved = state.reviewer.config();
+    let options = crate::review::SaveOptions {
+        saved_action,
+        low_risk_acknowledged: low_risk_acknowledged.unwrap_or(false),
+    };
+    let saved = state.reviewer.save_draft(
+        &state.store, &state.vault, &state.guard, config, update, options,
+    )?;
     ops::audit(
         &state,
         "user",
@@ -868,8 +874,9 @@ pub fn ai_review_save(
         "ai_review_save",
         &truncate(
             &format!(
-                "AI 审查配置 启用={} 超时={}ms 输出预算={} 截断重试={} 失败策略={} 拒绝策略={} 密钥={}",
+                "AI 审查配置 启用={} 低风险转人工={} 超时={}ms 输出预算={} 截断重试={} 失败策略={} 拒绝策略={} 密钥={}",
                 saved.enabled,
+                saved.low_risk_manual_approval,
                 saved.timeout_ms,
                 saved.max_tokens,
                 saved.retry_truncated,

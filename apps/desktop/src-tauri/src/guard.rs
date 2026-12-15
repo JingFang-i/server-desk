@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod command_tests;
 mod shell;
-pub(crate) use shell::file_output;
+pub(crate) use shell::{file_output, low_risk_query};
 
 const META_GUARD_CONFIG: &str = "guard_config";
 const META_MCP_ENABLED: &str = "mcp_enabled";

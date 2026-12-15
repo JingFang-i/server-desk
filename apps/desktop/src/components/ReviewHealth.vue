@@ -3,7 +3,7 @@ import { computed, ref, shallowRef, watch } from "vue";
 import { NButton, NCheckbox, NIcon } from "naive-ui";
 import { RefreshOutline } from "@vicons/ionicons5";
 import { api, type ReviewEntry, type ReviewInfo } from "../api";
-import { reviewAttempts, reviewIssue, reviewMetrics } from "../api/review";
+import { reviewAttempts, reviewIssue, reviewMetrics, reviewTimeoutHint } from "../api/review";
 import SettingHelp from "./SettingHelp.vue";
 import ReviewVerdicts from "./ReviewVerdicts.vue";
 
@@ -11,6 +11,7 @@ const props = defineProps<{ info: ReviewInfo }>();
 const records = shallowRef<ReviewEntry[]>([]);
 const metrics = computed(() => reviewMetrics(records.value));
 const latestFailure = computed(() => metrics.value.failures[0]);
+const timeoutHint = computed(() => reviewTimeoutHint(latestFailure.value?.error ?? ""));
 const expanded = ref(false);
 const failuresOnly = ref(false);
 const visibleRecords = computed(() => failuresOnly.value ? metrics.value.failures : records.value);
@@ -103,6 +104,7 @@ function localTime(ts: string) {
           <time :datetime="latestFailure.ts">{{ localTime(latestFailure.ts) }}</time>
         </div>
         <p v-if="latestFailure.reason">{{ latestFailure.reason }}</p>
+        <span v-if="timeoutHint">{{ timeoutHint }}</span>
       </div>
       <details @toggle="expanded = ($event.currentTarget as HTMLDetailsElement).open">
         <summary>最近审查记录 · {{ records.length }} 条</summary>

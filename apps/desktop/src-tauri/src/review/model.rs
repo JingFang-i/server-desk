@@ -4,12 +4,15 @@ use super::{
     client, config::Protocol, display, prompt, verdict, ReviewConfig, Reviewer, REVIEW_RATE_PER_MIN,
 };
 use crate::{
-    guard::{AiRate, Guard},
+    guard::{AiRate, Decision, Guard},
     store::Store,
     text,
     vault::Vault,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// 网关策略可能在运行中改变。兼容记录只影响请求格式，绝不替代审查结论。
+const FORMAT_HINT_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub(super) struct Usage {
@@ -48,6 +51,35 @@ pub(super) struct Report {
     pub usage: Usage,
 }
 
+/// 保留模型原始建议，单独说明用户授权的免审策略是否适用。
+enum LowRiskPolicy {
+    Unchanged,
+    Automatic,
+    Mandatory,
+    Unconfirmed,
+}
+
+pub(super) struct CommandDecision {
+    pub decision: Decision,
+    low_risk: LowRiskPolicy,
+}
+
+impl CommandDecision {
+    pub fn low_risk_auto(&self) -> bool {
+        matches!(self.low_risk, LowRiskPolicy::Automatic)
+    }
+
+    pub fn reason(&self, report: &Report) -> String {
+        let explanation = match self.low_risk {
+            LowRiskPolicy::Unchanged => return report.reason(),
+            LowRiskPolicy::Automatic => "已按低风险设置自动放行只读查询。",
+            LowRiskPolicy::Mandatory => "本机规则要求审批，低风险免审不适用。",
+            LowRiskPolicy::Unconfirmed => "无法确认整条命令仅执行一次性只读查询，仍需人工审批。",
+        };
+        text::summary(&format!("{explanation}{}", report.reason()), text::ERROR_MAX)
+    }
+}
+
 impl Report {
     pub fn valid(review: verdict::AiReview) -> Self {
         Self {
@@ -65,13 +97,39 @@ impl Report {
         }
     }
 
-    /// 显式文件输出不依赖模型正确识别。只收紧原本会放行的命令，保留更严判定和已有原因。
-    pub(super) fn command_decision(&self,tool:&str,command:&str,policy:&crate::guard::Decision,cfg:&ReviewConfig)->crate::guard::Decision{
-        let decision=self.decision(policy,cfg);
-        if matches!(decision,crate::guard::Decision::Allow) && prompt::file_effect(tool,command){
-            return crate::guard::Decision::NeedsApproval("文件输出重定向".into());
+    /// 只处理由有效模型意见新增的复核。静态审批、拒绝和异常处理不参与低风险免审。
+    pub(super) fn command_decision(
+        &self,
+        tool: &str,
+        command: &str,
+        policy: &Decision,
+        cfg: &ReviewConfig,
+    ) -> CommandDecision {
+        let mut decision = self.decision(policy, cfg);
+        let mut low_risk = LowRiskPolicy::Unchanged;
+        if cfg.enabled
+            && !cfg.low_risk_manual_approval
+            && matches!(decision, Decision::NeedsApproval(_))
+            && matches!(tool, shared::action::MCP_EXEC_COMMAND | shared::action::MCP_EXEC_BATCH)
+            && matches!(self.status, Status::Valid)
+            && self.ai.as_ref().is_ok_and(|review| {
+                !review.format_issue
+                    && review.risk == verdict::Risk::Low
+                    && review.verdict == verdict::AiVerdict::Review
+            })
+        {
+            low_risk = if !matches!(policy, Decision::Allow) {
+                LowRiskPolicy::Mandatory
+            } else if prompt::file_effect(tool, command) || !crate::guard::low_risk_query(command) {
+                LowRiskPolicy::Unconfirmed
+            } else {
+                decision = Decision::Allow;
+                LowRiskPolicy::Automatic
+            };
+        } else if matches!(decision, Decision::Allow) && prompt::file_effect(tool, command) {
+            decision = Decision::NeedsApproval("文件输出重定向".into());
         }
-        decision
+        CommandDecision { decision, low_risk }
     }
 
     /// 访问权限失效必须阻断，不能按模型故障的配置放行。
@@ -155,7 +213,7 @@ impl Report {
         }
     }
 
-    pub fn note(&self) -> crate::approvals::ApprovalReview {
+    pub fn note(&self, result: &CommandDecision) -> crate::approvals::ApprovalReview {
         let local = matches!(self.status, Status::Skipped(_));
         crate::approvals::ApprovalReview {
             verdict: if local { "local" } else { self.label() },
@@ -165,7 +223,7 @@ impl Report {
                 .ok()
                 .filter(|_| !local)
                 .map(|review| review.risk.as_str()),
-            reason: self.reason(),
+            reason: result.reason(self),
             cached: self.cached(),
         }
     }
@@ -264,6 +322,8 @@ impl Reviewer {
         let mut request = cfg.clone();
         let mut usage = Usage::default();
         let mut with_format = cfg.protocol == Protocol::OpenAiCompat;
+        let mut format_hint = None;
+        let mut fell_back = false;
         // 许可覆盖完整的一次逻辑审查，兼容回退的 400 或首轮截断不能提前解除熔断。
         let mut permit = None;
         let mut result = loop {
@@ -271,7 +331,7 @@ impl Reviewer {
                 break stop;
             }
             if Instant::now() >= deadline {
-                break Report::failed("timeout", "本次审查等待时间已用尽");
+                break Report::failed("deadline_elapsed", "发送前已用尽审查等待时间");
             }
             if let Mode::Live(rate, _) = call.mode {
                 // 在同一配置快照内申请或复核许可，防止旧请求进入热更新后的新熔断周期。
@@ -281,6 +341,10 @@ impl Reviewer {
                 }
                 if permit.is_none() {
                     permit = self.breaker.admit();
+                    if with_format {
+                        format_hint = settings.plain_json_until.filter(|until| *until > Instant::now());
+                        with_format = format_hint.is_none();
+                    }
                 }
                 if !permit.as_ref().is_some_and(|token| token.is_current()) {
                     break Report::failed("breaker", "审查服务暂时熔断，等待恢复");
@@ -289,6 +353,7 @@ impl Reviewer {
                     break Report::failed("rate_limited", "审查速率已达上限");
                 }
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
             let response =
                 client::chat_json(http, &request, key, &system, payload, deadline, with_format)
                     .await;
@@ -311,6 +376,7 @@ impl Reviewer {
                     // 兼容旧网关的 HTTP 400 退回普通格式。后续扩容沿用已选格式。
                     if with_format && error.retry_without_format() && !usage.budget_retried {
                         with_format = false;
+                        fell_back = true;
                         continue;
                     }
                     if let Some(permit) = permit.take() {
@@ -320,7 +386,14 @@ impl Reviewer {
                             permit.finish(true);
                         }
                     }
-                    break Report::failed(error.code(), error.message());
+                    let mut reason = error.message();
+                    if matches!(error, client::ClientError::Timeout | client::ClientError::ReadTimeout) {
+                        reason.push_str(&format!(
+                            "。第 {} 次请求发送前剩余约 {} ms，审查总时限 {} ms",
+                            usage.attempts, remaining.as_millis(), cfg.timeout_ms,
+                        ));
+                    }
+                    break Report::failed(error.code(), reason);
                 }
                 Ok(out) => out,
             };
@@ -356,9 +429,86 @@ impl Reviewer {
         };
         if !call.authorized(self) {
             result.invalidate_access();
+        } else if matches!(call.mode, Mode::Live(..)) {
+            // 仅在 HTTP 400 后以相同预算改用普通格式并取得完整判定时记住该格式。
+            // 试审不读写此状态。配置变更、原调用结束或旧请求迟到时不回填。
+            let valid = matches!(result.status, Status::Valid);
+            let learn = fell_back && valid && !usage.budget_retried;
+            let forget = format_hint.is_some() && !valid && usage.attempts > 0;
+            if (learn || forget) && !crate::ipc::remaining_budget().is_some_and(|t| t.is_zero()) {
+                let mut settings = self.cfg.write().unwrap_or_else(|p| p.into_inner());
+                if settings.generation == call.generation {
+                    if learn {
+                        settings.plain_json_until = Some(Instant::now() + FORMAT_HINT_TTL);
+                    } else if settings.plain_json_until == format_hint {
+                        settings.plain_json_until = None;
+                    }
+                }
+            }
         }
         result.usage = usage;
         result
+    }
+}
+
+#[test]
+fn low_risk_auto_never_replaces_mandatory_approval_or_an_invalid_review() {
+    let auto = ReviewConfig {
+        enabled: true,
+        low_risk_manual_approval: false,
+        ..Default::default()
+    };
+    let tool = shared::action::MCP_EXEC_COMMAND;
+    let raw = r#"{"verdict":"review","risk":"low","reason":"只读查询","categories":[]}"#;
+    let low = verdict::parse(raw).unwrap();
+    let report = Report::valid(low.clone());
+    let check = |result: CommandDecision| {
+        assert!(!result.low_risk_auto());
+        assert!(matches!(result.decision, Decision::NeedsApproval(_)));
+    };
+    for cfg in [
+        ReviewConfig { enabled: true, ..Default::default() },
+        ReviewConfig { enabled: false, ..auto.clone() },
+    ] {
+        check(report.command_decision(tool, "uptime", &Decision::Allow, &cfg));
+    }
+    for cmd in ["touch /tmp/file", "ls > result", "uptime && systemctl restart demo", "free -s 1", "uptime &"] {
+        let result = report.command_decision(tool, cmd, &Decision::Allow, &auto);
+        assert!(report.note(&result).reason.contains("一次性只读查询"));
+        check(result);
+    }
+    check(report.command_decision("write_file", "uptime", &Decision::Allow, &auto));
+    for tool in [tool, shared::action::MCP_EXEC_BATCH] {
+        for reason in ["严格分组", "静态规则 · 自定义"] {
+            let policy = Decision::NeedsApproval(reason.into());
+            let result = report.command_decision(tool, "uptime", &policy, &auto);
+            assert!(report.note(&result).reason.contains("本机规则要求审批"));
+            check(result);
+        }
+        let block = Decision::Blocked("禁止".into());
+        let result = report.command_decision(tool, "uptime", &block, &auto);
+        assert!(matches!(result.decision, Decision::Blocked(_)) && !result.low_risk_auto());
+    }
+    for response in [
+        raw.replace("review", "deny"),
+        raw.replace("low", "medium"),
+        raw.replace("low", "high"),
+        raw.replace("low", "critical"),
+        raw.replace("review", "invalid"),
+        raw.replace("只读查询", ""),
+        format!("{} {raw}", raw.replace("low", "high")),
+        format!("{raw} {}", raw.replace("low", "high")),
+    ] {
+        let report = Report::valid(verdict::parse(&response).unwrap());
+        check(report.command_decision(tool, "uptime", &Decision::Allow, &auto));
+    }
+    let degraded = Report {
+        ai: Ok(low),
+        status: Status::Degraded("truncated"),
+        usage: Usage::default(),
+    };
+    for report in [degraded, Report::failed("timeout", "超时"), Report::skipped("credential_input", "敏感输入")] {
+        check(report.command_decision(tool, "uptime", &Decision::Allow, &auto));
     }
 }
 
@@ -372,11 +522,11 @@ fn file_redirect_cannot_be_downgraded_by_a_permissive_model(){
     };
     for tool in [shared::action::MCP_EXEC_COMMAND,shared::action::MCP_EXEC_BATCH]{
         for cmd in ["echo ok > /tmp/test","ps >> history.log"]{
-            assert!(matches!(report.command_decision(tool,cmd,&Decision::Allow,&cfg),Decision::NeedsApproval(s) if s=="文件输出重定向"));
-            assert!(matches!(report.command_decision(tool,cmd,&Decision::Blocked("拦截".into()),&cfg),Decision::Blocked(_)));
+            assert!(matches!(report.command_decision(tool,cmd,&Decision::Allow,&cfg).decision,Decision::NeedsApproval(s) if s=="文件输出重定向"));
+            assert!(matches!(report.command_decision(tool,cmd,&Decision::Blocked("拦截".into()),&cfg).decision,Decision::Blocked(_)));
         }
         for cmd in ["date 2>/dev/null","uptime 2>&1","awk '$1>3'"]{
-            assert!(matches!(report.command_decision(tool,cmd,&Decision::Allow,&cfg),Decision::Allow));
+            assert!(matches!(report.command_decision(tool,cmd,&Decision::Allow,&cfg).decision,Decision::Allow));
         }
     }
 }

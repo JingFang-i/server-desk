@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { NButton, NInput, NModal, NRadioButton, NRadioGroup } from "naive-ui";
-import { reviewAttempts, reviewIssue } from "../api/review";
+import { reviewAttempts, reviewIssue, reviewTimeoutHint } from "../api/review";
 import ReviewBudget from "./ReviewBudget.vue";
+import ReviewTimeoutButton from "./ReviewTimeoutButton.vue";
 import ReviewVerdicts from "./ReviewVerdicts.vue";
 import { api, type ReviewConfig, type ReviewTestResult } from "../api";
 
@@ -22,6 +23,7 @@ const mode = ref<"command" | "validation">("command");
 const command = ref("df -h /");
 const running = ref(false);
 const result = ref<ReviewTestResult | null>(null);
+const timeoutHint = computed(() => reviewTimeoutHint(result.value?.errorCode ?? ""));
 const error = ref("");
 let revision = 0;
 watch(show, (opened) => {
@@ -81,13 +83,13 @@ async function run() {
         <p class="hint">可送审的样本会发给上方模型。仅模拟单机命令判定，不连接服务器或执行命令。</p>
       </template>
       <p v-else class="hint">用固定只读样本 <code>uptime</code> 验证当前草稿。模型返回完整的放行判定后，可在设置页保存启用。</p>
-      <div class="hint">超时 {{ config.timeoutMs }} ms · 输出预算 {{ config.maxTokens }} token · {{ config.retryTruncated ? "截断时可提高预算重试一次，可能增加费用" : "截断重试已关闭" }}</div>
+      <div class="hint timeout-row">
+        <span>超时 {{ config.timeoutMs }} ms · 输出预算 {{ config.maxTokens }} token · {{ config.retryTruncated ? "截断时可提高预算重试一次，可能增加费用" : "截断重试已关闭" }}</span>
+        <ReviewTimeoutButton v-model="timeoutMs" />
+      </div>
       <details class="parameters">
         <summary>调整草稿参数</summary>
-        <ReviewBudget v-model:timeout-ms="timeoutMs" v-model:max-tokens="maxTokens" v-model:retry-truncated="retryTruncated" />
-        <p class="hint">
-          本地模型响应较慢时，可尝试将超时调整到 20000–30000 ms，并在自定义提示词中加入简短的 JSON 示例。
-        </p>
+        <ReviewBudget embedded v-model:timeout-ms="timeoutMs" v-model:max-tokens="maxTokens" v-model:retry-truncated="retryTruncated" />
         <label>系统提示词
           <n-input v-model:value="prompt" type="textarea" :rows="4" :input-props="{ 'aria-label': '调试系统提示词' }" />
         </label>
@@ -108,6 +110,7 @@ async function run() {
         </div>
         <p v-if="result.error" class="error">{{ result.error }}</p>
         <p v-if="result.reason && result.reason !== result.error">{{ result.reason }}</p>
+        <p v-if="timeoutHint">{{ timeoutHint }}</p>
         <small v-if="result.attempts">
           {{ result.model || config.model }} · {{ result.latencyMs }} ms · {{ reviewAttempts(result) }}
         </small>
@@ -119,7 +122,7 @@ async function run() {
 <style scoped>
 .debug-modal { width: min(660px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow: auto; }
 .debug-body { display: grid; gap: 14px; }
-.target, .sample-bar, .run-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.target, .sample-bar, .run-row, .timeout-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .target span, .hint, small { color: var(--muted); font-size: 12px; }
 .target { overflow-wrap: anywhere; }
 .sample-bar { justify-content: space-between; margin-bottom: -8px; }

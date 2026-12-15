@@ -28,6 +28,7 @@ pub fn cache_key(tool: &str, command: &str, static_verdict: &str, cfg: &ReviewCo
         h.update(part.as_bytes());
         h.update([0u8]);
     }
+    h.update([u8::from(cfg.low_risk_manual_approval)]);
     h.finalize().into()
 }
 
@@ -180,7 +181,10 @@ mod tests {
         let k6 = cache_key("exec_command", "uptime", "allow", &custom);
         custom.prompt_version = "自定义版本".into();
         let k7 = cache_key("exec_command", "uptime", "allow", &custom);
-        let all = [k1, k2, k3, k4, k5, k6, k7];
+        let mut automatic = c0.clone();
+        automatic.low_risk_manual_approval = false;
+        let k8 = cache_key("exec_command", "uptime", "allow", &automatic);
+        let all = [k1, k2, k3, k4, k5, k6, k7, k8];
         for i in 0..all.len() {
             for j in (i + 1)..all.len() {
                 assert_ne!(all[i], all[j], "维度 {i}/{j} 未参与 key");
