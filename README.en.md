@@ -10,7 +10,7 @@ ServerDesk manages servers from your desktop. Check a group of Linux hosts yours
 >
 > Start in the Operations Center to find affected hosts. Open the AI Workbench to compare root filesystem usage and inode counts. After the change, check against the original sample to see which metrics recovered, which are still abnormal, and which need more evidence.
 
-This guide covers the **0.3.1 source tree**. Desktop targets include macOS 14+ on Apple Silicon, Windows 10/11 on x64, and Linux on x64 (Debian 12 and Ubuntu 22.04+). Check the version and architecture on the release page before downloading.
+This guide covers the **0.3.2 source tree**. Desktop targets include macOS 14+ on Apple Silicon, Windows 10/11 on x64, and Linux on x64 (Debian 12 and Ubuntu 22.04+). Check the version and architecture on the release page before downloading.
 
 ## Quick start
 
@@ -77,7 +77,7 @@ Keep SSH passwords, private keys, the vault password, and local connection token
 
 ### Verify the connection
 
-1. Reconnect the ServerDesk MCP server in your client. In 0.3.1, `tools/list` should return **23 tools**, including `inspect_health` and `investigate`. Tool discovery does not contact your hosts.
+1. Reconnect the ServerDesk MCP server in your client. In 0.3.2, `tools/list` should return **23 tools**, including `inspect_health` and `investigate`. Tool discovery does not contact your hosts.
 2. Ask the client to call `inspect_health` with `{"mode":"inbox"}`. This reads local records and checks that the client can reach the unlocked desktop app. An empty list may simply mean no samples have been collected.
 3. For fresh measurements, specify a host or group. Try a request like this in your AI client.
 
@@ -135,7 +135,7 @@ Reviews default to a **15,000 ms** timeout and **1,024 output tokens** for the f
 
 ## Desktop features and migration
 
-- **Desktop pet.** The macOS menu bar or system tray shows activity by default. On Linux desktops without a tray, click the pelican beside the main search button. In 设置 → 鹈鹕显示, choose a transparent pet or a draggable floating window. The pelican rides through a harbor while tasks run, then the scenery fades away.
+- **Desktop pet.** The macOS menu bar or system tray shows activity by default. On Linux desktops without a tray, click the pelican beside the main search button. In 设置 → 鹈鹕显示, choose a transparent pet or a draggable floating window. The pelican waits on its bicycle with one foot on the ground and rides through the harbor while tasks run. When the scenery fades, the bicycle stays. In the floating window, click the bell to say hello or the rear rack to check the status.
 - **Approval bubble.** Unlock the vault and click the countdown beside the pelican’s beak. Review the redacted command, targets, and changes. Reject directly or confirm approval in a second step. Losing focus or locking hides the details. Truncated previews require the Approval Center. The transparent pet returns to click-through mode when the bubble closes.
 - **Change your master password.** In 设置 → 保险库安全设置 → 修改主密码, verify the current password and enter the new one twice. Use at least eight characters. Credentials, keychain preferences, and existing backups are preserved. The separate backup passphrase stays the same.
 - **Clear history.** Filter the audit log (审计日志) or change history (变更记录), then select 清理 to preview the count across all matching pages. Both views share change events, so removing an event affects both. File backups and remote files are preserved.

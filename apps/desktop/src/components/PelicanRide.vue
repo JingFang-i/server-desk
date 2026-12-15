@@ -17,6 +17,8 @@ const props = defineProps<{
   nodding: boolean;
   vocalizing: boolean;
   ringing: boolean;
+  compact?: boolean;
+  greeting?: boolean;
 }>();
 
 // 审批插队时先放下手上的工具，接完电话再按最新状态还原。
@@ -26,9 +28,11 @@ const coast = "coast-" + useId();
 
 <template>
   <svg class="ride" :data-task="job"
-    :class="{ riding, busy, nodding: nodding && !answering, resting: !riding && !answering }"
-    viewBox="0 0 216 104" preserveAspectRatio="xMidYMax slice" fill="none" aria-hidden="true">
-    <g v-if="riding || answering" class="arrival">
+    :class="{ riding, busy, nodding: nodding && !answering, resting: !riding && !answering, greeting }"
+    :viewBox="compact ? '36 -3 150 108' : '0 0 216 104'"
+    :preserveAspectRatio="compact ? 'xMidYMid meet' : 'xMidYMax slice'" fill="none" aria-hidden="true">
+    <!-- 小窗只裁掉港口两侧的留白，停车、接电话和出发都保留完整车架。 -->
+    <g v-if="!compact && (riding || answering)" class="arrival">
       <defs>
         <clipPath :id="coast">
           <path d="M4 83Q-2 58 21 48Q18 21 53 23Q78 -6 118 8Q151 -4 175 24Q207 20 208 56Q226 90 196 98Q119 107 33 99Q9 99 4 83Z" />
@@ -37,6 +41,7 @@ const coast = "coast-" + useId();
       <g :clip-path="`url(#${coast})`"><HarborScene :task="job" :riding="riding" :answering="answering" /></g>
     </g>
     <g transform="translate(24 4) scale(.93)">
+      <slot />
       <g v-if="busy" class="streaks" stroke="#d7f7ff" stroke-linecap="round" stroke-width="1.5">
         <path d="M7 40h13M-4 47h23M7 54h7" />
       </g>
@@ -65,7 +70,7 @@ const coast = "coast-" + useId();
         <path d="M68 49 Q68 46 74 46 L83 48 Q85 51 76 52Z" fill="#a96b43" stroke="#293c3f" stroke-width="1.8" />
         <!-- 载物架与后轮共用支点。 -->
         <path d="M28 52 H54 L46 74 M31 53 L46 74" stroke="#7f928c" stroke-width="2" />
-        <PelicanCargo :task="job" />
+        <PelicanCargo class="cargo-drawing" :task="job" />
       </g>
 
       <!-- 牙盘 + 曲柄 + 脚踏板 + 鹈鹕的脚（脚踏板反向补偿，保持脚掌水平） -->
@@ -101,7 +106,8 @@ const coast = "coast-" + useId();
           fill="#fff2d5" stroke="#283b40" stroke-width="1.9" stroke-linejoin="round" />
         <path d="M62 48 Q76 56 90 51 Q100 48 105 40 Q102 54 84 55 Q70 56 62 48Z" fill="#d5c9ae" />
         <g transform="translate(110 22)">
-          <PelicanHead :task="job" :resting="!riding && !answering" :calling="vocalizing" />
+          <PelicanHead :task="job" :resting="!riding && !answering && (!compact || job === 'locked')"
+            :calling="vocalizing || (compact && answering)" />
         </g>
         <g class="scarf" stroke="#703e36" stroke-width="1.1" stroke-linejoin="round">
           <path d="M96 30 Q89 26 80 22 L84 28 L78 29 Q87 34 96 33Z" fill="#de6e53" />
@@ -169,6 +175,8 @@ const coast = "coast-" + useId();
 @keyframes breathe { to { transform: translateY(-1.3px); } }
 .resting .wing { transform-origin: 82px 40px; animation: preen 7s ease-in-out infinite; }
 @keyframes preen { 0%, 38%, 53%, 66%, 100% { transform: rotate(0); } 45%, 59% { transform: rotate(-12deg); } }
+.greeting .wing { animation: wave-hello .43s ease-in-out alternate 4; }
+@keyframes wave-hello { to { transform: rotate(40deg); } }
 .resting .reflector { animation: reflect 2.8s ease-in-out infinite; }
 @keyframes reflect { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
 .nodding .rider-bob { animation: nod .6s ease-in-out; }

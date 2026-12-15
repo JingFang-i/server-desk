@@ -168,6 +168,8 @@ const frame = usePelicanLayout(computed(() => enabled.value && (classic.value ||
   }
 });
 const speaking = computed(() => frame.value === "notice" || frame.value === "review");
+// 原生窗口扩展成功后再铺开港口，缩放延迟或失败时仍能在小窗里看到整辆车。
+const smallBike = computed(() => !panel.value && frame.value !== "scene");
 
 function quietNotice() {
   approvalListOpen.value = false;
@@ -652,20 +654,20 @@ onUnmounted(() => {
           <path d="M2 1Q7 8 15 11Q11 17 2 19" stroke="#1d3a48" stroke-width="2" stroke-linejoin="round" />
         </svg>
       </button>
-      <PelicanPet task="idle" answering :urgent="urgent" :near="false" :riding="false" :count="0" aria-hidden="true" />
+      <PelicanPet task="idle" answering :urgent="urgent" aria-hidden="true" />
       <button type="button" class="snooze" aria-label="暂时收起提醒" title="暂时收起提醒" @click="quietNotice"><CloseOutline /></button>
     </div>
 
     <div v-else-if="enabled && pet && !verifying && riding" class="pet-run" :class="{ faded: petNear }">
-      <PelicanRide :task="task" riding :busy="busy" :answering="false" :urgent="false"
+      <PelicanRide :task="task" riding :compact="smallBike" :busy="busy" :answering="false" :urgent="false"
         :nodding="false" :vocalizing="false" :ringing="false" />
     </div>
     <PelicanPet v-else-if="enabled && pet && !verifying" :task="task" :answering="answering" :urgent="urgent" :scene="weather"
-      :near="petNear" :count="task === 'interrupted' ? interrupted : moodCount" :riding="riding" :aria-label="statusLabel" />
+      :near="petNear" :count="task === 'interrupted' ? interrupted : moodCount" :aria-label="statusLabel" />
 
     <button v-else-if="enabled && (parked || compact)" class="parking-tab" type="button" :aria-label="parkingLabel + ' 展开鹈鹕悬浮窗'"
       :title="parkingLabel || '展开鹈鹕悬浮窗'" @click="setParking(compact ? 'expand' : 'restore')">
-      <PelicanPet :task="task" :answering="answering" :urgent="urgent" :near="false" :riding="false" :count="0" aria-hidden="true" />
+      <PelicanPet :task="task" :answering="answering" :urgent="urgent" aria-hidden="true" />
       <span v-if="parkingCount" class="parking-count" :class="{ alert: !answering && failures.length }">
         {{ !answering && failures.length ? "!" : "" }}{{ countLabel(parkingCount) }}
       </span>
@@ -717,14 +719,15 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <div v-else-if="showDetails" class="rider" :class="{ 'at-rest': classic && !performanceOpen }"
+    <div v-else-if="showDetails" class="rider" :class="{ 'at-rest': smallBike }"
       :data-tauri-drag-region="classic ? '' : undefined">
       <div class="scene" :data-tauri-drag-region="classic ? '' : undefined"
         :title="classic ? '拖动可移动位置，右键打开菜单' : '点鹈鹕听叫声，点车铃打招呼，按 Esc 收起'">
-        <PelicanRide v-if="panel || riding" :task="task" :riding="riding" :busy="busy" :answering="answering" :urgent="urgent"
+        <PelicanRide v-if="panel || riding" :task="task" :riding="riding" :compact="smallBike" :busy="busy" :answering="answering" :urgent="urgent"
           :nodding="nodding" :vocalizing="vocalizing" :ringing="ringing" />
-        <PelicanPet v-else :task="task" :riding="false" :answering="answering" :urgent="urgent" :count="0"
-          :near="false" :scene="weather" :greeting="greeting || ringing" :singing="vocalizing" :aria-label="statusLabel" />
+        <PelicanPet v-else :task="task" :answering="answering" :urgent="urgent" :compact="smallBike"
+          :scene="weather" :greeting="greeting || ringing" :singing="vocalizing" :ringing="ringing"
+          :nodding="nodding" :aria-label="statusLabel" />
         <button ref="historyButton" type="button" class="icon-button history-open"
           title="近期活动" aria-label="近期活动" @click="toggleHistory">
           <TimeOutline />
@@ -747,12 +750,11 @@ onUnmounted(() => {
           <AlertOutline />{{ countLabel(failures.length) }}
         </button>
         <button type="button" class="pelican-call" aria-label="让鹈鹕叫一声" title="点击听鹈鹕叫声" @click="playPelicanCall" />
-        <button v-if="panel || riding" type="button" class="cargo-hit"
+        <button type="button" class="cargo-hit"
           :title="current?.serverId ? '定位服务器 · ' + current.server : actionLabel"
           :aria-label="current?.serverId ? '定位服务器 · ' + current.server : actionLabel"
           @click="current?.serverId ? locateServer(current) : openStatus()" />
-        <button v-if="panel || riding" type="button" class="bell-hit" aria-label="拨动车铃" title="拨动车铃" @click="playBell" />
-        <button v-else type="button" class="bag-hit" aria-label="拨动车铃" title="点邮包听车铃" @click="playBell" />
+        <button type="button" class="bell-hit" aria-label="拨动车铃" title="拨动车铃" @click="playBell" />
       </div>
       <div class="road">
         <button type="button" class="status-button" :class="{ 'road-approval': answering, 'long-label': statusLabel.length > 6 }"
@@ -843,8 +845,7 @@ button:focus-visible, summary:focus-visible { outline-color: white; }
 .scene .cargo-hit { left: 20%; top: 24%; width: 15%; height: 28%; border-radius: 6px; }
 .cargo-hit:hover { box-shadow: 0 0 0 1.5px #c3ecff; background: #ffffff14; }
 .bell-hit { left: 61%; top: 30%; width: 12%; height: 24%; }
-.bag-hit { left: 47%; top: 59%; width: 18%; height: 20%; }
-.bell-hit:hover, .bag-hit:hover { box-shadow: inset 0 0 0 2px #ffe393b3; }
+.bell-hit:hover { box-shadow: inset 0 0 0 2px #ffe393b3; }
 
 /* 两行状态始终固定，车辙只占第一行的右侧。 */
 .road { position: relative; height: 52px; flex: none; border-top: 1px solid #455e7b; }
@@ -914,7 +915,7 @@ details[open] .disclosure { transform: rotate(90deg); }
 .history-empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 7px; color: var(--muted); }
 .history-empty svg { width: 24px; height: 24px; }
 
-/* 桌面只留下鹈鹕本身。状态、历史与停靠入口在靠近时出现。 */
+/* 桌面只留下鹈鹕和自行车。状态、历史与停靠入口在靠近时出现。 */
 .float-root.is-parked, .float-root.is-speaking { padding: 0; }
 .parking-tab, [data-mode="classic"] .rider {
   border: none; background: transparent; box-shadow: none; border-radius: 0;
@@ -936,10 +937,14 @@ details[open] .disclosure { transform: rotate(90deg); }
 .at-rest .status-button { padding: 0 6px; align-items: center; }
 .at-rest .status-title { font-size: 11px; gap: 4px; white-space: nowrap; }
 .at-rest .status-detail, .at-rest .tracks { display: none; }
-.at-rest .scene .icon-button { top: 2px; }
+.at-rest .scene .icon-button, .at-rest .scene .receipt { top: 2px; z-index: 1; }
+.at-rest .scene .receipt { left: 27px; }
 .at-rest .history-open { left: 0; }
 .at-rest .park-button { right: 0; }
-.at-rest .pelican-call { top: 15%; left: 37%; width: 58%; height: 37%; }
+.at-rest .scene > :is(.desktop-pet, .ride) { height: auto; aspect-ratio: 150 / 108; }
+.at-rest .pelican-call { top: 6%; left: 33%; width: 60%; height: 36%; }
+.at-rest .scene .cargo-hit { top: 25%; left: 5%; width: 21%; height: 22%; }
+.at-rest .bell-hit { top: 25%; left: 63%; width: 17%; height: 21%; }
 .knock { --paper: #fff7df; position: relative; height: 100%; filter: drop-shadow(0 2px 2px #172d4455); }
 .knock .desktop-pet { position: absolute; width: 86px; height: 78px; bottom: 0; right: 0; transform: scaleX(-1); }
 .knock .ask {

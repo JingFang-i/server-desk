@@ -315,6 +315,31 @@ async function checkStatus(pelican, mood, count) {
     "托盘上报仅可包含状态和数量");
 }
 
+// 用实际窗口尺寸验证整辆车，避免 SVG 仍挂载但轮胎被窄视口裁掉。
+async function checkBicycle(page, riding = false) {
+  const bike = page.locator(".ride");
+  await bike.waitFor();
+  assert.equal(await bike.locator(".coast").count(), riding ? 1 : 0, "停车时应收起港口");
+  assert.equal(await bike.locator(".parked-leg").count(), riding ? 0 : 1, "停车时应单脚撑地");
+  const tires = await bike.locator(".wheel circle:first-child").evaluateAll(circles => circles.map(circle => {
+    const box = circle.getBoundingClientRect();
+    const { a, b } = circle.getScreenCTM();
+    const border = Math.hypot(a, b) * Number(circle.getAttribute("stroke-width")) / 2;
+    return box.width > 0 && box.left >= border && box.top >= border
+      && box.right + border <= innerWidth && box.bottom + border <= innerHeight;
+  }));
+  assert.deepEqual(tires, [true, true], "两个车轮必须完整显示");
+  const spinning = await bike.locator(".wheel, .crank, .pedal").evaluateAll(parts =>
+    parts.filter(part => getComputedStyle(part).animationName !== "none").length);
+  assert.equal(spinning, 0, "开启减少动态效果后，车轮和脚踏应静止");
+  if (riding) {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.waitForFunction(() => [...document.querySelectorAll(".wheel, .crank, .pedal")]
+      .filter(part => getComputedStyle(part).animationName !== "none").length === 5);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+  }
+}
+
 async function checkCompact(pelican) {
   async function idle() {
     await pelican.mouse.move(300, 300);
@@ -323,9 +348,22 @@ async function checkCompact(pelican) {
     await pelican.clock.fastForward(31000);
     await pelican.locator(".is-compact .parking-tab").waitFor();
   }
+  await pelican.setViewportSize({ width: 132, height: 112 });
+  await checkBicycle(pelican);
+  for (const part of ["bell", "cargo"]) {
+    const hit = await pelican.locator(`.${part}-drawing`).evaluate(el => {
+      const box = el.getBoundingClientRect();
+      return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.className;
+    });
+    assert.equal(hit, part + "-hit", "车铃和货架的热区应跟随实物");
+  }
   await idle();
+  await pelican.setViewportSize({ width: 48, height: 52 });
+  await checkBicycle(pelican);
+  console.log("通过 · 经典窗待机可点车铃和货架，收起到屏幕边缘也保留完整自行车");
   await pelican.locator(".parking-tab").hover();
   await pelican.locator(".rider").waitFor();
+  await pelican.setViewportSize({ width: 216, height: 156 });
   await idle();
   await pelican.evaluate(() => window.fixture.approval(true));
   await pelican.getByRole("button", { name: /1 条待审批/ }).first().waitFor();
@@ -1507,18 +1545,20 @@ async function checkBubbles(context) {
   const cmd = pet.locator(".approval-command");
   const ask = pet.locator(".ask");
   await pet.locator(".is-pet .desktop-pet").waitFor();
-  assert.equal(await pet.locator(".coast").count(), 0);
+  await checkBicycle(pet);
   for (const [tool, sky] of [["ssh_connect", "morning"], ["sftp_upload", "sunset"], ["ssh_exec", "moonlight"]]) {
     const event = { id: tool, tool, server: "测试节点", manual: true };
     await pet.evaluate(item => window.fixture.receive("tool-activity", { ...item, phase: "start" }), event);
     await pet.locator(`.coast[data-sky="${sky}"]`).waitFor({ state: "attached" });
     await pet.waitForFunction(() => innerWidth === 140 && innerHeight === 78);
+    await checkBicycle(pet, true);
     await pet.evaluate(item => window.fixture.receive("tool-activity", { ...item, phase: "done",
       ok: item.tool !== "ssh_exec", status: item.tool === "ssh_exec" ? "failed" : "success" }), event);
     await pet.locator(tool === "ssh_exec" ? ".weather .rain" : ".weather .stars").first().waitFor({ state: "attached" });
     await pet.clock.fastForward(7000);
     await pet.locator(".coast, .weather").waitFor({ state: "detached" });
     await pet.waitForFunction(() => innerWidth === 72 && innerHeight === 64);
+    await checkBicycle(pet);
   }
   console.log("通过 · 连接、上传、执行自动切换天空，成功和异常场景播放后回到透明待机");
   await pet.evaluate(() => {
@@ -1526,9 +1566,11 @@ async function checkBubbles(context) {
     window.fixture.queue([{ id: "one", command: "第一项" }, { id: "two", command: "第二项" }]);
   });
   await ask.waitFor();
+  await checkBicycle(pet);
   assert.equal(await pet.evaluate(() => window.fixture.detailReads), 0, "非交互状态不得读取命令");
   await ask.click();
   await cmd.filter({ hasText: "第一项" }).waitFor();
+  await checkBicycle(pet);
   assert.equal(await pet.locator(".targets").count(), 0, "标题已显示的单个目标无需重复");
   await button("批准").click();
   await button("确认批准").waitFor();

@@ -241,7 +241,7 @@ onUnmounted(() => {
       </div>
     </div>
     <div class="speaker" aria-hidden="true">
-      <PelicanPet task="idle" answering :urgent="seconds <= 20" :riding="false" :count="0" :near="false" />
+      <PelicanPet task="idle" answering :urgent="seconds <= 20" />
     </div>
   </section>
 </template>

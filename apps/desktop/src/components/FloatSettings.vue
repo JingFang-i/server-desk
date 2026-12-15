@@ -5,6 +5,7 @@ import { LayersOutline } from "@vicons/ionicons5";
 import { api, type FloatMode, type FloatPreferences } from "../api";
 import { useFloatEnabled, useFloatPreferences } from "../floatPreferences";
 import PelicanPet from "./PelicanPet.vue";
+import PelicanHead from "./PelicanHead.vue";
 import PelicanRide from "./PelicanRide.vue";
 
 const message = useMessage();
@@ -71,9 +72,11 @@ async function openPanel() {
             <span>●　命令执行中</span>
           </span>
           <span v-else class="avatar" :style="{ opacity: mode.id === 'tray' ? 1 : opacity / 100 }">
-            <PelicanPet :task="mode.id === 'pet' ? 'upload' : 'terminal'" :answering="false" :urgent="false"
-              :riding="true" :count="1" :near="false" />
-            <span v-if="mode.id === 'tray'" class="indicator"></span>
+            <PelicanPet v-if="mode.id === 'pet'" task="idle" />
+            <template v-else>
+              <svg viewBox="-20 -22 76 56" width="30" fill="none"><PelicanHead task="terminal" /></svg>
+              <span class="indicator"></span>
+            </template>
           </span>
         </span>
         <span class="copy">
@@ -85,8 +88,8 @@ async function openPanel() {
 
     <div class="line help">
       <p v-if="enabled === false">已关闭鹈鹕。可预先选择显示模式，下次开启时生效。</p>
-      <p v-else-if="preferences.mode === 'classic'">点鹈鹕打招呼，拖到屏幕边缘收起。执行任务时它会骑车出发，点嘴边的气泡可直接审批。</p>
-      <p v-else-if="preferences.mode === 'pet'">任务到来时自动播放场景。点嘴边的气泡核对命令并审批，收起后恢复穿透。</p>
+      <p v-else-if="preferences.mode === 'classic'">点鹈鹕打招呼，点车铃听铃声，拖到屏幕边缘收起。点嘴边的气泡可直接审批。</p>
+      <p v-else-if="preferences.mode === 'pet'">鹈鹕平时停在自行车上，有任务时骑车出发。点嘴边的气泡核对命令并审批，收起后恢复穿透。</p>
       <p v-else>{{ trayHint }}，查看任务、审批和近期活动。</p>
       <n-button size="small" secondary type="primary" :loading="opening" :disabled="saving || !enabled"
         @click="openPanel">查看鹈鹕动态</n-button>
@@ -172,10 +175,9 @@ async function openPanel() {
   inset: 0 0 auto; height: 29px; background: #132338eb; justify-content: flex-end; gap: 4px; padding-right: 10%;
 }
 .tray.windows .avatar { inset: auto 0 0; }
-.tray .desktop-pet { width: 30px; }
 .indicator { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 .pet .avatar { bottom: 12%; right: 13%; }
-.pet .desktop-pet { width: 48px; height: 42px; }
+.pet .desktop-pet { width: 66px; height: 54px; }
 .mini {
   position: absolute; right: 8%; bottom: 8%; width: min(112px, 92%); background: #101d30;
   border: 1px solid #506381; border-radius: 8px; overflow: hidden;
