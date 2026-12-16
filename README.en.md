@@ -10,7 +10,7 @@ ServerDesk manages servers from your desktop. Check a group of Linux hosts yours
 >
 > Start in the Operations Center to find affected hosts. Open the AI Workbench to compare root filesystem usage and inode counts. After the change, check against the original sample to see which metrics recovered, which are still abnormal, and which need more evidence.
 
-This guide covers the **0.3.3 source tree**. Desktop targets include macOS 14+ on Apple Silicon, Windows 10/11 on x64, and Linux on x64 (Debian 12 and Ubuntu 22.04+). Check the version and architecture on the release page before downloading.
+This guide covers the **0.3.4 source tree**. Desktop targets include macOS 14+ on Apple Silicon, Windows 10/11 on x64, and Linux on x64 (Debian 12 and Ubuntu 22.04+). Check the version and architecture on the release page before downloading.
 
 ## Quick start
 
@@ -77,7 +77,7 @@ Keep SSH passwords, private keys, the vault password, and local connection token
 
 ### Verify the connection
 
-1. Reconnect the ServerDesk MCP server in your client. In 0.3.3, `tools/list` should return **23 tools**, including `inspect_health` and `investigate`. Tool discovery does not contact your hosts.
+1. Reconnect the ServerDesk MCP server in your client. In 0.3.4, `tools/list` should return **23 tools**, including `inspect_health` and `investigate`. Tool discovery does not contact your hosts.
 2. Ask the client to call `inspect_health` with `{"mode":"inbox"}`. This reads local records and checks that the client can reach the unlocked desktop app. An empty list may simply mean no samples have been collected.
 3. For fresh measurements, specify a host or group. Try a request like this in your AI client.
 
