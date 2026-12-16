@@ -4,6 +4,8 @@
 
 pub mod panel;
 pub mod layout;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod tray;
 
 use crate::{state::AppState, store::Store};
@@ -53,6 +55,7 @@ pub fn observe_activity(app: &AppHandle) {
 /// 只有任务、历史面板才需要展开。平时直接缩小原生窗口，减少透明区域拦截的点击。
 const SIZE_ORB: (f64, f64) = (216.0, 156.0);
 const SIZE_DESK: (f64, f64) = (132., 112.);
+const SIZE_REVIEW: (f64, f64) = (372., 298.);
 
 /// 距屏幕右边缘的边距
 const MARGIN: f64 = 18.0;
@@ -212,26 +215,48 @@ pub fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     });
     app.manage(panel::PanelState::default());
     app.manage(layout::LayoutState::default());
+    let initial = if panel::global_pointer() { SIZE_ORB } else { SIZE_REVIEW };
     let win = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
         .title("ServerDesk · AI 实时活动")
-        .inner_size(SIZE_ORB.0, SIZE_ORB.1)
+        .inner_size(initial.0, initial.1)
         .decorations(false)
         .transparent(true)
         // macOS 14+ 的 WebKit 默认会暂停隐藏页，托盘仍需接收审批与任务事件。
         .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         .always_on_top(preferences.always_on_top)
         .skip_taskbar(true)
-        .resizable(false)
+        // GTK 会把不可调整的窗口固定在初始尺寸。Linux 通过每种布局的上下限固定尺寸。
+        .resizable(cfg!(target_os = "linux"))
         .maximizable(false)
         .minimizable(false)
         .focused(false)
         .visible(false)
         .shadow(false)
         .build()?;
+    #[cfg(target_os = "linux")]
+    linux::prepare(&win, &win.gtk_window()?);
     // 台前调度 / 多桌面：加入所有 Space，切舞台时不跟着被收走
     let _ = win.set_visible_on_all_workspaces(true);
     panel::observe(&win);
     Ok(win)
+}
+
+fn set_frame_size(win: &WebviewWindow, size: impl Into<tauri::Size>) -> tauri::Result<()> {
+    let size = size.into();
+    #[cfg(target_os = "linux")]
+    let size = {
+        let logical = linux::frame(win, size.to_logical::<f64>(win.scale_factor()?))?;
+        let width = Some(tauri::LogicalUnit::new(logical.width).into());
+        let height = Some(tauri::LogicalUnit::new(logical.height).into());
+        win.set_size_constraints(tauri::WindowSizeConstraints {
+            min_width: width,
+            max_width: width,
+            min_height: height,
+            max_height: height,
+        })?;
+        tauri::Size::Logical(logical)
+    };
+    win.set_size(size)
 }
 
 /// 贴到主屏右下角。
@@ -251,6 +276,9 @@ fn place(app: &AppHandle, win: &WebviewWindow, logical_size: (f64, f64)) {
 }
 
 fn move_to(win: &WebviewWindow, point: tauri::PhysicalPosition<i32>, scale: f64) {
+    if !panel::global_pointer() {
+        return;
+    }
     // 跨不同缩放的显示器时，AppKit / GTK 要使用目标屏的逻辑坐标。
     #[cfg(not(windows))]
     let point = point.to_logical::<f64>(scale);
@@ -283,6 +311,9 @@ fn record_position(
 }
 
 fn save_pos(app: &AppHandle, win: &WebviewWindow) {
+    if !panel::global_pointer() {
+        return;
+    }
     let (Ok(pos), Ok(size), Ok(scale)) = (win.outer_position(), win.outer_size(), win.scale_factor()) else {
         return;
     };
@@ -438,6 +469,11 @@ pub async fn float_parking(app: AppHandle, mode: String) -> Result<bool, String>
             || layout::speaking(app) {
             return Ok(false);
         }
+        // Wayland 不提供绝对坐标，不能把假原点当成已拖到屏幕左边。
+        let can_move = panel::global_pointer();
+        if !can_move && mode == "auto" {
+            return Ok(false);
+        }
         let monitor = win.current_monitor().map_err(|e| e.to_string())?.ok_or("无法确定显示器")?;
         let area = monitor.work_area();
         let scale = monitor.scale_factor();
@@ -452,7 +488,7 @@ pub async fn float_parking(app: AppHandle, mode: String) -> Result<bool, String>
         // 前端在拖动结束 350ms 后发来 auto；立即停车或空闲缩略前也保存一次。
         // 自动贴边时保留上次稳定位置，避免下次切回经典刚展开就再次吸附。
         let at_edge = left.min(right) <= (8.0 * scale) as i32;
-        if matches!(mode.as_str(), "compact" | "park") || (mode == "auto" && !at_edge) {
+        if can_move && (matches!(mode.as_str(), "compact" | "park") || (mode == "auto" && !at_edge)) {
             record_position(store, layout::home_position(app, pos, scale), old, scale);
         }
         // 空闲收起保留左上角，实际缩小原生窗口，防止透明区域拦截下层点击。
@@ -473,11 +509,13 @@ pub async fn float_parking(app: AppHandle, mode: String) -> Result<bool, String>
             fit_axis(x, area.position.x, area.size.width, target.width),
             fit_axis(pos.y, area.position.y, area.size.height, target.height),
         );
-        win.set_size(target).map_err(|e| e.to_string())?;
-        if let Err(e) = win.set_position(point) {
-            let _ = win.set_size(old);
-            let _ = win.set_position(pos);
-            return Err(e.to_string());
+        set_frame_size(&win, target).map_err(|e| e.to_string())?;
+        if can_move {
+            if let Err(e) = win.set_position(point) {
+                let _ = set_frame_size(&win, old);
+                let _ = win.set_position(pos);
+                return Err(e.to_string());
+            }
         }
         layout::reset(app);
         Ok(park)

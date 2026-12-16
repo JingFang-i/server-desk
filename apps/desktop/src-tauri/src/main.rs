@@ -12,6 +12,8 @@ mod float;
 mod guard;
 mod health;
 mod ipc;
+#[cfg(target_os = "linux")]
+mod linux_instance;
 mod notify;
 mod observe;
 mod ops;
@@ -66,6 +68,10 @@ mod win_stdio {
 }
 
 fn main() {
+    // 音频子进程不初始化 GTK、单实例插件或保险库。
+    #[cfg(target_os = "linux")]
+    notify::linux::run_audio_worker_if_requested();
+
     #[cfg(all(windows, not(debug_assertions)))]
     win_stdio::redirect_to_nul();
 
@@ -78,6 +84,11 @@ fn main() {
     }
 
     let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || float::show_main_window(handle, None));
+    }));
     #[cfg(windows)]
     let builder = {
         if let Some(page) = notify::windows::destination(&std::env::args().collect::<Vec<_>>()) {
@@ -107,6 +118,8 @@ fn main() {
                 .app_data_dir()
                 .map_err(|e| format!("无法解析应用数据目录: {e}"))?;
             std::fs::create_dir_all(&dir)?;
+            #[cfg(target_os = "linux")]
+            linux_instance::protect_data_dir(app.handle(), &dir)?;
             let store = Arc::new(store::Store::open(&dir.join("servers.db"))?);
             let vault = Arc::new(vault::Vault::open(&dir, &dir.join("servers.db"))?);
             match vault.try_keychain_auto_unlock() {
@@ -162,7 +175,10 @@ fn main() {
                     app.set_menu(MenuBuilder::new(app).items(&[&sub, &edit]).build()?)?;
                 }
                 #[cfg(not(target_os = "macos"))]
-                if let Some(main) = app.get_webview_window("main") {
+                if let Some(main) = app.get_window("main") {
+                    // GTK 菜单栏默认透明。让原生窗口跟随主题，WebView 保留自己的深色底。
+                    #[cfg(target_os = "linux")]
+                    main.set_background_color(None)?;
                     // 应用级菜单会被后续创建的悬浮窗继承，占用它的绘制区域。
                     // GNOME 未启用托盘宿主时也要能真正退出，GTK 不提供预定义 Quit。
                     let quit_item = MenuItem::with_id(

@@ -79,8 +79,11 @@ async function play(kind: AlertKind, changed: boolean) {
   try {
     if (kind === "approval") await api.playAlertSound();
     else await invoke("play_routine_sound", { kind });
-  } catch {
-    throw new Error(changed ? "提示音已保存，但试听失败，请检查音频输出设备" : "试听失败，请检查音频输出设备");
+  } catch (error) {
+    // 只展示播放器的明确诊断，不将数据库或系统异常原文带到设置页面。
+    const reason = typeof error === "string" && /^提示音(缺少播放组件|播放失败，请检查 PulseAudio|播放超时)/.test(error)
+      ? error.replace(/^提示音/, "") : "试听失败，请检查音频输出设备";
+    throw new Error(changed ? "提示音已保存，但" + reason : reason);
   }
 }
 

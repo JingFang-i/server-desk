@@ -256,6 +256,10 @@ fn watch_pet(win: &WebviewWindow, version: usize) {
                 let next = distance.is_some_and(|(x, y)| nearby(x, y, near));
                 if near != next && win.emit_to(LABEL, "float-pet-near", next).is_ok() {
                     state.pet_near.store(next, Ordering::Relaxed);
+                    #[cfg(target_os = "linux")]
+                    if let Ok(window) = win.gtk_window() {
+                        super::linux::shape(&window, next);
+                    }
                 }
                 Ok(Some(distance.is_some()))
             })
@@ -297,11 +301,12 @@ pub fn present(
     {
         use gtk::prelude::*;
         let gtk_win = win.gtk_window().map_err(|e| e.to_string())?;
+        super::linux::shape(&gtk_win, false);
         gtk_win.set_focus_on_map(open);
     }
     win.set_always_on_top(open || prefs.always_on_top)
         .map_err(|e| format!("调整置顶失败：{e}"))?;
-    win.set_size(LogicalSize::<f64>::from(if pet {
+    super::set_frame_size(&win, LogicalSize::<f64>::from(if pet {
         PET_SIZE
     } else if open {
         SIZE_ORB

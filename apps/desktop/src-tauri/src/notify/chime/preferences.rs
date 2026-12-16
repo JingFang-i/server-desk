@@ -243,6 +243,8 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), RATE);
         assert_eq!(&wav[44..], raw);
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::notify::linux::samples(&wav), Some((RATE, raw.as_slice())));
         #[cfg(target_os = "macos")]
         assert!((crate::notify::macos::decoded_duration(&wav) - 8.0).abs() < 0.001);
         assert!(Disconnect.choose(&store, "custom").is_err());

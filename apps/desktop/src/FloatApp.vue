@@ -160,7 +160,7 @@ const desired = computed<FloatLayout>(() => {
     (historyOpen.value || (pet.value ? riding.value : performanceOpen.value))) return "scene";
   return "home";
 });
-const frame = usePelicanLayout(computed(() => enabled.value && (classic.value || pet.value || panel.value)
+const { frame, openingBubble } = usePelicanLayout(computed(() => enabled.value && (classic.value || pet.value || panel.value)
   ? { layout: desired.value, mode: preferences.value.mode, panel: panel.value } : null), failed => {
   if (failed.layout === "review") {
     approvalListOpen.value = false;
@@ -663,7 +663,8 @@ onUnmounted(() => {
         :nodding="false" :vocalizing="false" :ringing="false" />
     </div>
     <PelicanPet v-else-if="enabled && pet && !verifying" :task="task" :answering="answering" :urgent="urgent" :scene="weather"
-      :near="petNear" :count="task === 'interrupted' ? interrupted : moodCount" :aria-label="statusLabel" />
+      :class="{ 'opening-bubble': openingBubble }" :near="petNear"
+      :count="task === 'interrupted' ? interrupted : moodCount" :aria-label="statusLabel" />
 
     <button v-else-if="enabled && (parked || compact)" class="parking-tab" type="button" :aria-label="parkingLabel + ' 展开鹈鹕悬浮窗'"
       :title="parkingLabel || '展开鹈鹕悬浮窗'" @click="setParking(compact ? 'expand' : 'restore')">
@@ -800,6 +801,13 @@ onUnmounted(() => {
 }
 .float-root:not(.is-pet):hover, .float-root:has(:focus-visible) { opacity: 1; }
 .float-root.is-pet { padding: 0; pointer-events: none; }
+/* 原生窗口先扩到审批尺寸，布局回执随后才到。过渡帧仍按原场景尺寸绘制。 */
+.float-root.is-pet > .desktop-pet, .float-root.is-pet > .pet-run {
+  position: absolute; bottom: 0; right: 0; max-width: 72px; max-height: 64px;
+}
+.float-root.is-pet > .pet-run { max-width: 140px; max-height: 78px; }
+/* WebKitGTK 在透明窗口扩展时会保留旧姿态，不能在对话气泡下多画一帧待机鹈鹕。 */
+.float-root.is-pet > .desktop-pet.opening-bubble { visibility: hidden; }
 .verifying { display: grid; place-items: center; height: 100%; background: #101d30; border-radius: 17px; }
 .save-error {
   position: absolute; bottom: 8px; inset-inline: 5px; text-align: center;

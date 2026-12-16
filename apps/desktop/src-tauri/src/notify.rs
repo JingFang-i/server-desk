@@ -19,7 +19,7 @@ use tauri_plugin_notification::NotificationExt;
 
 pub mod chime;
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 #[cfg(windows)]
 pub mod windows;
 
@@ -303,6 +303,7 @@ pub fn approval_requested(app: &AppHandle, pending: &PendingApproval) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delivery {
     Accepted,
+    #[cfg(not(target_os = "linux"))]
     Submitted,
 }
 
@@ -367,6 +368,7 @@ pub async fn approval_notification_test(app: AppHandle) -> Result<String, String
         .unwrap_or(false);
     let delay = (focused && cfg!(target_os = "macos") && !plugin_preview()).then_some(5.0);
     let body = "如果你看到这条通知，说明系统通知通道正常——AI 请求审批时也会这样提醒";
+    #[cfg(not(target_os = "linux"))]
     let play_at =
         tokio::time::Instant::now() + std::time::Duration::from_secs_f64(delay.unwrap_or_default());
     let result = if status == "denied" {
@@ -374,6 +376,7 @@ pub async fn approval_notification_test(app: AppHandle) -> Result<String, String
     } else {
         deliver(&app, TEST_TITLE, body, Destination::Settings, delay).await
     };
+    #[cfg(not(target_os = "linux"))]
     if result.is_ok() {
         // 与 macOS 测试横幅使用同一延迟。到点再读取偏好，避免播放切换前的旧音色。
         let handle = app.clone();
@@ -386,6 +389,7 @@ pub async fn approval_notification_test(app: AppHandle) -> Result<String, String
     }
     let outcome = match &result {
         Ok(Delivery::Accepted) => "accepted",
+        #[cfg(not(target_os = "linux"))]
         Ok(Delivery::Submitted) => "submitted",
         Err(_) => "failed",
     };
@@ -396,7 +400,15 @@ pub async fn approval_notification_test(app: AppHandle) -> Result<String, String
     if let Some(state) = app.try_state::<std::sync::Arc<crate::state::AppState>>() {
         crate::ops::audit(&state, "user", None, "notify_test", &detail, outcome);
     }
+    // Linux 的通知服务与音频服务相互独立。测试按钮应能区分横幅受理和播放失败。
+    #[cfg(target_os = "linux")]
+    if result.is_ok() {
+        chime::play_alert_sound(app)
+            .await
+            .map_err(|e| format!("通知已受理，但{e}"))?;
+    }
     match result? {
+        #[cfg(not(target_os = "linux"))]
         Delivery::Submitted => {
             Ok("已向开发模式通知通道提交测试请求，请以安装版验证系统是否受理。".into())
         }

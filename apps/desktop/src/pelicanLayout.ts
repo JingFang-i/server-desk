@@ -6,6 +6,7 @@ type Frame = { layout: FloatLayout; mode: FloatMode; panel: boolean };
 /** 保持原生尺寸变更有序。旧请求即使晚到，也不能让消失的气泡重新获取正文。 */
 export function usePelicanLayout(request: ComputedRef<Frame | null>, failed: (frame: Frame) => void) {
   const applied = shallowRef<Frame | null>(null);
+  const exhausted = shallowRef<Frame | null>(null);
   let syncing = false;
   let disposed = false;
   const retryDelays = [350, 1500];
@@ -37,6 +38,8 @@ export function usePelicanLayout(request: ComputedRef<Frame | null>, failed: (fr
               retry = window.setTimeout(() => {
                 if (request.value === frame) void apply();
               }, retryDelays[attempt++]);
+            } else {
+              exhausted.value = frame;
             }
             return;
           }
@@ -56,5 +59,12 @@ export function usePelicanLayout(request: ComputedRef<Frame | null>, failed: (fr
     disposed = true;
     window.clearTimeout(retry);
   });
-  return computed(() => applied.value && request.value === applied.value ? applied.value.layout : null);
+  const frame = computed(() => applied.value && request.value === applied.value ? applied.value.layout : null);
+  // 只在当前气泡等待原生回执期间隐藏待机姿态。重试耗尽后仍须显示待审批角标。
+  const openingBubble = computed(() => {
+    const target = request.value;
+    return (target?.layout === "notice" || target?.layout === "review")
+      && target !== applied.value && target !== exhausted.value;
+  });
+  return { frame, openingBubble };
 }

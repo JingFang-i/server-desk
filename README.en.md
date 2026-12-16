@@ -158,6 +158,13 @@ If review health shows a response timeout (等待响应超时), select 延长至
 - **Vault and migration.** ServerDesk derives a key from your master password with Argon2 and encrypts stored credentials with AES-256-GCM. It supports the system keychain, automatic locking, and scheduled backups. Before moving to another computer, export a v2 backup manually in 备份恢复. Use the backup passphrase to merge or replace assets in a new vault. Legacy v1 and automatic backups still require the original vault.
 - **Backup scope.** Portable asset backups exclude service registrations, monitoring settings, and workbench history. If you used the experimental Secret Indirection feature, read the [retirement and migration guide](docs/r9-secret-ref-design.md).
 
+### Linux desktop tips
+
+- Launching ServerDesk again tries to bring the existing window forward. If you are in a different desktop session or the session D-Bus is unavailable, return to the original session. Only one instance can use a data directory at a time to keep MCP connected.
+- On X11 the pelican floats over the desktop when compositing is enabled. Without a compositor, it uses a compact rounded background. You can also switch to tray mode under 设置 → 鹈鹕显示.
+- On Wayland the desktop controls window placement. Approval bubbles expand up and to the left within a fixed area. Clicks pass through the unused margins. You can collapse the classic window manually. Automatic edge docking is unavailable.
+- Alerts use `paplay`, `pw-play`, or `aplay`. If those commands are unavailable, ServerDesk can play through PulseAudio or `pipewire-pulse` using `libpulse-simple.so.0`. Debian and Ubuntu provide this library in `libpulse0`. Preview a sound and send a test notification under 设置 → 提醒与声音.
+
 ## Local development
 
 The desktop app uses Tauri 2, Vue 3, TypeScript, and SQLite. The repository has one Rust workspace. Install stable Rust, Node.js 20, pnpm 10, and your platform's Tauri build dependencies. See the [release workflow](.github/workflows/release.yml) for Linux packages. Start each command block at the repository root.

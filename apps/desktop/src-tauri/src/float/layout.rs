@@ -25,7 +25,7 @@ impl Layout {
     fn size(self, pet: bool, panel: bool) -> (f64, f64) {
         match self {
             Self::Notice => (212., 92.),
-            Self::Review => (372., 298.),
+            Self::Review => super::SIZE_REVIEW,
             Self::Scene if pet => (140., 78.),
             Self::Scene => SIZE_ORB,
             Self::Home if panel => SIZE_ORB,
@@ -178,7 +178,7 @@ fn resize(app: &AppHandle, next: Layout, mode: FloatMode, panel: bool) -> Result
         if toggle {
             click_through(&win, !next.speaking())?;
         }
-        win.set_size(target).map_err(|e| e.to_string())?;
+        super::set_frame_size(&win, target).map_err(|e| e.to_string())?;
         if panel::global_pointer() {
             win.set_position(placed).map_err(|e| e.to_string())?;
         }
@@ -189,12 +189,14 @@ fn resize(app: &AppHandle, next: Layout, mode: FloatMode, panel: bool) -> Result
         Ok(())
     };
     if let Err(error) = update() {
-        let _ = win.set_size(old);
-        if panel::global_pointer() {
-            let _ = win.set_position(pos);
-        }
         if toggle {
             let _ = click_through(&win, !previous.speaking());
+        }
+        if panel::global_pointer() {
+            let _ = super::set_frame_size(&win, old);
+            let _ = win.set_position(pos);
+        } else {
+            let _ = super::set_frame_size(&win, pixels(previous));
         }
         return Err(error);
     }

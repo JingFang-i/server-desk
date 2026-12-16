@@ -200,6 +200,7 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
           return;
         case "play_alert_sound":
           window.fixture.chimeCalls.push(["试听", chime]);
+          if (typeof window.fixture.rejectPreview === "string") throw window.fixture.rejectPreview;
           if (window.fixture.rejectPreview) throw new Error("无法播放");
           return;
         case "approval_notification_test":
@@ -249,6 +250,8 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
         case "float_layout":
           window.fixture.layouts.push(args.layout);
           if (window.fixture.layoutFailures[args.layout] > 0) {
+            const pet = document.querySelector(".is-pet > .desktop-pet");
+            if (args.layout === "notice" && pet) window.fixture.noticeVisibility = getComputedStyle(pet).visibility;
             window.fixture.layoutFailures[args.layout]--;
             throw new Error("暂时无法确定显示器");
           }
@@ -595,6 +598,14 @@ async function checkChimes(main, pelican) {
   await select.getByText("胜利号角").waitFor();
   assert.deepEqual((await calls()).slice(6), [["保存", "tada"], ["试听", "tada"]]);
   console.log("通过 · 保存失败保留旧选项，试听失败不改回原音色");
+
+  await main.evaluate(() => {
+    window.fixture.rejectPreview = "提示音缺少播放组件，请安装 libpulse0、paplay、pw-play 或 aplay";
+  });
+  await pick("街机金币");
+  await main.getByText(/提示音已保存，但缺少播放组件，请安装 libpulse0/).waitFor();
+  await select.getByText("街机金币").waitFor();
+  console.log("通过 · Linux 缺少播放组件时展示处理建议，已保存的提示音不回退");
 
   await main.evaluate(() => { window.fixture.rejectPreview = false; });
   await pick("经典叮咚", "failure");
@@ -1692,6 +1703,11 @@ async function checkBubbles(context) {
   const ask = pet.locator(".ask");
   await pet.locator(".is-pet .desktop-pet").waitFor();
   await checkBicycle(pet);
+  // 模拟 GTK 已扩窗、布局回执还没到的过渡帧。
+  await pet.setViewportSize({ width: 372, height: 298 });
+  const resting = await pet.locator(".is-pet > .desktop-pet").boundingBox();
+  assert.deepEqual(resting, { x: 300, y: 234, width: 72, height: 64 });
+  await pet.setViewportSize({ width: 72, height: 64 });
   for (const [tool, sky] of [["ssh_connect", "morning"], ["sftp_upload", "sunset"], ["ssh_exec", "moonlight"]]) {
     const event = { id: tool, tool, server: "测试节点", manual: true };
     await pet.evaluate(item => window.fixture.receive("tool-activity", { ...item, phase: "start" }), event);
@@ -1803,6 +1819,8 @@ async function checkBubbles(context) {
     window.fixture.approval(true);
   });
   await pet.waitForFunction(() => window.fixture.layoutFailures.notice === 0);
+  assert.equal(await pet.evaluate(() => window.fixture.noticeVisibility), "hidden",
+    "等待气泡展开时不能在原地多画一辆自行车");
   await pet.clock.runFor(2500);
   assert.deepEqual(await pet.evaluate(() => window.fixture.layouts.slice(-2)), ["notice", "notice"],
     "显示器暂时不可用后应当重试提示布局");
@@ -1821,6 +1839,7 @@ async function checkBubbles(context) {
   assert.equal(await pet.evaluate(() => innerWidth), 212);
   await button("暂时收起提醒").click();
   await pet.waitForFunction(() => innerWidth === 72);
+  await pet.locator(".is-pet > .desktop-pet .count").waitFor();
   await pet.evaluate(() => {
     window.fixture.layoutFailures.notice = 3;
     window.fixture.approval(true, { id: "next" });
@@ -1837,6 +1856,7 @@ async function checkBubbles(context) {
   await pet.waitForFunction(() => window.fixture.layoutFailures.notice === 9);
   await pet.clock.runFor(5500);
   assert.equal(await pet.evaluate(() => window.fixture.layoutFailures.notice), 7, "持续失败时最多重试两次");
+  await pet.locator(".is-pet > .desktop-pet .count").waitFor();
   console.log("通过 · 短暂无法缩放时恢复提醒，失焦不恢复命令，锁定撤销后续重试");
   await pet.close();
   console.log("通过 · 长命令与变更滚动核对，长目标完整展示，锁定或超时清空，截断预览无法直接批准");
