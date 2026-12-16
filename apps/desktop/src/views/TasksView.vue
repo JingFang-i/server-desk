@@ -58,6 +58,7 @@ const actions: Record<string,string> = {
   mcp_list_incidents: "AI 读取事件",
   mcp_service_topology: "AI 读取拓扑",
   mcp_approval_requested: "发起审批", mcp_approval_granted: "审批通过", mcp_approval_denied: "审批拒绝",
+  command_grant_save: "保存长期授权", command_grant_use: "使用长期授权", command_grant_revoke: "撤销长期授权",
   ai_review: "AI 审查", mcp_call_finished: "最终回执", file_backup_restore: "文件回滚",
 };
 const target = computed(() => records.value.find(row => row.serverId));

@@ -98,6 +98,8 @@ export interface ApprovalReview {
 
 export interface PendingApproval {
   revision: number;
+  /** 由后端判定，本次可新增长期授权的服务器数量。 */
+  rememberCount?: number;
   requestId?: string | null;
   preview?: { targets: string[]; changes: string | null; truncated: boolean };
   id: string;
@@ -114,6 +116,15 @@ export interface PendingApproval {
 
 /** 只有聚焦中的审批气泡能取到脱敏预览。意见变化后必须按新版重新确认。 */
 export type PelicanApproval = Omit<PendingApproval, "requestId" | "serverId" | "createdAt">;
+
+export interface CommandGrant {
+  id: string;
+  serverName: string;
+  serverGroup: string;
+  serverAddress: string;
+  command: string;
+  createdAt: string;
+}
 
 /** 列表拖拽结果的一行：服务器 id + 目标分组 + 组内顺序 */
 export interface LayoutItem {
@@ -160,6 +171,9 @@ export type AuditAction =
   | "mcp_get_call_status"
   | "mcp_approval_requested"
   | "mcp_approval_granted"
+  | "command_grant_save"
+  | "command_grant_use"
+  | "command_grant_revoke"
   | "ssh_exec"
   | "sftp_read"
   | "sftp_write"
@@ -438,10 +452,12 @@ export const api = {
   mcpSetEnabled: (enabled: boolean) => invoke<GuardInfo>("mcp_set_enabled", { enabled }),
   approvalsPending: () => invoke<PendingApproval[]>("approvals_pending"),
   pelicanApprovals: () => invoke<PelicanApproval[]>("pelican_approvals"),
-  pelicanDecide: (id: string, approve: boolean, revision: number) =>
-    invoke<void>("pelican_decide", { id, approve, revision }),
-  approvalDecide: (id: string, approve: boolean, revision: number) =>
-    invoke<void>("approval_decide", { id, approve, revision }),
+  pelicanDecide: (id: string, approve: boolean, revision: number, alwaysAllow = false) =>
+    invoke<void>("pelican_decide", { id, approve, revision, ...(alwaysAllow && { alwaysAllow }) }),
+  approvalDecide: (id: string, approve: boolean, revision: number, alwaysAllow = false) =>
+    invoke<void>("approval_decide", { id, approve, revision, ...(alwaysAllow && { alwaysAllow }) }),
+  commandGrants: () => invoke<CommandGrant[]>("command_grants"),
+  revokeCommandGrant: (id: string) => invoke<void>("revoke_command_grant", { id }),
   auditList: (limit?: number, source?: string, session?: string, action?: string) =>
     invoke<AuditEntry[]>("audit_list", { limit, source, session, action }),
   auditPage: (page: number, pageSize: number, source?: string, session?: string, action?: string, filter: AuditFilter = {}) =>

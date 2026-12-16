@@ -7,6 +7,7 @@ import { api, type PendingApproval } from "../api";
 import { useApprovalPause } from "../composables/useApprovalPause";
 import ApprovalReason from "../components/ApprovalReason.vue";
 import ApprovalReviewNote from "../components/ApprovalReviewNote.vue";
+import CommandGrants from "../components/CommandGrants.vue";
 
 const emit = defineEmits<{ updated: []; openAudit: []; task: [id: string] }>();
 const lastTask = ref("");
@@ -17,6 +18,16 @@ const loadError = ref(false);
 const now = ref(Date.now());
 const deciding = reactive(new Map<string, boolean>());
 const { paused, pause } = useApprovalPause();
+const confirming = ref<Pick<PendingApproval, "id" | "revision"> | null>(null);
+function isConfirming(item: PendingApproval) {
+  return confirming.value?.id === item.id && confirming.value.revision === item.revision
+    && !!item.rememberCount && !item.preview?.truncated && secondsLeft(item.expiresAt) > 0;
+}
+function offerGrant(item: PendingApproval) {
+  if (paused.value || deciding.has(item.id)) return;
+  confirming.value = { id: item.id, revision: item.revision };
+  pause();
+}
 const errors = reactive(new Map<string, string>());
 const handled = new Set<string>();
 let timer: number | undefined;
@@ -36,6 +47,7 @@ const sorted = computed(() => [...items.value].sort(
 
 // 全局提醒负责订阅与兜底轮询，审批页只消费同一份快照。
 watch([() => props.snapshot, () => props.focusRequest], async ([next, request]) => {
+  if (confirming.value && !next?.some(isConfirming)) confirming.value = null;
   if (!request || request !== located) {
     targetId.value = "";
     missingTarget.value = false;
@@ -76,22 +88,25 @@ function refresh() {
   emit("updated");
 }
 
-async function decide(item: PendingApproval, approved: boolean) {
+async function decide(item: PendingApproval, approved: boolean, always = false) {
   if (paused.value || deciding.has(item.id) || Date.parse(item.expiresAt) <= Date.now()) return;
+  if (always && (!approved || !isConfirming(item))) return;
   pause();
   deciding.set(item.id, approved);
   errors.delete(item.id);
   try {
-    await api.approvalDecide(item.id, approved, item.revision);
+    await api.approvalDecide(item.id, approved, item.revision, always);
     lastTask.value = item.requestId ?? "";
     handled.add(item.id);
     items.value = items.value.filter(({ id }) => id !== item.id);
-    message.success(approved ? "已批准执行，可在审计日志查看结果" : "已拒绝");
+    message.success(always ? "已批准执行，可在「长期授权」中撤销" : approved ? "已批准执行，可在审计日志查看结果" : "已拒绝");
   } catch (e) {
     if (String(e).includes("审批不存在或已过期") || Date.parse(item.expiresAt) <= Date.now()) {
       handled.add(item.id);
       items.value = items.value.filter(({ id }) => id !== item.id);
       message.warning("该请求已过期或已被处理，请查看审计日志");
+    } else if (always) {
+      message.error("未能确认长期授权，请重新核对审批和授权列表");
     } else if (items.value.some(({ id }) => id === item.id)) {
       errors.set(item.id, String(e).includes("审批内容已更新")
         ? "审批内容已更新，请重新核对" : "未能提交审批决定，请重试");
@@ -99,6 +114,7 @@ async function decide(item: PendingApproval, approved: boolean) {
       message.warning("该请求已过期或已被处理，请查看审计日志");
     }
   } finally {
+    if (confirming.value?.id === item.id) confirming.value = null;
     deciding.delete(item.id);
     emit("updated");
   }
@@ -115,6 +131,7 @@ onUnmounted(() => window.clearInterval(timer));
   <div ref="page" class="page approvals-page">
     <div class="toolbar approval-toolbar">
       <h2>待处理请求 <span class="approval-total">{{ loadError ? "—" : items.length }}</span></h2>
+      <CommandGrants />
       <n-button :loading="loading" @click="refresh">
         <template #icon><n-icon :component="RefreshOutline" /></template>
         刷新
@@ -154,7 +171,7 @@ onUnmounted(() => window.clearInterval(timer));
       <ApprovalReason v-if="it.approvalReason" :reason="it.approvalReason" class="trigger" />
       <pre class="approval-command" tabindex="0" aria-label="请求内容">{{ it.command }}</pre>
       <p v-if="it.preview?.truncated" class="preview-note">预览已截断，请核对可见内容和目标后再决定。</p>
-      <details v-if="it.preview?.targets.length" class="approval-preview">
+      <details v-if="it.preview?.targets.length" class="approval-preview" :open="isConfirming(it) || undefined">
         <summary>目标服务器（{{ it.preview.targets.length }}）</summary>
         <ul><li v-for="(target, index) in it.preview.targets" :key="index">{{ target }}</li></ul>
       </details>
@@ -165,13 +182,26 @@ onUnmounted(() => window.clearInterval(timer));
       <ApprovalReviewNote v-if="it.aiNote" class="approval-review" :note="it.aiNote" :approval-reason="it.approvalReason" />
       <n-alert v-if="errors.has(it.id)" type="error" class="approval-error">{{ errors.get(it.id) }}</n-alert>
       <template #footer>
-        <div :key="it.revision" class="approval-actions">
+        <div v-if="isConfirming(it)" class="approval-actions">
+          <span class="grant-warning" role="status">批准本次执行，并为 {{ it.rememberCount }} 台服务器保存授权。以后相同命令和参数可免审批执行，可在「长期授权」中撤销。</span>
+          <n-button type="warning" :loading="deciding.has(it.id)" :disabled="paused || deciding.has(it.id)"
+            @click="decide(it, true, true)">确认总是允许</n-button>
+          <n-button :disabled="deciding.has(it.id)" @click="confirming = null">取消</n-button>
+        </div>
+        <div v-else :key="it.revision" class="approval-actions">
           <n-button v-if="it.requestId" text type="primary" @click="emit('task', it.requestId)">查看本次任务</n-button>
-          <span class="hint">倒计时结束后自动拒绝</span>
+          <span class="hint">
+            <template v-if="it.rememberCount">批准执行仅限本次</template>
+            <template v-else-if="it.aiNote?.verdict === 'pending'">审查完成后再判断能否长期授权</template>
+            <template v-else>仅限本次审批</template>
+            · 倒计时结束后自动拒绝
+          </span>
           <n-button :disabled="paused || deciding.has(it.id) || !secondsLeft(it.expiresAt)"
             :loading="deciding.get(it.id) === false" @click="decide(it, false)">拒绝</n-button>
           <n-button type="warning" secondary :disabled="paused || deciding.has(it.id) || !secondsLeft(it.expiresAt)"
             :loading="deciding.get(it.id) === true" @click="decide(it, true)">批准执行</n-button>
+          <n-button v-if="it.rememberCount && !it.preview?.truncated" secondary
+            :disabled="paused || deciding.has(it.id) || !secondsLeft(it.expiresAt)" @click="offerGrant(it)">总是允许</n-button>
         </div>
       </template>
     </n-card>
@@ -184,7 +214,8 @@ onUnmounted(() => window.clearInterval(timer));
 .approval-toolbar h2, .approval-target, .approval-actions, .approval-clock {
   display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
 }
-.approval-toolbar h2 { font-size: 16px; margin: 0; }
+.approval-toolbar h2 { font-size: 16px; margin: 0 auto 0 0; }
+.grant-warning { flex: 1 1 300px; color: var(--warning); line-height: 1.65; }
 .approval-total { padding: 0 8px; border-radius: 6px; background: var(--surface-raised); font: 13px/22px var(--mono); }
 .approval-target { overflow-wrap: anywhere; padding-right: 12px; }
 .approval-item.is-target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }

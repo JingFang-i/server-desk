@@ -20,6 +20,7 @@ const deciding = ref(false);
 const error = ref("");
 const selected = ref("");
 const armed = ref("");
+const remember = ref(false);
 const body = ref<HTMLElement>();
 const heading = ref<HTMLElement>();
 const clipped = ref(false);
@@ -57,6 +58,7 @@ function checkRead() {
 }
 watch(key, (_next, old) => {
   armed.value = "";
+  remember.value = false;
   read.value = false;
   selected.value = active.value?.id ?? "";
   // 上一条的确认按钮与下一条的拒绝按钮位置重叠，连续点击不能跨请求生效。
@@ -123,14 +125,25 @@ async function openMain() {
   }
 }
 
+function arm(always: boolean) {
+  if (decisionBlocked.value || !read.value || !active.value || active.value.preview?.truncated) return;
+  if (always && !active.value.rememberCount) return;
+  error.value = "";
+  remember.value = always;
+  armed.value = key.value;
+  if (always) pause();
+}
+
 async function decide(approve: boolean) {
   const item = active.value;
   if (!item || decisionBlocked.value || Date.parse(item.expiresAt) <= Date.now()) return;
   if (approve && (!confirming.value || !read.value || item.preview?.truncated)) return;
+  const always = approve && remember.value;
+  if (always && !item.rememberCount) return;
   deciding.value = true;
   armed.value = "";
   try {
-    await api.pelicanDecide(item.id, approve, item.revision);
+    await api.pelicanDecide(item.id, approve, item.revision, always);
     // 事件和回执可能先后到达。只移除刚刚决定的那一项。
     if (!disposed) {
       items.value = items.value.filter(row => row.id !== item.id);
@@ -139,7 +152,7 @@ async function decide(approve: boolean) {
   } catch {
     if (!disposed && focused.value) {
       await refresh();
-      if (focused.value) error.value = "请求已变化，请重新核对";
+      if (focused.value) error.value = always ? "请核对长期授权" : "请求已变化，请重新核对";
     }
     emit("update");
   } finally {
@@ -218,17 +231,18 @@ onUnmounted(() => {
       </div>
       <footer v-if="active" :key="key + (confirming ? 'confirm' : 'default')">
         <span class="decision-tip" :class="{ warning: error }" role="status">
-          {{ error || (confirming ? "仅批准这一次" : !read ? "向下滚动核对 ↓" : active.preview?.truncated ? "内容不完整" : "请核对目标和命令") }}
+          {{ error || (confirming ? remember ? `记住 ${active.rememberCount} 台，命令和参数相同免审批` : "仅批准这一次" : !read ? "向下滚动核对 ↓" : active.preview?.truncated ? "内容不完整" : "请核对目标和命令") }}
         </span>
         <template v-if="confirming">
           <!-- 把最终确认放到不同位置，避免连击通过两次确认。 -->
-          <button class="accept" :disabled="decisionBlocked" @click="decide(true)">确认批准</button>
+          <button class="accept" :disabled="decisionBlocked" @click="decide(true)">{{ remember ? "确认总是允许" : "确认批准" }}</button>
           <button class="cancel" @click="armed = ''">取消</button>
         </template>
         <template v-else>
           <button class="deny" :disabled="decisionBlocked" @click="decide(false)">拒绝</button>
           <button v-if="active.preview?.truncated" class="accept" @click="openMain">去核对</button>
-          <button v-else class="accept" :disabled="decisionBlocked || !read" @click="error = ''; armed = key">批准</button>
+          <button v-else class="accept" :disabled="decisionBlocked || !read" @click="arm(false)">批准</button>
+          <button v-if="active.rememberCount && !active.preview?.truncated" class="remember" :disabled="decisionBlocked || !read" @click="arm(true)">总是允许</button>
         </template>
       </footer>
     </div>
@@ -293,6 +307,9 @@ footer button { border-radius: 10px; font-size: 13px; height: 32px; min-width: 6
 .deny { color: #a42f3d; background: #fce5e0; }
 .deny:not(:disabled):hover { background: #fad2c9; }
 .cancel { background: #e5edf0; }
+.remember { color: #754116; background: #ffe6b5; padding-inline: 8px; }
+.remember:not(:disabled):hover { background: #ffda94; }
+footer:has(.remember) button { min-width: 48px; padding-inline: 8px; }
 .speaker { position: absolute; bottom: 0; right: 1px; width: 77px; height: 67px; transform: scaleX(-1); }
 .dock { position: absolute; bottom: 11px; left: 12px; gap: 9px; }
 .pager, .center {

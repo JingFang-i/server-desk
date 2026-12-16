@@ -21,7 +21,6 @@ pub(crate) use health::{diagnose_health, rank_findings, HealthAdvice};
 pub use history::ReviewEntry;
 use model::{Mode, ModelCall, Report, Status};
 pub(crate) use pipeline::review_and_merge;
-pub use pipeline::ReviewOutcome;
 
 use crate::guard::Decision;
 use crate::review::cache::VerdictCache;
@@ -169,6 +168,12 @@ impl Reviewer {
             .unwrap_or_else(|p| p.into_inner())
             .config
             .clone()
+    }
+
+    /// 长期授权只用于本轮已经复核的配置，等待用户或 SSH 期间变更需重新提交。
+    pub(crate) fn approval_snapshot(&self) -> (u64, bool) {
+        let settings = self.cfg.read().unwrap_or_else(|p| p.into_inner());
+        (settings.generation, settings.config.enabled)
     }
 
     pub fn load_error(&self) -> Option<String> {

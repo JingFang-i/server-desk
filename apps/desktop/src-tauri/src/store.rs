@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::Mutex;
 
 mod health;
+pub(crate) mod grants;
 pub(crate) mod history;
 mod workbench;
 
@@ -444,6 +445,7 @@ impl Store {
             .map_err(|e| format!("创建排序索引失败: {e}"))?;
         }
         workbench::install(&mut conn)?;
+        conn.execute_batch(grants::SCHEMA).map_err(|_| "初始化命令授权表失败")?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -502,10 +504,15 @@ impl Store {
 
     pub fn find_by_name(&self, name: &str) -> Result<Option<ServerRow>, String> {
         let conn = self.lock()?;
-        let sql = format!("SELECT {COLS} FROM servers WHERE name = ?1");
-        conn.query_row(&sql, params![name], map_row)
-            .optional()
-            .map_err(|e| format!("查询失败: {e}"))
+        // 名称不是唯一键。取第一行可能让请求借用同名资产的权限或长期授权。
+        let sql = format!("SELECT {COLS} FROM servers WHERE name = ?1 LIMIT 2");
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("查询失败: {e}"))?;
+        let mut rows = stmt.query_map([name], map_row).map_err(|e| format!("查询失败: {e}"))?;
+        let first = rows.next().transpose().map_err(|e| format!("读取行失败: {e}"))?;
+        if rows.next().transpose().map_err(|e| format!("读取行失败: {e}"))?.is_some() {
+            return Err("存在同名服务器，请使用服务器 ID 指定目标".into());
+        }
+        Ok(first)
     }
 
     /// 新增服务器：sort_order 取当前最大值 +1（排到列表末尾），

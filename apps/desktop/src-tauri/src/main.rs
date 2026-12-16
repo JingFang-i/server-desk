@@ -431,6 +431,8 @@ fn main() {
             notify::chime::play_alert_sound,
             commands::approvals_pending,
             commands::approval_decide,
+            commands::command_grants,
+            commands::revoke_command_grant,
             // 审计
             commands::audit_list,
             commands::audit_page,

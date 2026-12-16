@@ -2,7 +2,10 @@
 //! AI 路径叠加：allow_ai 检查 → 泄露防护 → 黑名单拦截 → 人工审批 → 输出脱敏。
 //! 所有路径写审计（detail 脱敏）。
 
-use crate::approvals::{reason_label, ApprovalContext, ApprovalPreview};
+use crate::approvals::{reason_label, ApprovalContext, ApprovalPreview, Reply};
+use crate::store::grants::Target;
+mod authorization;
+use authorization::{authorize_command, CommandAccess};
 use crate::tool_error::{ToolError, ToolResult};
 use crate::guard::{Decision, Guard};
 use crate::review::display_text;
@@ -173,14 +176,20 @@ fn command_params(
     state: &Arc<AppState>,
     cfg: &LoadedServer,
     command: &str,
-    approved: bool,
-    low_risk_generation: Option<u64>,
+    access: &CommandAccess,
 ) -> ConnParams {
     let command = command.to_owned();
-    let authorization = low_risk_generation.map(|generation| (Arc::downgrade(state), generation));
+    let app = Arc::downgrade(state);
+    let approved = access.once;
+    let grant = access.grants.get(&cfg.id).cloned();
+    let low_risk_generation = access.low_risk_generation;
     guarded_params(state, cfg, move |guard, store, id| {
-        if let Some((app, generation)) = &authorization {
-            if !app.upgrade().is_some_and(|app| app.reviewer.low_risk_authorized(*generation)) {
+        if let Some(ticket) = &grant {
+            let current = app.upgrade().ok_or_else(|| ToolError::rejected("应用已退出"))?;
+            return ticket.check(&current, id, &command);
+        }
+        if let Some(generation) = low_risk_generation {
+            if !app.upgrade().is_some_and(|app| app.reviewer.low_risk_authorized(generation)) {
                 return Err(ToolError::rejected("低风险免审设置已变更，请重新提交"));
             }
         }
@@ -327,15 +336,18 @@ fn register_approval(
     reason: &str,
     ai_note: Option<&crate::approvals::ApprovalReview>,
     mut preview: ApprovalPreview,
-) -> (String, tokio::sync::oneshot::Receiver<bool>) {
+    mut remember_count: usize,
+) -> (String, tokio::sync::oneshot::Receiver<Reply>) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let safe_command = display_text(state, summary.trim());
+    if safe_command != summary { remember_count = 0; }
     preview.truncated |= safe_command.chars().count() > APPROVAL_DETAIL_MAX;
     if preview.targets.is_empty() {
         preview.targets.push(server_name.to_string());
     }
     for target in &mut preview.targets {
         let safe = display_text(state, target);
+        if safe != *target { remember_count = 0; }
         preview.truncated |= safe.chars().count() > 300;
         *target = truncate(&safe, 300);
     }
@@ -344,7 +356,7 @@ fn register_approval(
         server_id,
         &safe_name,
         &truncate(&safe_command, APPROVAL_DETAIL_MAX),
-        Some(ApprovalContext { reason, ai_note }),
+        Some(ApprovalContext { reason, ai_note, remember_count }),
         tx,
         preview,
     );
@@ -366,7 +378,8 @@ fn start_static_approval(
     server_id: Option<&str>,
     approval_label: &str,
     preview: &ApprovalPreview,
-) -> tokio::sync::oneshot::Receiver<bool> {
+    remember_count: usize,
+) -> tokio::sync::oneshot::Receiver<Reply> {
     let waiting = state.reviewer.config().enabled.then(|| crate::approvals::ApprovalReview {
         verdict: "pending",
         risk: None,
@@ -374,7 +387,7 @@ fn start_static_approval(
         cached: false,
     });
     let (id, rx) = register_approval(
-        state, server_id.unwrap_or_default(), approval_label, command, reason, waiting.as_ref(), preview.clone(),
+        state, server_id.unwrap_or_default(), approval_label, command, reason, waiting.as_ref(), preview.clone(), remember_count,
     );
     if waiting.is_some() {
         let decision = Decision::NeedsApproval(reason.to_string());
@@ -398,46 +411,6 @@ fn start_static_approval(
         })));
     }
     rx
-}
-
-async fn review_command(
-    state: &Arc<AppState>,
-    tool: &'static str,
-    command: &str,
-    decision: Decision,
-    ctx: &crate::review::ReviewContext<'_>,
-    server_id: Option<&str>,
-    approval_label: &str,
-    preview: &ApprovalPreview,
-) -> (
-    crate::review::ReviewOutcome,
-    Option<tokio::sync::oneshot::Receiver<bool>>,
-) {
-    // 配置损坏时连静态审批也不能先入队，避免在修复前执行命令。
-    if let Some(error) = state.reviewer.load_error() {
-        return (crate::review::ReviewOutcome::plain(Decision::Blocked(
-            format!("{error}，请在设置中重新保存"),
-        )), None);
-    }
-    if let Decision::NeedsApproval(reason) = &decision {
-        // 入队和审计只记录固定类别或内置规则名，不复制自定义规则文本。
-        let reason = reason_label(reason, None);
-        let rx = start_static_approval(
-            state,
-            tool,
-            command,
-            &reason,
-            ctx,
-            server_id,
-            approval_label,
-            preview,
-        );
-        return (
-            crate::review::ReviewOutcome::plain(Decision::NeedsApproval(reason)),
-            Some(rx),
-        );
-    }
-    (crate::review::review_and_merge(state, tool, command, decision, ctx, server_id).await, None)
 }
 
 /// 执行一条**应用固定模板**命令（观测五件套 / 状态探查）。
@@ -568,62 +541,20 @@ pub async fn run_command(
         let decision = command_policy(state, &command, &cfg.id)?;
         // R8.2/R8.4：AI 审查层——只能收紧判定（静态 Blocked 不送审）；ai_note 附到审批卡
         let preview = ApprovalPreview {
-            targets: vec![format!("{} · {}:{}", cfg.name, cfg.host, cfg.port)],
+            targets: vec![command_target(&cfg.name, cfg.group.as_deref(), &cfg.username, &cfg.host, cfg.port)],
             ..Default::default()
         };
-        let (outcome, pending) = review_command(
-            state,
-            shared::action::MCP_EXEC_COMMAND,
-            &command,
-            decision,
+        let targets = [Target { id: cfg.id.clone(), revision: cfg.revision.clone() }];
+        let access = authorize_command(
+            state, shared::action::MCP_EXEC_COMMAND, &command, decision,
             &crate::review::ReviewContext {
                 group: cfg.group.as_deref(),
                 server_name: Some(&cfg.name),
                 target_ids: std::slice::from_ref(&cfg.id),
             },
-            Some(&cfg.id),
-            &cfg.name,
-            &preview,
-        )
-        .await;
-        let decision = outcome.decision;
-        let approved = matches!(decision, Decision::NeedsApproval(_));
-        match decision {
-            Decision::Blocked(reason) => {
-                audit(state, source, Some(&cfg.id), shared::action::MCP_EXEC_COMMAND, &command, "blocked");
-                return Err(ToolError::rejected(format!("已拦截：{reason}")));
-            }
-            Decision::NeedsApproval(reason) => {
-                let rx = pending.unwrap_or_else(|| {
-                    register_approval(
-                        state,
-                        &cfg.id,
-                        &cfg.name,
-                        &command,
-                        &reason,
-                        outcome.ai_note.as_ref(),
-                        preview.clone(),
-                    )
-                    .1
-                });
-                audit(
-                    state,
-                    source,
-                    Some(&cfg.id),
-                    shared::action::MCP_APPROVAL_REQUESTED,
-                    &command,
-                    &reason,
-                );
-                if let Err(error) = await_approval(rx).await {
-                    audit(state, source, Some(&cfg.id), shared::action::MCP_EXEC_COMMAND,
-                        &command, error.status(false));
-                    return Err(error);
-                }
-                audit(state, source, Some(&cfg.id), shared::action::MCP_APPROVAL_GRANTED, &command, "ok");
-            }
-            Decision::Allow => {}
-        }
-        params = command_params(state, &cfg, &command, approved, outcome.low_risk_generation);
+            Some(&cfg.id), &cfg.name, preview, &targets,
+        ).await?;
+        params = command_params(state, &cfg, &command, &access);
     }
 
     let result = state
@@ -664,17 +595,17 @@ pub fn ai_gate(
 }
 
 /// 只有有效的显式拒绝才产生 rejected。审批到期或等待端关闭均属于未下发。
-async fn await_approval(rx: tokio::sync::oneshot::Receiver<bool>) -> ToolResult<()> {
+async fn await_approval(rx: tokio::sync::oneshot::Receiver<Reply>) -> ToolResult<Reply> {
     let ttl = crate::approvals::APPROVAL_TTL;
     let budget = crate::ipc::remaining_budget().unwrap_or(ttl).min(ttl);
     match tokio::time::timeout(budget, rx).await {
-        Ok(Ok(true)) => Ok(()),
-        Ok(Ok(false)) => Err(ToolError::rejected("用户已拒绝审批，操作未下发")),
+        Ok(Ok(Reply::Once(false))) => Err(ToolError::rejected("用户已拒绝审批，操作未下发")),
+        Ok(Ok(reply)) => Ok(reply),
         Ok(Err(_)) | Err(_) => Err("审批已过期或已取消，操作未下发".into()),
     }
 }
 
-/// 请求一次人工审批：单机命令、文件写入、固定模板共用一条路径。
+/// 文件、服务恢复及固定模板请求单次审批，不接受长期授权。
 /// `summary` 由 [`register_approval`] 统一脱敏；`kind` 写入审计 outcome 便于区分来源。
 pub(crate) async fn request_approval(
     state: &AppState,
@@ -683,7 +614,7 @@ pub(crate) async fn request_approval(
     kind: &str,
     preview: ApprovalPreview,
 ) -> ToolResult<()> {
-    let (_, rx) = register_approval(state, &cfg.id, &cfg.name, summary, kind, None, preview);
+    let (_, rx) = register_approval(state, &cfg.id, &cfg.name, summary, kind, None, preview, 0);
     audit(
         state,
         "ai",
@@ -692,7 +623,12 @@ pub(crate) async fn request_approval(
         summary,
         kind,
     );
-    if let Err(error) = await_approval(rx).await {
+    let result = match await_approval(rx).await {
+        Ok(Reply::Once(true)) => Ok(()),
+        Ok(_) => Err(ToolError::rejected("该操作仅允许单次批准")),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
         audit(state, "ai", Some(&cfg.id), shared::action::MCP_APPROVAL_REQUESTED,
             summary, error.status(false));
         return Err(error);
@@ -1517,22 +1453,24 @@ pub fn resolve_batch_targets(
     Ok((rows, missing))
 }
 
+/// 同名资产可能连接同一主机的不同账号。确认前展示实际登录目标，通知仍只取服务器名。
+fn command_target(name: &str, group: Option<&str>, username: &str, host: &str, port: u16) -> String {
+    let group = group.filter(|value| !value.trim().is_empty()).unwrap_or("未分组");
+    format!("{name} · {group} · {username}@{host}:{port}")
+}
+
 fn batch_preview(rows: &[ServerRow], missing: &[String]) -> ApprovalPreview {
     let mut targets: Vec<_> = rows
         .iter()
+        .filter(|row| row.allow_ai)
+        .chain(rows.iter().filter(|row| !row.allow_ai))
         .map(|r| {
-            format!(
-                "{} · {} · {}:{}{}",
-                r.name,
-                r.group_name.as_deref().unwrap_or("未分组"),
-                r.host,
-                r.port,
-                if r.allow_ai {
-                    ""
-                } else {
-                    "（已排除：未授权）"
-                }
-            )
+            if r.allow_ai {
+                command_target(&r.name, r.group_name.as_deref(), &r.username, &r.host, r.port)
+            } else {
+                format!("{} · {} · {}:{}（已排除：未授权）", r.name,
+                    r.group_name.as_deref().unwrap_or("未分组"), r.host, r.port)
+            }
         })
         .collect();
     targets.extend(
@@ -1566,8 +1504,7 @@ pub async fn exec_batch(
     let eligible_count = target_ids.len();
     let batch_label = format!("批量 ×{eligible_count} 台");
     let preview = batch_preview(&rows, &missing);
-    let mut approved = false;
-    let mut low_risk_generation = None;
+    let mut access = CommandAccess::default();
     if eligible_count > 0 {
 
         // 命令安全判定一次（泄露防护/黑名单/审批）；严格分组目标存在则整批强制审批
@@ -1581,68 +1518,26 @@ pub async fn exec_batch(
             }
         }
         // R8.2/R8.4：AI 审查层——整批一条命令只审一次；目标规模仅在 send_server_context 开启时送出
-        let (outcome, pending) = review_command(
-            state,
-            shared::action::MCP_EXEC_BATCH,
-            &command,
-            decision,
+        let targets: Vec<_> = rows.iter().filter(|row| row.allow_ai)
+            .map(|row| Target { id: row.id.clone(), revision: asset_revision(row) })
+            .collect();
+        access = authorize_command(
+            state, shared::action::MCP_EXEC_BATCH, &command, decision,
             &crate::review::ReviewContext {
-                group: None,
-                server_name: None,
-                target_ids: &target_ids,
+                group: None, server_name: None, target_ids: &target_ids,
             },
-            None,
-            &batch_label,
-            &preview,
-        )
-        .await;
-        low_risk_generation = outcome.low_risk_generation;
-        let decision = outcome.decision;
-        match decision {
-            Decision::Blocked(reason) => {
-                audit_named(state, "ai", None, &batch_label, shared::action::MCP_EXEC_BATCH, &command, &format!("blocked:{reason}"));
-                return Err(ToolError::rejected(format!("已拦截：{reason}")));
-            }
-            Decision::NeedsApproval(reason) => {
-                let rx = pending.unwrap_or_else(|| {
-                    register_approval(
-                        state,
-                        "",
-                        &batch_label,
-                        &command,
-                        &reason,
-                        outcome.ai_note.as_ref(),
-                        preview.clone(),
-                    )
-                    .1
-                });
-                audit_named(
-                    state,
-                    "ai",
-                    None,
-                    &batch_label,
-                    shared::action::MCP_APPROVAL_REQUESTED,
-                    &command,
-                    &format!("batch:{reason}"),
-                );
-                if let Err(error) = await_approval(rx).await {
-                    audit_named(state, "ai", None, &batch_label, shared::action::MCP_EXEC_BATCH,
-                        &command, error.status(false));
-                    return Err(error);
-                }
-                approved = true;
-                audit_named(state, "ai", None, &batch_label, shared::action::MCP_APPROVAL_GRANTED, &command, "batch");
-            }
-            Decision::Allow => {}
-        }
+            None, &batch_label, preview, &targets,
+        ).await?;
     }
 
     // 并发执行（信号量限流 5）
     let sem = Arc::new(tokio::sync::Semaphore::new(5));
+    let access = Arc::new(access);
     let batch_session = current_session();
     let call = crate::ipc::current_call();
     let mut handles = Vec::new();
     for r in rows {
+        let access = Arc::clone(&access);
         let st = state.clone();
         let sem = sem.clone();
         let cmd = command.clone();
@@ -1679,7 +1574,7 @@ pub async fn exec_batch(
                     return entry;
                 }
             };
-            let params = command_params(&st, &cfg, &cmd, approved, low_risk_generation);
+            let params = command_params(&st, &cfg, &cmd, &access);
             let res = st.ssh.exec(&st.store, &r.id, &params, &cmd, timeout).await;
             match res {
                 Ok(x) => {
@@ -1793,13 +1688,13 @@ mod r3_tests {
         assert_eq!(policy.status(false), "rejected");
         assert_eq!(policy.status(true), "unknown");
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tx.send(false).unwrap();
+        tx.send(Reply::Once(false)).unwrap();
         assert_eq!(await_approval(rx).await.unwrap_err().status(false), "rejected");
         let (tx, rx) = tokio::sync::oneshot::channel();
         drop(tx);
         assert_eq!(await_approval(rx).await.unwrap_err().status(false), "not_dispatched");
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tx.send(true).unwrap();
+        tx.send(Reply::Once(true)).unwrap();
         assert!(await_approval(rx).await.is_ok());
         assert_eq!(ToolError::from("连接失败").status(false), "not_dispatched");
     }
@@ -1838,6 +1733,7 @@ mod r3_tests {
         two.allow_ai = false;
         let preview = batch_preview(&[one, two], &["已移除".into()]);
         assert!(preview.targets[0].contains("生产"));
+        assert!(preview.targets[0].contains("root@10.0.0.1:22"));
         assert!(preview.targets[1].contains("测试") && preview.targets[1].contains("已排除"));
         assert!(preview.targets[2].contains("未找到"));
     }

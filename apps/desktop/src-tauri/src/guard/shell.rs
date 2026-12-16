@@ -6,6 +6,7 @@ use std::ops::Range;
 
 mod query;
 pub(crate) use query::low_risk_query;
+pub(super) use query::repeatable_command;
 
 /// 为智能审查提供单向的写入证据。没有匹配到绝不能推断命令安全。
 /// 忽略引号和反斜杠中的文字，区分丢弃输出、合并文件描述符与真正的文件重定向。

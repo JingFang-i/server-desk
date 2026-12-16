@@ -1,22 +1,108 @@
-//! 仅用于用户主动关闭低风险复核后的二次检查。调用方仍须完成静态规则、分组和模型判定。
+//! 自动放行和用户长期授权都必须先完成静态规则、分组和模型判定。
 //! 脱敏用的参数识别和只读模式的写入拦截都不能证明一条命令只查询信息。
 use super::{Command, Script};
 
 pub(crate) fn low_risk_query(text: &str) -> bool {
+    recognized(text, false)
+}
+
+/// 只有用户单独确认的命令可采用更宽的查询集合，不能扩大低风险自动放行的范围。
+pub(in crate::guard) fn repeatable_command(text: &str) -> bool {
+    recognized(text, true)
+}
+
+fn recognized(text: &str, explicit: bool) -> bool {
     let Some(Script(commands)) = Script::parse_with_background(text, false) else {
         return false;
     };
     !commands.is_empty()
         && commands.iter().enumerate().all(|(i, cmd)| {
             // 不依赖展开后的参数，也不接受通过引号或转义拼出的程序名和选项。
-            cmd.words.iter().all(|word| {
-                word.raw == word.value && !word.raw.contains(['*', '?', '[', '~', '!', '#'])
-            }) && query(cmd, i > 0 && commands[i - 1].piped)
+            cmd.words.iter().enumerate().all(|(i, word)| {
+                // 显式授权还可核对完整引用的字面参数，例如带引号的 URL 和过滤关键词。
+                let quoted = explicit
+                    && i > 0
+                    && !word.value.starts_with('-')
+                    && ['\'', '"'].into_iter().any(|quote| {
+                        word.raw
+                            .strip_prefix(quote)
+                            .and_then(|s| s.strip_suffix(quote))
+                            == Some(word.value.as_str())
+                    });
+                (word.raw == word.value || quoted)
+                    && !word.raw.contains(['*', '?', '[', '~', '!', '#'])
+            }) && (query(cmd, i > 0 && commands[i - 1].piped) || (explicit && explicit_query(cmd)))
         })
 }
 
+fn explicit_query(cmd: &Command<'_>) -> bool {
+    let words: Vec<_> = cmd.args().iter().map(|w| w.value.as_str()).collect();
+    let args = words.as_slice();
+    match cmd.program() {
+        "curl" | "wget" => {
+            let Some((url, flags)) = args.split_last() else {
+                return false;
+            };
+            let probe = if cmd.program() == "wget" {
+                flags.contains(&"--spider")
+                    && flags
+                        .iter()
+                        .all(|s| matches!(*s, "--spider" | "-q" | "--quiet"))
+            } else {
+                let mut flags = flags.iter().copied();
+                loop {
+                    match flags.next() {
+                        None => break true,
+                        Some("-m" | "--max-time" | "--connect-timeout")
+                            if flags.next().is_some_and(|s| {
+                                s.parse::<u32>().is_ok_and(|n| (1..=300).contains(&n))
+                            }) => {}
+                        Some("--silent" | "--fail" | "--show-error" | "--head") => {}
+                        Some(s) if short_flags(s, "fsSIq") => {}
+                        _ => break false,
+                    }
+                }
+            };
+            probe
+                && !url.contains(['{', '}', '\\', ' '])
+                && reqwest::Url::parse(url).is_ok_and(|u| {
+                    matches!(u.scheme(), "http" | "https")
+                        && u.host().is_some()
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                        && u.query().is_none()
+                        && u.fragment().is_none()
+                })
+        }
+        "docker" => match args {
+            ["ps", flags @ ..] => flags.iter().all(|s| short_flags(s, "aqs") || *s == "--all"),
+            ["version" | "images"] | ["stats", "--no-stream"] => true,
+            ["logs", "--tail", lines, name] => line_count(lines) && unit_name(name),
+            _ => false,
+        },
+        "ip" => matches!(
+            args,
+            ["a" | "addr" | "link" | "route"] | ["addr" | "link" | "route", "show"]
+        ),
+        "ss" | "netstat" => args.iter().all(|s| short_flags(s, "antulpxsr46")),
+        "head" | "tail" => {
+            let log = match args {
+                [log] => log,
+                ["-n", n, log] if line_count(n) => log,
+                _ => return false,
+            };
+            log.starts_with("/var/log/") && !log.contains("..") && log.ends_with(".log")
+        }
+        "git" => matches!(
+            args,
+            ["status" | "branch"] | ["status", "--short"] | ["rev-parse", "HEAD"]
+        ),
+        _ => false,
+    }
+}
+
 fn query(cmd: &Command<'_>, piped: bool) -> bool {
-    let args: Vec<_> = cmd.args().iter().map(|word| word.raw).collect();
+    let args: Vec<_> = cmd.args().iter().map(|word| word.value.as_str()).collect();
     let args = args.as_slice();
     match cmd.program() {
         "uptime" | "uname" | "whoami" | "id" | "pwd" | "nproc" | "echo" => true,

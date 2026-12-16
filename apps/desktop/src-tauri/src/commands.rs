@@ -948,6 +948,7 @@ pub fn approvals_pending(window: tauri::WebviewWindow, state: State<'_, Arc<AppS
     if window.label() != "main" || !state.vault.is_unlocked() {
         for item in &mut pending {
             item.revision = 0;
+            item.remember_count = 0;
             item.request_id = None;
             item.server_name.clear();
             item.server_id.clear();
@@ -961,18 +962,59 @@ pub fn approvals_pending(window: tauri::WebviewWindow, state: State<'_, Arc<AppS
 }
 
 #[tauri::command]
-pub fn approval_decide(
+pub async fn approval_decide(
     window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     id: String,
     approve: bool,
     revision: u32,
+    always_allow: Option<bool>,
 ) -> Result<(), String> {
-    if window.label() != "main" || !state.vault.is_unlocked() {
-        return Err("请在已解锁的主窗口处理审批".into());
-    }
-    state.approvals.decide(&id, approve, revision)?;
+    require_unlocked_main(&window, &state)?;
+    let result = if always_allow.unwrap_or(false) {
+        if !approve { return Err("拒绝审批不能同时授权".into()); }
+        state.approvals.always_allow(&id, revision, false).await
+    } else {
+        state.approvals.decide(&id, approve, revision).map_err(str::to_owned)
+    };
     let _ = state.handle.emit("approvals-updated", ());
+    result
+}
+
+#[tauri::command]
+pub fn command_grants(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::store::grants::GrantView>, String> {
+    let epoch = require_unlocked_main(&window, &state)?;
+    let dek = state.vault.dek_for_display().map_err(|_| "保险库已锁定")?;
+    let mut rows = state.store.list_grants(&dek)?;
+    crate::review::with_display_redactor(&state, |redact| {
+        for row in &mut rows {
+            row.server_name = redact(&row.server_name);
+            row.server_group = redact(&row.server_group);
+            row.server_address = redact(&row.server_address);
+            row.command = redact(&row.command);
+        }
+    });
+    if state.vault.unlocked_epoch() != Some(epoch) {
+        return Err("请解锁后重新查看".into());
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+pub fn revoke_command_grant(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    require_unlocked_main(&window, &state)?;
+    let dek = state.vault.dek_for_display().map_err(|_| "保险库已锁定")?;
+    let (server, command) = state.store.revoke_grant(&id, &dek)?;
+    ops::audit(&state, "user", Some(&server), "command_grant_revoke",
+        command.as_deref().unwrap_or("已撤销无法读取的授权"), "ok");
+    let _ = state.handle.emit("command-grants-updated", ());
     Ok(())
 }
 

@@ -67,6 +67,7 @@ pub fn float_panel_open(app: AppHandle) -> bool {
 pub struct PelicanApproval {
     id: String,
     revision: u32,
+    remember_count: usize,
     server_name: String,
     command: String,
     preview: crate::approvals::ApprovalPreview,
@@ -80,6 +81,7 @@ impl From<crate::approvals::PendingApproval> for PelicanApproval {
         Self {
             id: item.id,
             revision: item.revision,
+            remember_count: item.remember_count,
             server_name: item.server_name,
             command: item.command,
             preview: item.preview,
@@ -120,14 +122,21 @@ pub fn pelican_approvals(window: WebviewWindow) -> Result<Vec<PelicanApproval>, 
 }
 
 #[tauri::command]
-pub fn pelican_decide(window: WebviewWindow, id: String, approve: bool, revision: u32) -> Result<(), String> {
+pub async fn pelican_decide(
+    window: WebviewWindow, id: String, approve: bool, revision: u32, always_allow: Option<bool>,
+) -> Result<(), String> {
     require_review(&window)?;
-    let state = window.state::<Arc<AppState>>();
-    if !state.approvals.decide_from_pet(&id, approve, revision) {
-        return Err("审批已更新、过期或需要在主窗口核对".into());
-    }
+    let state = window.state::<Arc<AppState>>().inner().clone();
+    let result = if always_allow.unwrap_or(false) {
+        if !approve { return Err("拒绝审批不能同时授权".into()); }
+        state.approvals.always_allow(&id, revision, true).await
+    } else if state.approvals.decide_from_pet(&id, approve, revision) {
+        Ok(())
+    } else {
+        Err("审批已更新、过期或需要在主窗口核对".into())
+    };
     let _ = state.handle.emit("approvals-updated", ());
-    Ok(())
+    result
 }
 
 /// 首次靠近可能发生在前端挂载之前。订阅后读快照即可补齐这次变化。

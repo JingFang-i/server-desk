@@ -87,7 +87,7 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
   }
   window.fixture = {
     receive, requests, delivered: [], resizing: [], status: null, rejectPet: false,
-    decisions: [], layouts: [], layoutFailures: {}, detailReads: 0, passwordAttempts: 0, clearAttempts: [],
+    decisions: [], grants: [], layouts: [], layoutFailures: {}, detailReads: 0, passwordAttempts: 0, clearAttempts: [],
     queue(list) {
       approvals = list.map((item, i) => ({
         revision: 0, serverName: "测试节点 " + i, command: "测试请求 " + i,
@@ -224,11 +224,23 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
           }
           return rows;
         }
+        case "command_grants": return structuredClone(window.fixture.grants);
+        case "revoke_command_grant":
+          if (!window.fixture.grants.some(g => g.id === args.id)) throw "授权记录已变化，请刷新列表后重新核对";
+          window.fixture.grants = window.fixture.grants.filter(g => g.id !== args.id);
+          receive("command-grants-updated");
+          return;
         case "approval_decide":
         case "pelican_decide": {
           const item = approvals.find(it => it.id === args.id);
           if (!unlocked || !item || Date.parse(item.expiresAt) <= Date.now()) throw new Error("请求已过期");
           if (item.revision !== args.revision) throw "审批内容已更新，请重新核对";
+          if (args.alwaysAllow) {
+            if (!args.approve || !item.rememberCount || item.preview?.truncated) throw "不支持长期授权";
+            window.fixture.grants.push({ id: "grant-" + item.id, serverName: item.serverName,
+              serverGroup: "测试分组", serverAddress: "ops@demo.invalid:22",
+              command: item.command, createdAt: new Date().toISOString() });
+          }
           window.fixture.decisions.push(args);
           approvals = approvals.filter(it => it !== item);
           receive("approvals-updated");
@@ -1044,6 +1056,42 @@ async function checkApprovalFailures(context) {
   await area.getByRole("button", { name: "拒绝" }).click();
   await area.getByText("暂无待审批请求").waitFor();
   assert.deepEqual(await main.evaluate(() => window.fixture.decisions), [{ id: "pending", approve: false, revision: 1 }]);
+  const click = name => area.getByRole("button", { name, exact: true }).click();
+  await main.evaluate(() => window.fixture.approval(true, { id: "repeat", command: "df -h", rememberCount: 1 }));
+  await click("总是允许");
+  await area.getByText(/为 1 台服务器保存授权/).waitFor();
+  await main.evaluate(() => window.fixture.approval(true, { id: "repeat", command: "df -h", revision: 1, rememberCount: 1 }));
+  await area.getByText("确认总是允许").waitFor({ state: "detached" });
+  await click("总是允许");
+  await click("取消");
+  assert.equal(await main.evaluate(() => window.fixture.decisions.length), 1);
+  await click("总是允许");
+  await click("确认总是允许");
+  await area.getByText("暂无待审批请求").waitFor();
+  assert.deepEqual(await main.evaluate(() => window.fixture.decisions.at(-1)),
+    { id: "repeat", revision: 1, approve: true, alwaysAllow: true });
+  await click("长期授权");
+  const grants = main.locator(".command-grants");
+  await grants.getByText("df -h").waitFor();
+  await grants.getByText("测试节点 · 测试分组 · ops@demo.invalid:22").waitFor();
+  const query = grants.getByPlaceholder("搜索服务器、分组、账号或命令");
+  await query.fill("不存在的命令");
+  await grants.getByText("无匹配授权").waitFor();
+  await query.fill("测试分组");
+  // 另一窗口替换授权后，旧撤销操作不能误报成功或删除新记录。
+  await grants.getByRole("button", { name: "撤销" }).click();
+  await main.evaluate(() => { window.fixture.grants[0].id = "new-grant"; });
+  await main.getByRole("button", { name: "确认撤销" }).click();
+  await main.getByText("授权记录已变化，请重新核对列表").waitFor();
+  assert.equal(await main.getByText("已撤销长期授权").count(), 0);
+  assert.equal(await main.evaluate(() => window.fixture.grants[0].id), "new-grant");
+  await query.fill("ops@demo");
+  await grants.getByRole("button", { name: "撤销" }).click();
+  await main.getByRole("button", { name: "确认撤销" }).click();
+  await query.fill("");
+  await grants.getByText("暂无长期授权").waitFor();
+  assert.equal(await main.evaluate(() => window.fixture.grants.length), 0);
+  console.log("通过 · 审批中心的长期授权绑定版本、支持取消、搜索及逐条撤销");
   await main.close();
   console.log("通过 · 审批中心与气泡一样，拒绝提交过时意见并保留新版待审批项");
   console.log("通过 · 队列读取失败或只有锁定摘要时隐藏旧审批，连续失败后仍可重试恢复");
@@ -1734,6 +1782,22 @@ async function checkBubbles(context) {
   await button("拒绝").click();
   await pet.locator(".is-pet .desktop-pet").waitFor();
   console.log("通过 · 气泡中最后一步的连击不会对下一条请求提交决定");
+  await pet.evaluate(() => window.fixture.approval(true, { id: "always", command: "uptime", rememberCount: 1 }));
+  await ask.click();
+  await button("总是允许").click();
+  await pet.getByText(/记住 1 台/).waitFor();
+  assert.equal(await pet.evaluate(() => window.fixture.grants.length), 0);
+  // 对话框尾巴有意伸出边框。只检查实际操作区是否装得下。
+  assert(await pet.locator(".speech footer").evaluate(el => {
+    const frame = el.parentElement.getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    return el.scrollWidth <= el.clientWidth && box.bottom <= frame.bottom && box.right <= frame.right;
+  }));
+  await button("确认总是允许").click();
+  await pet.locator(".is-pet .desktop-pet").waitFor();
+  assert.deepEqual(await pet.evaluate(() => window.fixture.decisions.at(-1)),
+    { id: "always", approve: true, revision: 0, alwaysAllow: true });
+  console.log("通过 · 鹈鹕确认总是允许时显示目标数量，确认后回到透明桌宠");
   await pet.evaluate(() => {
     window.fixture.layoutFailures.notice = 1;
     window.fixture.approval(true);

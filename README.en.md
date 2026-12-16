@@ -127,6 +127,14 @@ flowchart TD
 - **Command review.** Optional AI review supports OpenAI-compatible endpoints, Anthropic Messages, and local Ollama. The provider receives the prompt, tool name, static decision, and redacted command. Server context is disabled by default. An external AI client receives the results of the tools it calls.
 - **File protection.** Before an AI write, upload, or restore replaces an existing file, ServerDesk saves and verifies an encrypted copy. It stops if the original exceeds 1 MiB or a complete backup cannot be verified. Appends and new files have no pre-write backup. Text responses are redacted. Downloaded files retain their original bytes.
 
+### Can I approve a recurring command once per server?
+
+Yes. In the Approval Center or pelican bubble, check the targets and command, choose **总是允许** (Always allow), then confirm. This approves the current request and remembers the exact command, including arguments, for each approved server. A grant for `curl -fsS http://localhost:8080/health` on A does not cover another path or server B. Batch previews distinguish existing grants from targets awaiting approval. The regular approve button applies once.
+
+If several servers share a name, specify the server ID returned by `list_servers`. Check the group, login, host and port before approving. Search by those details or by command and revoke individual grants under **审批中心 → 长期授权**. If an existing grant is revoked while a batch awaits approval, resubmit the batch.
+
+This option is available for recognized queries. When AI review is enabled, ServerDesk still checks the current result. High-risk operations, strict groups, sensitive inputs, incomplete previews and file changes are ineligible. Encrypted local grants survive restarts. See the [grant rules and checks](docs/r36-acceptance.md) (in Chinese).
+
 ### Why am I still asked to approve a command?
 
 The “低风险仍需人工审批” switch in Settings → AI review (设置 → AI 智能审查) is on by default, including after an upgrade. To let eligible queries run automatically, turn it off, read the warning and disclaimer, confirm, then save the AI review configuration. Turn it back on and save to restore manual review.
