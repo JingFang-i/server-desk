@@ -22,6 +22,11 @@ const { preferences } = useFloatPreferences();
 const preferenceError = ref(false);
 const connected = ref(0);
 const interrupted = ref(0);
+const interruptedIds = ref<string[]>([]);
+const dismissedInterruptedIds = ref(new Set<string>());
+const unreadInterrupted = computed(() =>
+  interruptedIds.value.filter(id => !dismissedInterruptedIds.value.has(id)).length,
+);
 const unlocked = ref(false);
 const verifying = ref(false);
 const historyOpen = ref(false);
@@ -30,6 +35,9 @@ const quietIds = ref(new Set<string>());
 let checkOnOpen = false;
 const historyButton = ref<HTMLButtonElement | null>(null);
 const backButton = ref<HTMLButtonElement | null>(null);
+// 部分 Linux AppImage 在创建隐藏的 audio 元素时就会退出 WebKit 子进程。
+// 不让悬浮窗的首次绘制依赖 GStreamer，点击时才调用原生播放器。
+const nativePetAudio = /Linux|X11/i.test(navigator.platform);
 const pelicanAudio = ref<HTMLAudioElement | null>(null);
 const vocalizing = ref(false);
 
@@ -80,7 +88,7 @@ const urgent = computed(() => answering.value && seconds.value <= 20);
 const current = computed(() => {
   if (answering.value) return null;
   if (active.value) return active.value;
-  if (interrupted.value) return null;
+  if (unreadInterrupted.value) return null;
   const last = recent.value[0];
   if (last && last.ok !== false && (last.manual || !failures.value.length)
     && now.value - Date.parse(last.ts) < 5000) return last;
@@ -97,7 +105,7 @@ const task = computed<PelicanTask>(() => {
   if (!unlocked.value) return "locked";
   if (answering.value) return "idle";
   const item = current.value;
-  if (!item && interrupted.value) return "interrupted";
+  if (!item && unreadInterrupted.value) return "interrupted";
   if (!item || item.cancelled) return connected.value ? "connected" : "idle";
   if (!item.running) return item.ok ? "success" : "failure";
   switch (item.tool.replace(/^mcp_/, "")) {
@@ -115,13 +123,19 @@ const signal = computed(() => {
   return current.value ? tone(current.value) : connected.value ? "success" : "idle";
 });
 
-const parkingCount = computed(() => approvals.value || interrupted.value || failures.value.length || activity.runningCount);
+const parkingCount = computed(() => approvals.value || unreadInterrupted.value || failures.value.length || activity.runningCount);
 const parkingLabel = computed(() => {
   if (answering.value) return `${approvals.value} 条待审批`;
-  if (interrupted.value) return `${interrupted.value} 台连接中断`;
+  if (unreadInterrupted.value) return `${unreadInterrupted.value} 台连接中断`;
   if (failures.value.length) return `${failures.value.length} 条未读异常`;
   return riding.value ? `${activity.runningCount} 项执行中` : "";
 });
+const isStorm = computed(() => !answering.value && (task.value === "failure" || task.value === "interrupted"));
+function dismissStormAlert() {
+  for (const item of failures.value) seenFailures.value.add(item.id);
+  for (const id of interruptedIds.value) dismissedInterruptedIds.value.add(id);
+  weatherUntil.value = 0;
+}
 
 // 原生托盘仅接收枚举和数量，不传主机名、命令、路径或历史内容。
 // 断线数以原生连接池为准，避免迟到的窗口回执覆盖刚恢复的连接。
@@ -240,7 +254,12 @@ async function refreshConnections() {
   const rows = await api.sshStatus().catch(() => null);
   if (version === connectionVersion && rows) {
     connected.value = rows.filter(row => row.status === "connected").length;
-    interrupted.value = rows.filter(row => row.status === "interrupted").length;
+    const ids = rows.filter(row => row.status === "interrupted").map(row => row.serverId);
+    interruptedIds.value = ids;
+    interrupted.value = ids.length;
+    for (const id of dismissedInterruptedIds.value) {
+      if (!ids.includes(id)) dismissedInterruptedIds.value.delete(id);
+    }
   }
 }
 watch(unlocked, ready => { if (ready) void refreshConnections(); });
@@ -296,6 +315,7 @@ function resetLayout() {
   selectedId.value = null;
   pelicanAudio.value?.pause();
   bellAudio.value?.pause();
+  vocalizing.value = ringing.value = false;
   leave();
 }
 watch(() => preferences.value.mode, mode => {
@@ -342,7 +362,22 @@ async function showEntry(item: ActivityItem) {
   row?.querySelector("summary")?.focus({ preventScroll: true });
 }
 
+async function playNativePetSound(sound: "bell" | "call") {
+  if (ringing.value || vocalizing.value) return;
+  const animation = sound === "bell" ? ringing : vocalizing;
+  const revision = layoutRevision;
+  animation.value = true;
+  try {
+    await api.playPelicanSound(sound);
+  } catch {
+    // 缺少播放设备时仍可使用桌宠和审批气泡。
+  } finally {
+    if (revision === layoutRevision) animation.value = false;
+  }
+}
+
 function playBell() {
+  if (nativePetAudio) return void playNativePetSound("bell");
   if (!bellAudio.value) return;
   bellAudio.value.currentTime = 0;
   void bellAudio.value.play().catch(() => { ringing.value = false; });
@@ -384,14 +419,14 @@ const statusLabel = computed(() => {
     return activityLabel(item);
   }
   if (!unlocked.value) return "保险库已锁定";
-  if (interrupted.value) return `${countLabel(interrupted.value)} 台连接中断`;
+  if (unreadInterrupted.value) return `${countLabel(unreadInterrupted.value)} 台连接中断`;
   return connected.value ? `${countLabel(connected.value)} 台已连接` : "鹈鹕待命";
 });
 
 const actionLabel = computed(() => {
   if (answering.value) return unlocked.value ? "查看待审批" : "解锁后查看审批";
   if (current.value) return `${current.value.server || "全局"} · ${toolLabel(current.value)}`;
-  if (interrupted.value) return "查看连接异常";
+  if (unreadInterrupted.value) return "查看连接异常";
   if (connected.value) return "查看已连接服务器";
   return "打开 ServerDesk";
 });
@@ -399,7 +434,7 @@ const actionLabel = computed(() => {
 function openStatus() {
   if (answering.value) openApprovals();
   else if (current.value) void showEntry(current.value);
-  else if (interrupted.value) void api.showMainWindow("interrupted").catch(() => {});
+  else if (unreadInterrupted.value) void api.showMainWindow("interrupted").catch(() => {});
   else if (connected.value) void api.showMainWindow("connected").catch(() => {});
   else openApp();
 }
@@ -417,6 +452,8 @@ function lockActivity() {
   connectionVersion++;
   connected.value = 0;
   interrupted.value = 0;
+  interruptedIds.value = [];
+  dismissedInterruptedIds.value.clear();
   historyOpen.value = false;
   checkOnOpen = approvalListOpen.value = false;
   selectedId.value = null;
@@ -446,6 +483,7 @@ async function refreshApprovals() {
 
 function playPelicanCall() {
   greetingUntil.value = Date.now() + 1800;
+  if (nativePetAudio) return void playNativePetSound("call");
   const sound = pelicanAudio.value;
   if (!sound) return;
   sound.currentTime = 0;
@@ -530,6 +568,8 @@ onMounted(() => {
         deadlines.value = [];
         connected.value = 0;
         interrupted.value = 0;
+        interruptedIds.value = [];
+        dismissedInterruptedIds.value.clear();
         resetLayout();
       }
     }),
@@ -637,10 +677,12 @@ onUnmounted(() => {
     @mouseenter="enter" @mouseleave="leave" @focusin="touch" @pointerdown="touch"
     @contextmenu.prevent.stop="openMenu"
   >
-    <audio ref="pelicanAudio" :src="pelicanCallUrl" preload="auto" hidden
-      @playing="vocalizing = true" @ended="vocalizing = false" @pause="vocalizing = false" />
-    <audio ref="bellAudio" :src="bellUrl" preload="auto" hidden
-      @playing="ringing = true" @ended="ringing = false" @pause="ringing = false" />
+    <template v-if="!nativePetAudio">
+      <audio ref="pelicanAudio" :src="pelicanCallUrl" preload="auto" hidden
+        @playing="vocalizing = true" @ended="vocalizing = false" @pause="vocalizing = false" />
+      <audio ref="bellAudio" :src="bellUrl" preload="auto" hidden
+        @playing="ringing = true" @ended="ringing = false" @pause="ringing = false" />
+    </template>
 
     <div v-if="showDetails && verifying" class="verifying" role="status">正在核对保险库状态…</div>
     <PelicanApprovals v-else-if="frame === 'review' && canSpeak"
@@ -720,7 +762,7 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <div v-else-if="showDetails" class="rider" :class="{ 'at-rest': smallBike }"
+    <div v-else-if="showDetails" class="rider" :class="{ 'at-rest': smallBike, 'has-storm': !panel && !riding && isStorm }"
       :data-tauri-drag-region="classic ? '' : undefined">
       <div class="scene" :data-tauri-drag-region="classic ? '' : undefined"
         :title="classic ? '拖动可移动位置，右键打开菜单' : '点鹈鹕听叫声，点车铃打招呼，按 Esc 收起'">
@@ -728,7 +770,9 @@ onUnmounted(() => {
           :nodding="nodding" :vocalizing="vocalizing" :ringing="ringing" />
         <PelicanPet v-else :task="task" :answering="answering" :urgent="urgent" :compact="smallBike"
           :scene="weather" :greeting="greeting || ringing" :singing="vocalizing" :ringing="ringing"
-          :nodding="nodding" :aria-label="statusLabel" />
+          :nodding="nodding" :hide-storm-badge="true" :aria-label="statusLabel" />
+        <button v-if="!panel && !riding && isStorm" type="button" class="alert-dismiss"
+          aria-label="消除异常提示" title="点击消除异常提示" @pointerdown.stop @click.stop="dismissStormAlert">!</button>
         <button ref="historyButton" type="button" class="icon-button history-open"
           title="近期活动" aria-label="近期活动" @click="toggleHistory">
           <TimeOutline />
@@ -846,6 +890,14 @@ button:focus-visible, summary:focus-visible { outline-color: white; }
   width: auto; min-width: 24px; padding: 0 4px; border-radius: 12px; background: #a72943;
   color: #fff; border-color: #ffc2b6; font-weight: 700; font-variant-numeric: tabular-nums;
 }
+.scene .alert-dismiss {
+  top: 2px; right: 2px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
+  background: #a72943; color: #fff; border: 1px solid #ffc2b6; z-index: 3;
+  font: 700 11px/16px var(--sans); font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.scene .alert-dismiss:hover { background: #ca3653; }
+.has-storm .park-button { right: 32px; }
+.at-rest.has-storm .park-button { right: 24px; }
 .scene .receipt { left: 6px; top: 34px; height: 21px; padding: 0 6px 0 2px; }
 .receipt > svg { width: 13px; height: 13px; }
 .badge:hover, .receipt:hover { background: #ca3653; }

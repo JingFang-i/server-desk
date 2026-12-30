@@ -14,8 +14,8 @@ const emit = defineEmits<{ (e: "snapshot", list: PendingApproval[] | null): void
 
 const notification = useNotification();
 const alerts = new Map<string, ReturnType<typeof notification.warning>>();
-watch(() => props.currentPage, (page) => {
-  if (page === "approvals") clearAlerts();
+watch(() => [props.currentPage, props.unlocked] as const, ([page, unlocked]) => {
+  if (unlocked && page === "servers") clearAlerts();
 });
 
 const POLL_MS = 10000;
@@ -78,8 +78,8 @@ function summarize(item: PendingApproval): string {
 }
 
 function alertOnce(id: string) {
-  // 在审批中心时不再弹卡片遮挡列表。
-  if (props.currentPage === "approvals") return;
+  // 在服务器页时审批窗口直接从 AI 核心中枢光球冒出，不再弹右上角通知重复遮挡。
+  if (props.unlocked && props.currentPage === "servers") return;
   const alert = notification.warning({
     title: "AI 操作待审批",
     duration: 10000,
@@ -109,7 +109,7 @@ function alertOnce(id: string) {
             type: "primary",
             onClick: () => emit("open"),
           },
-          { default: () => "去审批中心" }
+          { default: () => "查看审批" }
         ),
       ]);
     },

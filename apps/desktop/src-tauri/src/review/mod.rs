@@ -73,6 +73,7 @@ pub(crate) enum SavedAction {
 pub(crate) struct SaveOptions {
     pub saved_action: Option<SavedAction>,
     pub low_risk_acknowledged: bool,
+    pub danger_only_acknowledged: bool,
 }
 
 /// 空白输入沿用原凭据，只有显式清除才删除。
@@ -282,7 +283,14 @@ impl Reviewer {
         if let Some(field) = cfg.sensitive_field(&|text| guard.sanitize(text)) {
             return Err(format!("{field}可能含有凭据，请移除敏感内容后再保存"));
         }
-        self.persist_config(store, vault, cfg, update, options.low_risk_acknowledged)
+        self.persist_config(
+            store,
+            vault,
+            cfg,
+            update,
+            options.low_risk_acknowledged,
+            options.danger_only_acknowledged,
+        )
     }
 
     #[cfg(test)]
@@ -293,7 +301,7 @@ impl Reviewer {
         cfg: ReviewConfig,
         update: KeyUpdate<'_>,
     ) -> Result<ReviewConfig, String> {
-        self.persist_config(store, vault, cfg, update, false)
+        self.persist_config(store, vault, cfg, update, false, false)
     }
 
     fn persist_config(
@@ -303,11 +311,22 @@ impl Reviewer {
         cfg: ReviewConfig,
         update: KeyUpdate<'_>,
         low_risk_acknowledged: bool,
+        danger_only_acknowledged: bool,
     ) -> Result<ReviewConfig, String> {
         let mut settings = self.cfg.write().unwrap_or_else(|p| p.into_inner());
         // 在同一写锁内比较真实旧值，防止过时表单在用户恢复人工审批后又将它关闭。
         let previous = &settings.config;
-        if !cfg.low_risk_manual_approval
+        let next_threshold = cfg.effective_threshold();
+        let prev_threshold = previous.effective_threshold();
+        if next_threshold == config::ApprovalThreshold::DangerousOnly
+            && (prev_threshold != config::ApprovalThreshold::DangerousOnly
+                || (!previous.enabled && cfg.enabled))
+            && !danger_only_acknowledged
+        {
+            return Err("开启「仅高危转人工审批」前，请先阅读并确认风险提示和免责声明".into());
+        }
+        if next_threshold == config::ApprovalThreshold::LowRiskQuery
+            && !cfg.low_risk_manual_approval
             && (previous.low_risk_manual_approval || (!previous.enabled && cfg.enabled))
             && !low_risk_acknowledged
         {
@@ -530,7 +549,7 @@ fn check_config_key(cfg: &ReviewConfig, key: &str) -> Result<(), &'static str> {
         return Err("API Key 与提示词版本中的文本重合。请核对 API Key，必要时更换密钥。");
     }
     if cfg.system_prompt.trim().is_empty() {
-        if prompt::system_prompt().contains(key) {
+        if prompt::system_prompt().contains(key) || prompt::danger_only_system_prompt().contains(key) {
             return Err("API Key 与内置系统提示词中的文本重合。请核对 API Key；使用免鉴权的本机服务时可清除密钥。");
         }
     } else if cfg.system_prompt.contains(key) {

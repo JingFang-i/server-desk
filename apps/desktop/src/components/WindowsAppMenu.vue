@@ -100,20 +100,33 @@ onUnmounted(() => {
 .app-menu { position: relative; flex: none; }
 .menu-trigger, .menu-panel button { display: flex; align-items: center; gap: 9px; color: var(--text); cursor: pointer; }
 .menu-trigger {
-  min-height: 34px; padding: 0 10px; background: transparent;
-  border: 1px solid var(--line); border-radius: var(--radius-control); font-size: 13px;
+  height: 33px; padding: 0 11px; border-radius: 999px; font-size: 12.5px;
+  background: rgba(13, 23, 39, 0.64);
+  border: 1px solid rgba(148, 197, 255, 0.2);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  color: var(--emphasis);
+  transition: border-color var(--motion-fast), color var(--motion-fast), background var(--motion-fast);
 }
-.menu-trigger:hover, .menu-trigger[aria-expanded=true] { background: var(--surface); border-color: var(--muted); }
+.menu-trigger:hover, .menu-trigger[aria-expanded=true] {
+  color: #f8fbff;
+  background: rgba(20, 36, 62, 0.82);
+  border-color: rgba(108, 203, 255, 0.56);
+}
 .menu-panel {
-  position: absolute; z-index: 8; inset: calc(100% + 6px) 0 auto auto;
-  width: 218px; padding: 5px; border-radius: 9px; border: 1px solid var(--line);
-  background: var(--popover); box-shadow: 0 8px 24px #0005;
+  position: absolute; z-index: 30; inset: calc(100% + 6px) 0 auto auto;
+  width: 218px; padding: 5px; border-radius: 11px;
+  border: 1px solid rgba(148, 197, 255, 0.24);
+  background: rgba(13, 24, 42, 0.92);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  box-shadow: 0 18px 40px -12px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(210, 238, 255, 0.14);
 }
 .menu-panel button {
-  width: 100%; min-height: 36px; padding: 0 10px; border: 0; border-radius: 5px;
+  width: 100%; min-height: 36px; padding: 0 10px; border: 0; border-radius: 7px;
   background: transparent; text-align: left; font-size: 13px;
 }
-.menu-panel button:enabled:is(:hover, :focus-visible) { background: var(--surface); }
+.menu-panel button:enabled:is(:hover, :focus-visible) { background: rgba(108, 203, 255, 0.14); }
 .menu-panel button:disabled { color: var(--muted); opacity: .65; cursor: default; }
 .menu-panel kbd { margin-inline-start: auto; color: var(--muted); font-size: 11px; }
 .separator { border-top: 1px solid var(--line); margin: 4px 6px; }

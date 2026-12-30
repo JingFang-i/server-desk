@@ -354,7 +354,7 @@ fn reconcile_expired_calls(conn: &Connection) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
-/// 旧版没有记录请求次数和预算，保留零值表示未知，不从判定结果猜测。
+/// 旧版没有记录请求次数、预算和调用编号，保留零值/空串表示未知，不从判定结果猜测。
 fn migrate_review_log(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for column in ["attempts", "token_budget", "budget_retried"] {
@@ -369,14 +369,31 @@ fn migrate_review_log(conn: &mut Connection) -> rusqlite::Result<()> {
             ))?;
         }
     }
+    let has_request_id: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_review_log') WHERE name='request_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_request_id {
+        tx.execute_batch(
+            "ALTER TABLE ai_review_log ADD COLUMN request_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_review_request ON ai_review_log(request_id);")?;
     tx.commit()
 }
 
 impl Store {
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
         let mut conn = Connection::open(path).map_err(|e| format!("打开数据库失败: {e}"))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL;")
-            .map_err(|e| format!("设置 WAL 失败: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-8000;",
+        )
+        .map_err(|e| format!("设置 SQLite 运行参数失败: {e}"))?;
         conn.execute_batch(SCHEMA_V1)
             .map_err(|e| format!("初始化表结构失败: {e}"))?;
         migrate_review_log(&mut conn).map_err(|e| format!("迁移 AI 审查日志失败: {e}"))?;
@@ -418,7 +435,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_audit_server ON audit_log(server_id);
              CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
              CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session);
-             CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);",
+             CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+             CREATE INDEX IF NOT EXISTS idx_audit_source_ts ON audit_log(source, ts);",
         ).map_err(|e| format!("创建审计索引失败: {e}"))?;
         reconcile_expired_calls(&conn)?;
         retire_legacy_secret_refs(&conn).map_err(|e| format!("迁移旧版凭据引用失败: {e}"))?;
@@ -1017,13 +1035,14 @@ impl Store {
     pub fn insert_review_log(&self, r: &ReviewLogRow) -> Result<(), String> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO ai_review_log (ts,session,tool,server_id,server_name,command_hash,\
+            "INSERT INTO ai_review_log (ts,session,request_id,tool,server_id,server_name,command_hash,\
              command_digest,static_verdict,ai_verdict,final_verdict,risk,reason,categories,\
              model,latency_ms,tokens_in,tokens_out,cached,error,attempts,token_budget,budget_retried) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
             params![
                 r.ts,
                 r.session,
+                r.request_id,
                 r.tool,
                 r.server_id,
                 r.server_name,
@@ -1055,39 +1074,40 @@ impl Store {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id,ts,tool,server_name,ai_verdict,final_verdict,risk,reason,categories,\
+                "SELECT id,ts,request_id,tool,server_name,ai_verdict,final_verdict,risk,reason,categories,\
                  model,latency_ms,cached,error,static_verdict,command_digest,\
                  tokens_in,tokens_out,attempts,token_budget,budget_retried \
                  FROM ai_review_log ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|e| format!("查询审查日志失败: {e}"))?;
-        let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<crate::review::ReviewEntry> {
-            Ok(crate::review::ReviewEntry {
-                id: r.get(0)?,
-                ts: r.get(1)?,
-                tool: r.get(2)?,
-                server_name: r.get(3)?,
-                ai_verdict: r.get(4)?,
-                final_verdict: r.get(5)?,
-                risk: r.get(6)?,
-                reason: r.get(7)?,
-                categories: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
-                model: r.get(9)?,
-                latency_ms: r.get(10)?,
-                cached: r.get::<_, i64>(11)? != 0,
-                error: r.get(12)?,
-                static_verdict: r.get(13)?,
-                command_digest: r.get(14)?,
-                tokens_in: r.get(15)?,
-                tokens_out: r.get(16)?,
-                attempts: r.get(17)?,
-                token_budget: r.get(18)?,
-                budget_retried: r.get(19)?,
-            })
-        };
         let rows = stmt
-            .query_map(params![limit.clamp(1, 100)], map)
+            .query_map(params![limit.clamp(1, 100)], map_review_entry)
             .map_err(|e| format!("查询审查日志失败: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// 按请求 ID 查询关联的审查记录（旧→新），供任务中心过程回放。
+    pub fn reviews_by_request(&self, request_id: &str) -> Result<Vec<crate::review::ReviewEntry>, String> {
+        let id = request_id.trim();
+        if id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id,ts,request_id,tool,server_name,ai_verdict,final_verdict,risk,reason,categories,\
+                 model,latency_ms,cached,error,static_verdict,command_digest,\
+                 tokens_in,tokens_out,attempts,token_budget,budget_retried \
+                 FROM ai_review_log WHERE request_id = ?1 ORDER BY id ASC LIMIT 50",
+            )
+            .map_err(|e| format!("查询关联审查日志失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![id], map_review_entry)
+            .map_err(|e| format!("查询关联审查日志失败: {e}"))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| e.to_string())?);
@@ -1096,11 +1116,38 @@ impl Store {
     }
 }
 
+fn map_review_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::review::ReviewEntry> {
+    Ok(crate::review::ReviewEntry {
+        id: r.get(0)?,
+        ts: r.get(1)?,
+        request_id: r.get(2)?,
+        tool: r.get(3)?,
+        server_name: r.get(4)?,
+        ai_verdict: r.get(5)?,
+        final_verdict: r.get(6)?,
+        risk: r.get(7)?,
+        reason: r.get(8)?,
+        categories: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+        model: r.get(10)?,
+        latency_ms: r.get(11)?,
+        cached: r.get::<_, i64>(12)? != 0,
+        error: r.get(13)?,
+        static_verdict: r.get(14)?,
+        command_digest: r.get(15)?,
+        tokens_in: r.get(16)?,
+        tokens_out: r.get(17)?,
+        attempts: r.get(18)?,
+        token_budget: r.get(19)?,
+        budget_retried: r.get(20)?,
+    })
+}
+
 /// 一条审查日志的写入载荷（R8.5）。
 #[derive(Debug, Clone)]
 pub struct ReviewLogRow {
     pub ts: String,
     pub session: String,
+    pub request_id: String,
     pub tool: String,
     pub server_id: Option<String>,
     pub server_name: String,
@@ -1389,6 +1436,7 @@ mod tests {
         ReviewLogRow {
             ts: ts.into(),
             session: "s-x".into(),
+            request_id: String::new(),
             tool: "exec_command".into(),
             server_id: Some("srv".into()),
             server_name: "web-01".into(),
@@ -1410,6 +1458,23 @@ mod tests {
             token_budget: if cached { 0 } else { 1024 },
             budget_retried: !cached,
         }
+    }
+
+    #[test]
+    fn review_log_request_id_migration_and_query() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut r1 = review_row("2026-12-29T10:00:00Z", "allow", false);
+        r1.request_id = "req-vis-1".into();
+        let mut r2 = review_row("2026-12-29T10:00:01Z", "review", true);
+        r2.request_id = "req-vis-2".into();
+        store.insert_review_log(&r1).unwrap();
+        store.insert_review_log(&r2).unwrap();
+        let matched = store.reviews_by_request("req-vis-1").unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].request_id, "req-vis-1");
+        assert_eq!(matched[0].ai_verdict, "allow");
+        assert!(store.reviews_by_request("").unwrap().is_empty());
+        assert!(store.reviews_by_request("missing").unwrap().is_empty());
     }
 
     #[test]

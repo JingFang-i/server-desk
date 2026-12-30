@@ -123,25 +123,39 @@ const rvDenyMode = ref("escalate");
 const rvSendCtx = ref(false);
 const rvSystemPrompt = ref("");
 const rvDefaultPrompt = ref("");
+const rvDangerOnlyPrompt = ref("");
 const rvLoading = ref(true);
 const rvSaving = ref(false);
 const debuggerOpen = ref(false);
 const draftValidated = ref(false);
 let rvDraftVersion = 0;
 
-// 确认仅属于当次草稿。重新启用 AI 时，即使上次关闭了低风险人工审批，也先恢复人工审批。
+// 确认仅属于当次草稿。重新启用 AI 时，先恢复保守审批模式。
 const rvLowRiskChoice = ref<"manual" | "acknowledged">();
 const rvLowRiskConfirming = ref(false);
+const rvDangerOnlyChoice = ref<"off" | "acknowledged">();
+const rvDangerOnlyConfirming = ref(false);
 const rvSavedLowRiskManual = computed(() => rv.value?.lowRiskManualApproval !== false);
-const rvLowRiskManual = computed(() => !rvEnabled.value || (rvLowRiskChoice.value
+const rvSavedDangerOnly = computed(() => rv.value?.approvalThreshold === "dangerous_only");
+const rvDangerOnly = computed(() => rvEnabled.value && (rvDangerOnlyChoice.value
+  ? rvDangerOnlyChoice.value === "acknowledged"
+  : rvSavedDangerOnly.value && !!rv.value?.enabled));
+const rvLowRiskManual = computed(() => !rvEnabled.value || (!rvDangerOnly.value && (rvLowRiskChoice.value
   ? rvLowRiskChoice.value === "manual"
-  : rvSavedLowRiskManual.value || !rv.value?.enabled));
-const rvCanChangeLowRisk = computed(() => !!rv.value && rvEnabled.value && !rv.value.keyUnreadable &&
+  : rvSavedLowRiskManual.value || !rv.value?.enabled)));
+const rvCanChangeLowRisk = computed(() => !!rv.value && rvEnabled.value && !rvDangerOnly.value &&
+  !rv.value.keyUnreadable && !rvLoading.value && !rvSaving.value);
+const rvCanChangeDangerOnly = computed(() => !!rv.value && rvEnabled.value && !rv.value.keyUnreadable &&
   !rvLoading.value && !rvSaving.value);
+const rvActiveDefaultPrompt = computed(() =>
+  rvDangerOnly.value && rvDangerOnlyPrompt.value ? rvDangerOnlyPrompt.value : rvDefaultPrompt.value,
+);
 
 watch(rvEnabled, () => {
   rvLowRiskConfirming.value = false;
   rvLowRiskChoice.value = undefined;
+  rvDangerOnlyConfirming.value = false;
+  rvDangerOnlyChoice.value = undefined;
 }, { flush: "sync" });
 
 function changeLowRisk(manual: boolean) {
@@ -154,6 +168,32 @@ function acknowledgeLowRisk() {
   if (!rvLowRiskConfirming.value || !rvCanChangeLowRisk.value) return;
   rvLowRiskChoice.value = "acknowledged";
   rvLowRiskConfirming.value = false;
+}
+
+function syncPromptForThreshold(beforeDefault: string, afterDefault: string) {
+  const cur = rvSystemPrompt.value.trim();
+  if (!cur || cur === beforeDefault.trim()) {
+    rvSystemPrompt.value = afterDefault;
+  }
+}
+
+function changeDangerOnly(enabled: boolean) {
+  if (!rvCanChangeDangerOnly.value) return;
+  if (!enabled) {
+    const prevDef = rvActiveDefaultPrompt.value;
+    rvDangerOnlyChoice.value = "off";
+    syncPromptForThreshold(prevDef, rvDefaultPrompt.value);
+  } else {
+    rvDangerOnlyConfirming.value = true;
+  }
+}
+
+function acknowledgeDangerOnly() {
+  if (!rvDangerOnlyConfirming.value || !rvCanChangeDangerOnly.value) return;
+  const prevDef = rvActiveDefaultPrompt.value;
+  rvDangerOnlyChoice.value = "acknowledged";
+  rvDangerOnlyConfirming.value = false;
+  syncPromptForThreshold(prevDef, rvDangerOnlyPrompt.value || rvDefaultPrompt.value);
 }
 
 const providerPresets: {
@@ -211,7 +251,11 @@ function fillReviewForm(info: ReviewInfo) {
   rvDenyMode.value = info.denyMode;
   rvSendCtx.value = info.sendServerContext;
   rvDefaultPrompt.value = info.defaultSystemPrompt;
-  rvSystemPrompt.value = info.systemPrompt.trim() || info.defaultSystemPrompt;
+  rvDangerOnlyPrompt.value = info.dangerOnlySystemPrompt ?? "";
+  const activeDef = info.approvalThreshold === "dangerous_only" && info.dangerOnlySystemPrompt
+    ? info.dangerOnlySystemPrompt
+    : info.defaultSystemPrompt;
+  rvSystemPrompt.value = info.systemPrompt.trim() || activeDef;
   rvKeyInput.value = "";
   rvClearKey.value = false;
 }
@@ -235,12 +279,12 @@ const rvPromptDirty = computed(() => {
   const saved = rv.value?.systemPrompt.trim() ?? "";
   const current = rvSystemPrompt.value.trim();
   if (!current) return saved !== ""; // 清空 = 想回到默认
-  return current !== (saved || rv.value?.defaultSystemPrompt.trim() || "");
+  return current !== (saved || rvActiveDefaultPrompt.value.trim() || "");
 });
 
-/** 编辑框填回内置默认提示词（保存后生效） */
+/** 编辑框填回当前模式的内置默认提示词（保存后生效） */
 function restoreDefaultPrompt() {
-  rvSystemPrompt.value = rvDefaultPrompt.value;
+  rvSystemPrompt.value = rvActiveDefaultPrompt.value;
 }
 
 const rvDraft = computed<Omit<ReviewConfig, "enabled">>(() => ({
@@ -254,11 +298,15 @@ const rvDraft = computed<Omit<ReviewConfig, "enabled">>(() => ({
   failurePolicy: rvFailurePolicy.value as ReviewConfig["failurePolicy"],
   denyMode: rvDenyMode.value as ReviewConfig["denyMode"],
   lowRiskManualApproval: rvLowRiskManual.value,
+  approvalThreshold: rvDangerOnly.value
+    ? "dangerous_only"
+    : rvLowRiskManual.value ? "manual_all" : "low_risk_query",
   reviewFiles: rv.value?.reviewFiles ?? false,
   sendServerContext: rvSendCtx.value,
   cacheTtlSecs: rv.value?.cacheTtlSecs ?? 1800,
   promptVersion: rv.value?.promptVersion ?? "v6",
-  systemPrompt: rvSystemPrompt.value.trim() === rvDefaultPrompt.value.trim() ? "" : rvSystemPrompt.value.trim(),
+  systemPrompt: [rvDefaultPrompt.value.trim(), rvDangerOnlyPrompt.value.trim()]
+    .filter(Boolean).includes(rvSystemPrompt.value.trim()) ? "" : rvSystemPrompt.value.trim(),
 }));
 
 watch([rvBaseUrl, rvProtocol], () => {
@@ -283,7 +331,7 @@ const rvNeedsTest = computed(() => {
 const rvSaveNeedsTest = computed(() => !rv.value?.keyUnreadable && rvNeedsTest.value && !draftValidated.value);
 const rvCanSave = computed(() => {
   const info = rv.value;
-  if (!info || rvSaving.value || rvLowRiskConfirming.value) return false;
+  if (!info || rvSaving.value || rvLowRiskConfirming.value || rvDangerOnlyConfirming.value) return false;
   if (info.keyUnreadable) return !rvEnabled.value && (info.enabled || rvClearKey.value);
   return !rvSaveNeedsTest.value;
 });
@@ -298,10 +346,11 @@ async function saveReview() {
   const key = savedAction ? undefined : rvKeyInput.value.trim() || undefined;
   const clear = savedAction !== "disable" && rvClearKey.value;
   const acknowledged = !savedAction && rvLowRiskChoice.value === "acknowledged";
+  const dangerAck = !savedAction && rvDangerOnlyChoice.value === "acknowledged";
   const version = rvDraftVersion;
   rvSaving.value = true;
   try {
-    const info = await api.aiReviewSave(cfg, key, clear, savedAction, acknowledged);
+    const info = await api.aiReviewSave(cfg, key, clear, savedAction, acknowledged, dangerAck);
     if (saved.keyUnreadable || info.keyUnreadable || (!savedAction && version === rvDraftVersion)) {
       fillReviewForm(info);
     } else {
@@ -321,6 +370,7 @@ async function saveReview() {
   } finally {
     // 保存失败时显示实际策略。不得在下次保存其他字段时沿用旧确认。
     rvLowRiskChoice.value = undefined;
+    rvDangerOnlyChoice.value = undefined;
     rvSaving.value = false;
   }
 }
@@ -788,10 +838,47 @@ async function copy(text: string, label: string) {
       <div v-if="rv && !rv.keyUnreadable" class="row">
         <div class="label">
           <div class="field-title">
+            仅高危命令转人工审批
+            <n-tag v-if="rvEnabled && rvDangerOnly !== rvSavedDangerOnly" size="tiny" type="warning">待保存</n-tag>
+            <n-tag v-else-if="rvEnabled && rvDangerOnly" size="tiny" type="success" :bordered="false">已启用</n-tag>
+          </div>
+          <div v-if="!rvEnabled" class="desc">启用 AI 审查后可开启。开启后仅真正高危或未确认安全的命令交给人工审核。</div>
+          <div v-else-if="rvDangerOnly" class="desc low-risk-warning">
+            {{ !rvSavedDangerOnly || !rv.enabled ? "保存后，" : "" }}AI 仅识别任务意图是否危险、破坏性或不可恢复，不因命令含脱敏敏感信息或常规写入/重启一刀切转审批；硬黑名单、破坏性命令、管道脚本与严格分组仍严格兜底。
+          </div>
+          <div v-else class="desc">
+            默认关闭。开启后可大幅减少日常运维（如 curl 健康检查、常规查询）的人工审批次数。
+          </div>
+        </div>
+        <n-switch :value="rvDangerOnly" aria-label="仅高危命令转人工审批"
+          :disabled="!rvCanChangeDangerOnly || rvDangerOnlyConfirming" @update:value="changeDangerOnly" />
+      </div>
+      <n-modal v-model:show="rvDangerOnlyConfirming" preset="card" title="开启「仅高危命令转人工审批」？"
+        size="small" :mask-closable="false" style="width:min(480px,92vw)">
+        <div class="low-risk-notice">
+          <n-alert type="warning" title="权限边界说明">
+            开启后，ServerDesk 会将日常运维命令（含脱敏后的参数、常规写入/重启、curl/wget/systemctl 及 .env/.pem 相关检查）先交由 AI 识别操作意图，仅危险、破坏性或不可恢复的意图才转人工审批。
+          </n-alert>
+          <p><strong>可自动放行：</strong>经 AI 确认为正常、可控、可恢复意图的操作（含只读诊断、健康检查、常规配置写入、服务重启及脱敏后的带参查询，送审前凭据仍自动脱敏为 [REDACTED]）。</p>
+          <p><strong>始终拦截或转人工：</strong>硬黑名单、~/.ssh 密钥目录、严格分组、用户自定义规则、破坏性命令（rm -rf / mkfs / dd / kill -9 / 防火墙 / 删库 / chmod 777）及管道执行远端脚本（curl | sh）。</p>
+          <p><strong>免责声明</strong><br />AI 判定存在误判可能。请仅在授权环境开启，并自行承担自动执行风险。</p>
+          <p class="desc">确认后还需点击「保存 AI 审查配置」才会生效。</p>
+        </div>
+        <template #footer>
+          <div class="controls low-risk-actions">
+            <n-button @click="rvDangerOnlyConfirming = false">取消</n-button>
+            <n-button type="warning" :disabled="!rvCanChangeDangerOnly" @click="acknowledgeDangerOnly">我已了解风险，确认开启</n-button>
+          </div>
+        </template>
+      </n-modal>
+      <div v-if="rv && !rv.keyUnreadable" class="row">
+        <div class="label">
+          <div class="field-title">
             低风险仍需人工审批
-            <n-tag v-if="rvEnabled && rvLowRiskManual !== rvSavedLowRiskManual" size="tiny" type="warning">待保存</n-tag>
+            <n-tag v-if="rvEnabled && !rvDangerOnly && rvLowRiskManual !== rvSavedLowRiskManual" size="tiny" type="warning">待保存</n-tag>
           </div>
           <div v-if="!rvEnabled" class="desc">启用 AI 审查后可调整。重新启用时默认保留人工审批。</div>
+          <div v-else-if="rvDangerOnly" class="desc">已由「仅高危命令转人工审批」接管。</div>
           <div v-else-if="rvLowRiskManual" class="desc">
             当 AI 将只读查询判为低风险但建议复核时，仍由你批准。关闭后，符合条件的查询可自动执行。
           </div>
@@ -955,7 +1042,7 @@ async function copy(text: string, label: string) {
             </SettingHelp>
           </div>
         </div>
-        <n-button size="small" :disabled="rvSystemPrompt.trim() === rvDefaultPrompt.trim()" @click="restoreDefaultPrompt">恢复默认</n-button>
+        <n-button size="small" :disabled="rvSystemPrompt.trim() === rvActiveDefaultPrompt.trim()" @click="restoreDefaultPrompt">恢复默认</n-button>
       </div>
       <textarea
         v-model="rvSystemPrompt"

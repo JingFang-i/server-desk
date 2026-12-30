@@ -43,7 +43,8 @@ pub(in crate::notify) fn samples(wav: &[u8]) -> Option<(u32, &[u8])> {
         return None;
     }
     let rate = number(&wav[24..])?;
-    if !matches!(rate, 22_050 | 44_100) || number(&wav[28..])? != rate * 2 {
+    // 自定义提示音、鹈鹕叫声和自行车铃分别使用这三种采样率。
+    if !matches!(rate, 22_050 | 24_000 | 44_100) || number(&wav[28..])? != rate * 2 {
         return None;
     }
     let mut chunk = &wav[36..];

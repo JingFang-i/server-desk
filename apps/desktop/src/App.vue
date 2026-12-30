@@ -6,27 +6,29 @@ import {
   zhCN, type GlobalThemeOverrides, type InputInst,
 } from "naive-ui";
 import {
-  ArchiveOutline, CheckmarkCircleOutline, ChevronForwardOutline, DocumentTextOutline, GitCompareOutline,
+  ArchiveOutline, ChevronForwardOutline, DocumentTextOutline, GitCompareOutline,
   LockClosedOutline, PulseOutline, SearchOutline, ServerOutline, SettingsOutline, ShieldCheckmarkOutline, SpeedometerOutline, SparklesOutline,
 } from "@vicons/ionicons5";
 import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, type VaultStatus, type PendingApproval } from "./api";
 import logoUrl from "./assets/logo.png";
 import ApprovalAlert from "./components/ApprovalAlert.vue";
+import NexusApprovalPortal from "./components/NexusApprovalPortal.vue";
 import PelicanLauncher from "./components/PelicanLauncher.vue";
+import ServerRoomStage from "./components/ServerRoomStage.vue";
 import WindowsAppMenu from "./components/WindowsAppMenu.vue";
 import UpdatePrompt from "./components/UpdatePrompt.vue";
 
 import LockGate from "./views/LockGate.vue";
-import { activityLabel, toolLabel, useActivityStore } from "./stores/activity";
+import { activityLabel, currentStageText, toolLabel, useActivityStore } from "./stores/activity";
 import { matchesServer, useServersStore } from "./stores/servers";
+import { useSpatialStore } from "./stores/spatial";
 
 const pages = {
   servers: { label: "服务器", icon: ServerOutline, view: defineAsyncComponent(() => import("./views/ServersView.vue")) },
   desk: { label: "AI 工作台", icon: SparklesOutline, view: defineAsyncComponent(() => import("./views/WorkbenchView.vue")) },
   health: { label: "运维中心", icon: SpeedometerOutline, view: defineAsyncComponent(() => import("./views/HealthView.vue")) },
   tasks: { label: "任务中心", icon: PulseOutline, view: defineAsyncComponent(() => import("./views/TasksView.vue")) },
-  approvals: { label: "审批中心", icon: CheckmarkCircleOutline, view: defineAsyncComponent(() => import("./views/ApprovalsView.vue")) },
   audit: { label: "审计日志", icon: DocumentTextOutline, view: defineAsyncComponent(() => import("./views/AuditView.vue")) },
   changes: { label: "变更记录", icon: GitCompareOutline, view: defineAsyncComponent(() => import("./views/ChangeLogView.vue")) },
   backup: { label: "备份恢复", icon: ArchiveOutline, view: defineAsyncComponent(() => import("./views/BackupView.vue")) },
@@ -34,7 +36,7 @@ const pages = {
 };
 type PageKey = keyof typeof pages;
 const navGroups = [
-  { title: "工作区", keys: ["servers", "desk", "health", "tasks", "approvals", "audit", "changes"] },
+  { title: "工作区", keys: ["servers", "desk", "health", "tasks", "audit", "changes"] },
   { title: "系统管理", keys: ["backup", "settings"] },
 ] as const;
 const page = ref<PageKey>("servers");
@@ -95,6 +97,7 @@ function refreshApprovals() {
 }
 const activity = useActivityStore();
 const servers = useServersStore();
+const spatial = useSpatialStore();
 const latestActivity = computed(() => activity.entries[0]);
 const searchOpen = ref(false);
 const query = ref("");
@@ -103,7 +106,7 @@ const searchInput = ref<InputInst | null>(null);
 const focusRequest = ref<{ id: string } | { connected: true } | { interrupted: true } | null>(null);
 
 const rootStyle = getComputedStyle(document.documentElement);
-const isWindows = /^Win/i.test(navigator.platform);
+const isWindows = /^Win/i.test(navigator.platform) || /\bWindows\b/i.test(navigator.userAgent);
 const updater = ref<InstanceType<typeof UpdatePrompt> | null>(null);
 function checkForUpdates() { void updater.value?.check(true); }
 const searchShortcut = /Mac/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
@@ -164,9 +167,45 @@ const results = computed(() => {
 });
 
 let selectedSearchResult: (typeof results.value)[number] | null = null;
+const seenApprovalIds = new Set<string>();
 
 watch(query, () => { activeResult.value = 0; });
-watch(page, (key) => { document.title = `ServerDesk · ${pages[key].label}`; }, { immediate: true });
+watch(approvalSnapshot, (list) => {
+  spatial.approvalCount = list?.length ?? 0;
+  spatial.approvalServerNames = (list ?? [])
+    .map((item) => item.serverName)
+    .filter((name): name is string => Boolean(name));
+  if (!unlocked.value) {
+    seenApprovalIds.clear();
+    return;
+  }
+  if (!list) return;
+  const hadPending = seenApprovalIds.size > 0;
+  const hasNew = list.some((item) => !seenApprovalIds.has(item.id));
+  seenApprovalIds.clear();
+  for (const item of list) seenApprovalIds.add(item.id);
+  if (hasNew && list.length > 0) {
+    spatial.approvalsDismissed = false;
+    spatial.approvalsPortalOpen = true;
+    if (page.value === "servers") spatial.focusedGroupKey = null;
+  } else if (
+    list.length === 0
+    && hadPending
+    && spatial.approvalsPortalOpen
+    && !document.querySelector(".command-grants")
+  ) {
+    // 所有待审批处理完毕后自动收起审批窗；保留空态手动点开管理「长期授权」或读取失败告警。
+    spatial.approvalsPortalOpen = false;
+    spatial.approvalsDismissed = false;
+    approvalFocus.value = null;
+  }
+});
+watch(page, (key) => {
+  document.title = `ServerDesk · ${pages[key].label}`;
+  if (key !== "servers" && unlocked.value) {
+    spatial.stageMode = "ambient";
+  }
+}, { immediate: true });
 watch(unlocked, (ready) => {
   if (ready) {
     // 只通知悬浮窗重新确认锁定状态，不跨窗口传递凭据或资产。
@@ -175,10 +214,12 @@ watch(unlocked, (ready) => {
     scheduleAttention();
     void activity.init(() => unlocked.value).catch(() => {});
     void approvalAlert.value?.refresh();
+    if (page.value !== "servers") spatial.stageMode = "ambient";
   } else {
     void emitTo("activity-float", "vault-locked").catch(() => {});
     taskId.value = backupId.value = "";
     activity.clear();
+    spatial.clearVaultData();
     ++attentionVersion;
     deskCount.value=0;
     window.clearTimeout(attentionTimer);
@@ -189,6 +230,7 @@ watch(unlocked, (ready) => {
     selectedSearchResult = null;
     approvalSnapshot.value = undefined;
     approvalFocus.value = null;
+    seenApprovalIds.clear();
     query.value = "";
     focusRequest.value = null;
   }
@@ -196,20 +238,51 @@ watch(unlocked, (ready) => {
 
 const pageBindings = computed(() => {
   if (page.value === "servers") return { focusRequest: focusRequest.value, onFocusHandled: clearFocusRequest };
-  if (page.value === "desk") return { hostId: deskHost.value, landing: deskLanding.value, onTask: openTask, onApprovals: () => navigate("approvals"),
+  if (page.value === "desk") return { hostId: deskHost.value, landing: deskLanding.value, onTask: openTask, onApprovals: () => openApprovals(),
     onSettings: () => navigate("settings"), onHealth: () => navigate("health"), onServers: () => navigate("servers") };
   if (page.value === "health") return { onTask: openTask, onSettings: () => navigate("settings"),
     onInvestigate: (id: string) => { deskHost.value = id; navigate("desk"); },
     onServer: (id?: string) => { focusRequest.value = id ? { id } : null; navigate("servers"); } };
-  if (page.value === "tasks") return { taskId: taskId.value, onOpenBackup: openBackup, onApprovals: () => navigate("approvals"), onAudit: () => navigate("audit"), onServer: (id: string) => { focusRequest.value = { id }; navigate("servers"); } };
+  if (page.value === "tasks") return { taskId: taskId.value, onOpenBackup: openBackup, onApprovals: () => openApprovals(), onAudit: () => navigate("audit"), onServer: (id: string) => { focusRequest.value = { id }; navigate("servers"); } };
   if (page.value === "changes") return { backupId: backupId.value, onTask: openTask };
   if (page.value === "audit") return { onTask: openTask };
-  if (page.value === "approvals") return { snapshot: approvalSnapshot.value, focusRequest: approvalFocus.value, onTask: openTask, onUpdated: refreshApprovals, onOpenAudit: () => navigate("audit") };
   return {};
 });
 
 function clearFocusRequest() {
   focusRequest.value = null;
+}
+
+function openApprovals(focusId?: string) {
+  if (!unlocked.value) return;
+  if (page.value !== "servers") {
+    deskHost.value = "";
+    deskLanding.value = undefined;
+    taskId.value = backupId.value = "";
+    page.value = "servers";
+  }
+  spatial.focusedGroupKey = null;
+  spatial.approvalsDismissed = false;
+  spatial.approvalsPortalOpen = true;
+  if (focusId) {
+    // 重新读取完整预览，即使已经打开审批浮窗也不能用旧快照定位。
+    approvalSnapshot.value = undefined;
+    approvalFocus.value = { id: focusId };
+    void approvalAlert.value?.refresh();
+  } else {
+    approvalFocus.value = null;
+  }
+}
+
+function closeApprovals() {
+  spatial.approvalsPortalOpen = false;
+  spatial.approvalsDismissed = true;
+  approvalFocus.value = null;
+}
+
+function toggleApprovals() {
+  if (spatial.approvalsPortalOpen) closeApprovals();
+  else openApprovals();
 }
 
 function navigate(key: PageKey) {
@@ -305,6 +378,7 @@ async function lockVault() {
 async function openNotificationPage() {
   const target = await api.takeNotificationPage().catch(() => null);
   if (!target || disposed) return;
+  if (target === "approvals") return openApprovals();
   if (target === "health") return openIncidents();
   if (target === "servers") focusRequest.value = { interrupted: true };
   navigate(target);
@@ -330,17 +404,8 @@ onMounted(() => {
     listen<string>("navigate", ({ payload }) => {
       if (payload === "desk-incidents") return openIncidents();
       if (payload.startsWith("task:")) return openTask(payload.slice(5));
-      if (payload.startsWith("approval:")) {
-        navigate("approvals");
-        const id = payload.slice("approval:".length);
-        if (unlocked.value && id) {
-          // 重新读取完整预览，即使已经停留在审批页也不能用旧快照定位。
-          approvalSnapshot.value = undefined;
-          approvalFocus.value = { id };
-          void approvalAlert.value?.refresh();
-        }
-        return;
-      }
+      if (payload === "approvals") return openApprovals();
+      if (payload.startsWith("approval:")) return openApprovals(payload.slice("approval:".length));
       if (unlocked.value && payload === "interrupted") {
         focusRequest.value = { interrupted: true };
         navigate("servers");
@@ -377,8 +442,18 @@ onUnmounted(() => {
   <n-config-provider :theme="darkTheme" :theme-overrides="theme" :locale="zhCN" :date-locale="dateZhCN" style="height: 100%">
     <n-message-provider :key="String(unlocked)">
       <n-notification-provider placement="top-right" :max="3">
-        <ApprovalAlert ref="approvalAlert" :current-page="page" :unlocked="unlocked" @snapshot="updateApprovals" @open="navigate('approvals')" />
+        <ApprovalAlert ref="approvalAlert" :current-page="page" :unlocked="unlocked" @snapshot="updateApprovals" @open="openApprovals()" />
         <n-dialog-provider>
+          <ServerRoomStage :unlocked="unlocked" :page="page" :approval-count="approvalCount" @toggle-approvals="toggleApprovals" />
+          <NexusApprovalPortal
+            v-if="unlocked && page === 'servers' && spatial.approvalsPortalOpen"
+            :snapshot="approvalSnapshot"
+            :focus-request="approvalFocus"
+            @updated="refreshApprovals"
+            @open-audit="navigate('audit')"
+            @task="openTask"
+            @close="closeApprovals"
+          />
           <UpdatePrompt ref="updater" />
           <WindowsAppMenu v-if="isWindows && !unlocked" class="startup-menu" :unlocked="false" @check="checkForUpdates" />
           <LockGate v-if="vault && !unlocked" :status="vault" @unlocked="refreshVault" />
@@ -394,11 +469,10 @@ onUnmounted(() => {
                   <n-tooltip v-for="key in group.keys" :key="key" placement="right" :delay="450" :disabled="page === key">
                     <template #trigger>
                       <button class="nav-item" :aria-current="page === key ? 'page' : undefined"
-                        :aria-label="key === 'approvals' && approvalCount ? `审批中心，${approvalCount} 条待审批` : key==='desk' && deskCount ? `AI 工作台，${deskCount} 项未确认` : pages[key].label"
+                        :aria-label="key === 'desk' && deskCount ? `AI 工作台，${deskCount} 项未确认` : pages[key].label"
                         @click="navigate(key)">
                         <n-icon :component="pages[key].icon" size="19" />
                         <span class="nav-label">{{ pages[key].label }}</span>
-                        <span v-if="key === 'approvals' && approvalCount" class="nav-count" aria-hidden="true">{{ approvalCount }}</span>
                         <span v-if="key === 'desk' && deskCount" class="nav-count" aria-hidden="true">{{ deskCount > 99 ? '99+' : deskCount }}</span>
                       </button>
                     </template>
@@ -441,10 +515,10 @@ onUnmounted(() => {
             </header>
             <main class="workbench-content" :class="{ 'server-workspace': page === 'servers' }">
               <KeepAlive include="ServersView,AuditView">
-                <component :is="pages[page].view" v-bind="pageBindings" />
+                <component :is="pages[page].view" :key="page" class="space-page-view" v-bind="pageBindings" />
               </KeepAlive>
             </main>
-            <footer class="activity-track">
+            <footer id="mcp-space-bus" class="activity-track">
               <n-icon :component="PulseOutline" size="17" class="track-icon" />
               <span class="track-label">近期任务</span>
               <div class="track-lane" role="status" aria-live="polite">
@@ -457,14 +531,14 @@ onUnmounted(() => {
                       'track-error': latestActivity.ok === false && latestActivity.status !== 'unknown' && latestActivity.status !== 'timeout' }">
                     <span class="track-dot" />
                     <span class="track-text">{{ latestActivity.server || "全局" }} · {{ toolLabel(latestActivity) }}</span>
-                    <span class="track-state">{{ activityLabel(latestActivity) }}</span>
+                    <span class="track-state">{{ currentStageText(latestActivity, activity.stages) || activityLabel(latestActivity) }}</span>
                   </span>
                   <span v-else key="idle" class="track-item">暂无任务</span>
                 </Transition>
               </div>
               <span v-if="activity.runningCount" class="track-running">{{ activity.runningCount }} 项执行中</span>
-              <button v-if="approvalCount && page !== 'approvals'" class="track-link track-warning" @click="navigate('approvals')">
-                去审批中心<n-icon :component="ChevronForwardOutline" />
+              <button v-if="approvalCount" class="track-link track-warning" @click="openApprovals()">
+                处理审批<n-icon :component="ChevronForwardOutline" />
               </button>
               <button v-else-if="page !== 'tasks'" class="track-link" @click="openTask(latestActivity?.id ?? '')">
                 查看任务<n-icon :component="ChevronForwardOutline" />

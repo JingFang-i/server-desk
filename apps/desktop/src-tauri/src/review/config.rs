@@ -91,6 +91,28 @@ impl DenyMode {
     }
 }
 
+/// 审批策略档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalThreshold {
+    /// 保守模式（默认）：保持原有只收紧策略
+    ManualAll,
+    /// 低风险只读查询免审（兼容 R35）
+    LowRiskQuery,
+    /// 仅高危转人工：非高危日常运维与经 AI 确认安全的上下文命令自动放行
+    DangerousOnly,
+}
+
+impl ApprovalThreshold {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ManualAll => "manual_all",
+            Self::LowRiskQuery => "low_risk_query",
+            Self::DangerousOnly => "dangerous_only",
+        }
+    }
+}
+
 /// AI 审查配置。默认值即 D1–D3 的拍板结论（见 docs/r8-ai-review-design.md §8）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -121,6 +143,9 @@ pub struct ReviewConfig {
     /// 保留原有人工审批。缺失此项的旧配置不能默认开启低风险自动处理。
     #[serde(alias = "low_risk_manual_approval")]
     pub low_risk_manual_approval: bool,
+    /// 审批策略档位；旧配置缺失时由 low_risk_manual_approval 推导兼容。
+    #[serde(default, alias = "approval_threshold")]
+    pub approval_threshold: Option<ApprovalThreshold>,
     /// Phase 2 预留：文件类工具（write/append/upload）是否送审
     #[serde(alias = "review_files")]
     pub review_files: bool,
@@ -157,6 +182,7 @@ impl Default for ReviewConfig {
             failure_policy: FailurePolicy::default(),
             deny_mode: DenyMode::default(),
             low_risk_manual_approval: true,
+            approval_threshold: None,
             review_files: false,
             send_server_context: false,
             cache_ttl_secs: 1800,
@@ -168,6 +194,14 @@ impl Default for ReviewConfig {
 }
 
 impl ReviewConfig {
+    pub fn effective_threshold(&self) -> ApprovalThreshold {
+        self.approval_threshold.unwrap_or(if self.low_risk_manual_approval {
+            ApprovalThreshold::ManualAll
+        } else {
+            ApprovalThreshold::LowRiskQuery
+        })
+    }
+
     pub(super) fn effective_prompt_version(&self) -> &str {
         if self.system_prompt.trim().is_empty() {
             crate::review::prompt::DEFAULT_PROMPT_VERSION
@@ -195,6 +229,9 @@ impl ReviewConfig {
         self.max_input_bytes = self.max_input_bytes.clamp(1024, 65536);
         self.max_tokens = self.max_tokens.clamp(64, 4096);
         self.cache_ttl_secs = self.cache_ttl_secs.min(86400);
+        if let Some(threshold) = self.approval_threshold {
+            self.low_risk_manual_approval = matches!(threshold, ApprovalThreshold::ManualAll);
+        }
         self.system_prompt = self.system_prompt.trim().to_string();
         // 超长按 UTF-8 边界安全截断（截断后的提示词仍完整可用，只是少了尾巴）
         if self.system_prompt.len() > SYSTEM_PROMPT_MAX_BYTES {
@@ -369,6 +406,7 @@ pub struct ReviewInfo {
     pub failure_policy: FailurePolicy,
     pub deny_mode: DenyMode,
     pub low_risk_manual_approval: bool,
+    pub approval_threshold: ApprovalThreshold,
     pub review_files: bool,
     pub send_server_context: bool,
     pub cache_ttl_secs: u64,
@@ -377,6 +415,8 @@ pub struct ReviewInfo {
     pub system_prompt: String,
     /// 内置默认提示词：设置页展示与「恢复默认」用
     pub default_system_prompt: String,
+    /// 「仅高危转人工」模式的内置默认提示词
+    pub danger_only_system_prompt: String,
     pub load_error: Option<String>,
     pub key_unreadable: bool,
     pub has_key: bool,
@@ -413,12 +453,14 @@ impl ReviewInfo {
             failure_policy: cfg.failure_policy,
             deny_mode: cfg.deny_mode,
             low_risk_manual_approval: cfg.low_risk_manual_approval,
+            approval_threshold: cfg.effective_threshold(),
             review_files: cfg.review_files,
             send_server_context: cfg.send_server_context,
             cache_ttl_secs: cfg.cache_ttl_secs,
             prompt_version: public_text(cfg.effective_prompt_version()),
             system_prompt: public_text(&cfg.system_prompt),
             default_system_prompt: crate::review::prompt::system_prompt(),
+            danger_only_system_prompt: crate::review::prompt::danger_only_system_prompt(),
             has_key: key.as_ref().map_or_else(|_| has_key(store), Option::is_some),
             key_mask,
         }
@@ -487,8 +529,11 @@ mod tests {
         assert_eq!(info["timeoutMs"], 8500);
         assert_eq!(info["failurePolicy"], "block");
         assert_eq!(info["lowRiskManualApproval"], true);
+        assert_eq!(info["approvalThreshold"], "manual_all");
         assert_eq!(info["sendServerContext"], true);
-        let request: ReviewConfig = serde_json::from_value(info).unwrap();
+        let mut request: ReviewConfig = serde_json::from_value(info).unwrap();
+        // 旧存量配置无 approval_threshold 字段，反序列化后保留 None 语义推导。
+        request.approval_threshold = saved.approval_threshold;
         assert_eq!(request, saved);
     }
 

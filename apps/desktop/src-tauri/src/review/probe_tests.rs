@@ -402,7 +402,7 @@ async fn smoke_local_review_provider() {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(u64::from(cfg.timeout_ms));
         let report = reviewer.call_model(ModelCall {
-            store: &store, vault: &vault, guard: &guard, generation: 0, command, mode: Mode::Draft,
+            store: &store, vault: &vault, guard: &guard, generation: 0, command, mode: Mode::Draft, state: None,
         }, &cfg, None, &payload, deadline).await;
         let final_decision = verdict::merge(&static_decision, &report.ai, &cfg);
         let elapsed = started.elapsed().as_millis() as u64;

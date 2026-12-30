@@ -48,6 +48,7 @@ impl Fixture {
             generation: 0,
             command: "uptime",
             mode: Mode::Live(&self.rate, &[]),
+            state: None,
         }
     }
 

@@ -15,7 +15,8 @@ const props = withDefaults(defineProps<{
   singing?: boolean;
   ringing?: boolean;
   nodding?: boolean;
-}>(), { compact: true, answering: false, urgent: false, count: 0, singing: false, ringing: false, nodding: false });
+  hideStormBadge?: boolean;
+}>(), { compact: true, answering: false, urgent: false, count: 0, singing: false, ringing: false, nodding: false, hideStormBadge: false });
 const storm = computed(() => props.task === "failure" || props.task === "interrupted");
 const sleeping = computed(() => !props.answering && !props.greeting && !props.singing && props.task === "locked");
 </script>
@@ -55,7 +56,7 @@ const sleeping = computed(() => !props.answering && !props.greeting && !props.si
         </g>
       </g>
     </PelicanRide>
-    <span v-if="(answering && count) || storm" class="count" :class="{ urgent: urgent || storm }">
+    <span v-if="(answering && count) || (storm && !hideStormBadge)" class="count" :class="{ urgent: urgent || storm }">
       {{ count > 99 ? "99+" : count || "!" }}
     </span>
   </div>

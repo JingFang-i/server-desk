@@ -148,22 +148,27 @@ async function doReset() {
 
 <style scoped>
 .lockgate {
+  position: relative;
+  z-index: 1;
   min-height: 100%;
   display: grid;
   place-items: center;
   padding: 48px 24px;
-  background: radial-gradient(ellipse at 42% 40%, #1b2e4b, var(--canvas) 68%);
+  background: transparent;
 }
 .lock-panel {
+  position: relative;
   width: min(100%, 740px);
   display: grid;
   grid-template-columns: 42% 1fr;
   align-items: stretch;
-  background: var(--surface);
-  border: 1px solid var(--control-line);
+  background: linear-gradient(155deg, rgba(14, 24, 42, 0.78), rgba(8, 15, 28, 0.86));
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(124, 198, 255, 0.32);
   border-radius: 18px;
   overflow: hidden;
-  box-shadow: 0 22px 60px #05091150;
+  box-shadow: 0 32px 76px -20px rgba(0, 0, 0, 0.88), 0 0 46px -14px rgba(92, 200, 255, 0.36), inset 0 1px 0 rgba(210, 238, 255, 0.28);
 }
 .lock-brand {
   background: linear-gradient(140deg, #223b60, #15243e);

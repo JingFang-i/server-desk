@@ -29,6 +29,8 @@ pub fn cache_key(tool: &str, command: &str, static_verdict: &str, cfg: &ReviewCo
         h.update([0u8]);
     }
     h.update([u8::from(cfg.low_risk_manual_approval)]);
+    h.update([0u8]);
+    h.update(cfg.effective_threshold().as_str().as_bytes());
     h.finalize().into()
 }
 

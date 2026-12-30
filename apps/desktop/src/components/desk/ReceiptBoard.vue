@@ -19,7 +19,7 @@ function tone(key:Phase) {
   return ["rejected","expired","cancelled"].includes(key) ? "muted" : "warning";
 }
 const messages:Record<Phase,string> = {
-  awaitingApproval:"请在审批中心核对服务、启动条件和回退条件。",
+  awaitingApproval:"请在 AI 核心中枢审批窗口核对服务、启动条件和回退条件。",
   rejected:"审批未通过，没有下发启动操作。",expired:"未在期限内完成审批，未下发启动操作。",
   cancelled:"预演、资产或策略已经变化，启动操作已停止。",starting:"启动指令正在处理，请等待验证。",
   verifying:"正在核对同一主进程和端口归属。",recovered:"已验证进程与端口。建议继续验证实际业务请求。",

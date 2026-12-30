@@ -290,6 +290,7 @@ export interface McpInfo {
 export type ReviewProtocol = "openaicompat" | "anthropic";
 export type ReviewFailurePolicy = "escalate" | "allow" | "block";
 export type ReviewDenyMode = "escalate" | "reject";
+export type ApprovalThreshold = "manual_all" | "low_risk_query" | "dangerous_only";
 
 export interface ReviewConfig {
   enabled: boolean;
@@ -308,6 +309,8 @@ export interface ReviewConfig {
   denyMode: ReviewDenyMode;
   /** 低风险只读查询被模型建议复核时仍需人工审批。旧配置默认开启。 */
   lowRiskManualApproval: boolean;
+  /** 审批策略档位；旧配置缺失时由 lowRiskManualApproval 推导 */
+  approvalThreshold?: ApprovalThreshold;
   reviewFiles: boolean;
   /** 是否把服务器分组/名称一并发给模型（D3：默认 false） */
   sendServerContext: boolean;
@@ -329,6 +332,8 @@ export interface ReviewInfo extends ReviewConfig {
   keyMask: string;
   /** 内置默认提示词：设置页展示与「恢复默认」用 */
   defaultSystemPrompt: string;
+  /** 「仅高危转人工」模式的内置默认提示词 */
+  dangerOnlySystemPrompt?: string;
 }
 
 export interface ReviewAttempts {
@@ -354,6 +359,7 @@ export interface ReviewTestResult extends ReviewAttempts {
 export interface ReviewEntry extends ReviewAttempts {
   id: number;
   ts: string;
+  requestId?: string;
   tool: string;
   serverName: string;
   commandDigest: string;
@@ -496,6 +502,7 @@ export const api = {
   setAlertChime: (chime: string) => invoke<void>("set_alert_chime", { chime }),
   /** 试听与审批、重复提醒共用原生播放器和已保存的音色。 */
   playAlertSound: () => invoke<void>("play_alert_sound"),
+  playPelicanSound: (sound: "bell" | "call") => invoke<void>("play_pelican_sound", { sound }),
   takeNotificationPage: () => invoke<"approvals" | "settings" | "tasks" | "servers" | "health" | null>("take_notification_page"),
   workbenchAttention: () => invoke<number>("workbench_attention"),
   /** 发送一条测试系统通知，返回投递说明；失败时抛出可直接展示的中文原因 */
@@ -503,13 +510,16 @@ export const api = {
   // AI 智能审查（R8）
   aiReviewInfo: () => invoke<ReviewInfo>("ai_review_info"),
   aiReviewSave: (config: ReviewConfig, apiKey?: string, clearKey = false,
-    savedAction?: "disable" | "clearUnreadable", lowRiskAcknowledged = false) =>
+    savedAction?: "disable" | "clearUnreadable", lowRiskAcknowledged = false,
+    dangerOnlyAcknowledged = false) =>
     invoke<ReviewInfo>("ai_review_save", {
-      config, apiKey: apiKey ?? null, clearKey, savedAction: savedAction ?? null, lowRiskAcknowledged,
+      config, apiKey: apiKey ?? null, clearKey, savedAction: savedAction ?? null,
+      lowRiskAcknowledged, dangerOnlyAcknowledged,
     }),
   aiReviewTest: (config: ReviewConfig, apiKey?: string, clearKey = false, sample?: string) =>
     invoke<ReviewTestResult>("ai_review_test", { config, apiKey: apiKey ?? null, clearKey, sample: sample ?? null }),
   aiReviewRecent: (limit?: number) => invoke<ReviewEntry[]>("ai_review_recent", { limit }),
+  aiReviewByRequest: (requestId: string) => invoke<ReviewEntry[]>("ai_review_by_request", { requestId }),
   // 备份与恢复
   backupInfo: () => invoke<BackupInfo>("backup_info"),
   backupExport: (path: string, password: string) =>

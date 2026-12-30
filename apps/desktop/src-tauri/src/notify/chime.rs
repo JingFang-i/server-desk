@@ -11,6 +11,8 @@ const META_CHIME: &str = "approval_chime";
 const REMIND_AFTER: Duration = Duration::from_secs(30);
 type Wav = std::borrow::Cow<'static, [u8]>;
 const BELL: &[u8] = include_bytes!("../../../src/assets/bicycle-bell.wav");
+#[cfg(target_os = "linux")]
+const PELICAN_CALL: &[u8] = include_bytes!("../../../src/assets/pelican-call.wav");
 pub(super) const CHIMES: &[(&str, &[u8])] = &[
     ("bell", BELL),
     (
@@ -174,6 +176,50 @@ pub async fn play_alert_sound(app: AppHandle) -> Result<(), String> {
     play_current(&app, None).await
 }
 
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PelicanSound {
+    Bell,
+    Call,
+}
+
+/// AppImage 的 WebKitGTK 可能无法加载宿主机的 GStreamer 插件。
+/// 互动音效仅接受鹈鹕窗口选择的两段内置音，不读取或更改用户的通知设置。
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn play_pelican_sound(
+    window: tauri::WebviewWindow,
+    sound: PelicanSound,
+) -> Result<(), String> {
+    if window.label() != crate::float::LABEL || !window.is_visible().unwrap_or(false) {
+        return Err("请在鹈鹕窗口中播放互动音效".into());
+    }
+    let app = window.app_handle();
+    let reminders = app.state::<Reminders>();
+    // 点击不排队，审批到达时立即让出播放器。
+    let Ok(_player) = reminders.playback.try_lock() else {
+        return Ok(());
+    };
+    let interrupt = reminders.interrupt.notified();
+    if app
+        .state::<Arc<AppState>>()
+        .approvals
+        .pending_timer()
+        .is_some()
+    {
+        return Ok(());
+    }
+    let wav = match sound {
+        PelicanSound::Bell => BELL,
+        PelicanSound::Call => PELICAN_CALL,
+    };
+    tokio::select! {
+        _ = interrupt => Ok(()),
+        result = play(app, Wav::Borrowed(wav)) => result,
+    }
+}
+
 async fn play_current(app: &AppHandle, queue: Option<&Approvals>) -> Result<(), String> {
     let reminders = app.state::<Reminders>();
     let _player = reminders.playback.lock().await;
@@ -290,6 +336,17 @@ mod tests {
     use super::*;
     use std::path::Path;
     use tokio::sync::oneshot;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pelican_sounds_work_without_external_players() {
+        for (wav, rate) in [(BELL, 44_100), (PELICAN_CALL, 24_000)] {
+            let (actual, pcm) = crate::notify::linux::samples(wav).unwrap();
+            assert_eq!(actual, rate);
+            assert!(!pcm.is_empty());
+        }
+        assert!(serde_json::from_str::<PelicanSound>(r#""custom""#).is_err());
+    }
 
     #[tokio::test]
     async fn builtin_sounds_survive_preference_round_trip() {

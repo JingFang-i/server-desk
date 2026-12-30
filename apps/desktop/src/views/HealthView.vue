@@ -4,10 +4,13 @@ import { NButton, NEmpty, NIcon, NInput, NSelect, NSpin, useMessage } from "naiv
 import { ChevronForwardOutline, RadioOutline, RefreshOutline, ScanOutline, SearchOutline, ServerOutline, TimeOutline } from "@vicons/ionicons5";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { eligible, healthApi, healthLabels, type HealthOverview, type HealthServer } from "../api/health";
+import { useSpatialStore } from "../stores/spatial";
+import type { GridHealthInfo } from "../components/ServerOpticalGrid.vue";
 import HealthReport from "../components/HealthReport.vue";
 import HealthWatch from "../components/HealthWatch.vue";
 
 const emit = defineEmits<{ server: [id?: string]; task: [id: string]; settings: []; investigate: [id: string] }>();
+const spatial = useSpatialStore();
 const message = useMessage();
 const overview = shallowRef<HealthOverview>();
 const error = ref(false);
@@ -130,6 +133,22 @@ async function refresh() {
     overview.value = data;
     fetchedAt.value = Date.now();
     error.value = false;
+    const map: Record<string, GridHealthInfo> = {};
+    for (const s of data.servers) {
+      const latest = s.latest;
+      if (!latest) continue;
+      const load = latest.metrics.load;
+      const memory = latest.metrics.memory;
+      const disk = latest.metrics.disk;
+      map[s.id] = {
+        highLoad: latest.level === "critical" || (load != null && load >= 80) || (memory != null && memory >= 85) || (disk != null && disk >= 90),
+        level: latest.level,
+        load,
+        memory,
+        disk,
+      };
+    }
+    spatial.mergeHealthMap(map);
     if (!groups.value.some(o => o.value === group.value)) group.value = null;
   } catch {
     if (disposed || ticket !== version) return;

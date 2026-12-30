@@ -121,7 +121,7 @@ async function openMain() {
     await api.showMainWindow(item ? "approval:" + item.id : "approvals");
     emit("back");
   } catch {
-    error.value = "无法打开审批中心";
+    error.value = "无法打开审批窗口";
   }
 }
 
@@ -222,7 +222,7 @@ onUnmounted(() => {
           <b>文件变更</b>
           <pre dir="ltr" class="changes">{{ active.preview.changes }}</pre>
         </template>
-        <p v-if="active.preview?.truncated" class="warning">预览已截断，请到审批中心核对后决定。</p>
+        <p v-if="active.preview?.truncated" class="warning">预览已截断，请到主窗口审批后决定。</p>
       </div>
       <div v-else class="placeholder" role="status">
         <button v-if="!focused" @click="focus">点击面板查看待审批请求</button>
@@ -247,7 +247,7 @@ onUnmounted(() => {
       </footer>
     </div>
     <div class="dock">
-      <button class="center" aria-label="审批中心" @click="openMain">审批中心<OpenOutline /></button>
+      <button class="center" aria-label="查看审批" @click="openMain">查看审批<OpenOutline /></button>
       <div v-if="rows.length > 1" class="pager">
         <button aria-label="上一条审批" :disabled="blocked" @click="step(-1)"><ChevronBackOutline /></button>
         <span>{{ position + 1 }} / {{ rows.length }}</span>

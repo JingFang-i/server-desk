@@ -34,7 +34,8 @@ async function serveInMemory(context) {
 }
 
 // 只模拟原生接口。两个窗口各自挂载生产组件，任务起止和锁定消息由前端实际发送。
-function installTauri({ label, mode = "classic", deferNear = false, chime = null, legacyChime }) {
+function installTauri({ label, mode = "classic", deferNear = false, chime = null, legacyChime, platform }) {
+  if (platform) Object.defineProperty(navigator, "platform", { value: platform });
   if (legacyChime) localStorage.setItem("serverdesk.alertChime.v2", legacyChime);
   const servers = ["A", "B"].map(id => ({
     id, name: "测试节点 " + id, host: id.toLowerCase() + ".invalid", port: 22, username: "demo",
@@ -96,7 +97,7 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
       receive("approvals-updated");
     },
     alerts, interrupted: false, deferSummary: false,
-    chimeCalls: [], rejectChimeSave: false, rejectPreview: false,
+    chimeCalls: [], petSounds: [], rejectChimeSave: false, rejectPreview: false,
     expandFailures: 0, rejectCompact: false, statusAttempts: 0, rejectNextStatus: false, deferVault: false,
     approval(show, extra = {}) {
       approvals = show ? [{ id: "pending", revision: 0, serverName: "测试节点", command: "测试请求",
@@ -146,9 +147,17 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
         case "health_set_watch":
         case "health_diagnose":
           return window.fixture.inspect(command, args);
-        case "ssh_status": return servers.map(s => ({
-          serverId: s.id, status: s.id === "A" && window.fixture.interrupted ? "interrupted" : "connected",
-        }));
+        case "ssh_status": return servers
+          .filter(s => !window.fixture.disconnected?.includes(s.id))
+          .map(s => ({
+            serverId: s.id, status: s.id === "A" && window.fixture.interrupted ? "interrupted" : "connected",
+          }));
+        case "ssh_disconnect":
+          window.fixture.disconnected = [...(window.fixture.disconnected ?? []), args.serverId];
+          return null;
+        case "ssh_connect":
+          window.fixture.disconnected = (window.fixture.disconnected ?? []).filter(id => id !== args.serverId);
+          return null;
         case "ssh_exec":
           return new Promise(resolve => requests.set(args.serverId, { id: args.taskId, resolve }));
         case "audit_failures": return 0;
@@ -197,6 +206,10 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
           if (window.fixture.rejectChimeSave) throw new Error("无法保存");
           chime = args.chime;
           window.fixture.chimeCalls.push(["保存", chime]);
+          return;
+        case "play_pelican_sound":
+          window.fixture.petSounds.push(args.sound);
+          if (window.fixture.rejectPetSound) throw new Error("没有可用的音频设备");
           return;
         case "play_alert_sound":
           window.fixture.chimeCalls.push(["试听", chime]);
@@ -265,6 +278,8 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
         case "ai_review_recent":
           if (window.fixture.reviewReadFailed) throw new Error("模拟审查记录读取失败");
           return window.fixture.reviews?.slice(0, args.limit) ?? [];
+        case "ai_review_by_request":
+          return (window.fixture.reviewsByRequest?.[args.requestId]) ?? [];
         case "ai_review_test":
           window.fixture.testConfig = args.config;
           if (window.fixture.deferReviewTest) {
@@ -274,6 +289,7 @@ function installTauri({ label, mode = "classic", deferNear = false, chime = null
           return window.fixture.testReview;
         case "ai_review_save":
           window.fixture.lowRiskChange = [args.config.lowRiskManualApproval, args.lowRiskAcknowledged];
+          window.fixture.dangerOnlyChange = [args.config.approvalThreshold, args.dangerOnlyAcknowledged];
           if (window.fixture.rejectReviewSave) throw new Error("模拟审批设置保存失败");
           window.fixture.savedReview = args.config;
           window.fixture.keyChange = [args.savedAction, args.clearKey, !!args.apiKey];
@@ -355,6 +371,26 @@ async function checkBicycle(page, riding = false) {
       .filter(part => getComputedStyle(part).animationName !== "none").length === 5);
     await page.emulateMedia({ reducedMotion: "reduce" });
   }
+}
+
+async function checkLinuxPetAudio(context) {
+  const pet = await context.newPage();
+  await pet.setViewportSize({ width: 132, height: 112 });
+  await pet.addInitScript(installTauri, { label: "activity-float", platform: "Linux x86_64" });
+  await pet.goto(origin);
+  await pet.locator(".bell-hit").waitFor();
+  assert.equal(await pet.locator("audio").count(), 0, "Linux 首次绘制不能加载 WebKit 音频");
+  assert.deepEqual(await pet.evaluate(() => window.fixture.petSounds), []);
+  await pet.evaluate(() => { window.fixture.rejectPetSound = true; });
+  await pet.locator(".bell-hit").click();
+  await pet.evaluate(() => { window.fixture.rejectPetSound = false; });
+  await pet.locator(".pelican-call").click();
+  await pet.locator(".bell-hit").click();
+  assert.deepEqual(await pet.evaluate(() => window.fixture.petSounds), ["bell", "call", "bell"]);
+  assert.deepEqual(await pet.evaluate(() => window.fixture.chimeCalls), [], "车铃不能读取或改动审批音效");
+  await checkBicycle(pet);
+  await pet.close();
+  console.log("通过 · Linux 鹈鹕不预加载媒体，播放失败后仍可互动且保留完整自行车");
 }
 
 async function checkCompact(pelican) {
@@ -470,7 +506,10 @@ async function checkReceipts(main, pelican) {
   await tasks.filter({ hasText: "测试节点 B" }).getByText("远端结果未知").waitFor();
   await tasks.filter({ hasText: "测试节点 A" }).getByText("已完成").waitFor();
   assert.equal(await tasks.count(), 2);
-  console.log("通过 · A 的延迟回执不影响 B，未知结果同步到任务中心和鹈鹕");
+  await pelican.locator(".alert-dismiss").click();
+  await pelican.locator(".alert-dismiss").waitFor({ state: "detached" });
+  await checkStatus(pelican, "connected", 2);
+  console.log("通过 · A 的延迟回执不影响 B，未知结果同步到任务中心和鹈鹕，点击红叹号可消除");
 
   await nav("服务器");
   await start("A");
@@ -927,7 +966,7 @@ async function checkShortcuts(main, pelican) {
   assert.equal(await pelican.locator(".approval-command").count(), 0);
   await pelican.locator(".ask").click();
   await pelican.evaluate(() => window.dispatchEvent(new Event("focus")));
-  const item = pelican.getByRole("button", { name: "审批中心", exact: true });
+  const item = pelican.getByRole("button", { name: "查看审批", exact: true });
   await pelican.locator(".approval-command").filter({ hasText: "测试请求" }).waitFor();
   await pelican.getByText("静态规则 · curl").waitFor();
   await main.evaluate(() => window.fixture.approval(true, {
@@ -935,7 +974,7 @@ async function checkShortcuts(main, pelican) {
     aiNote: { verdict: "allow", risk: "low", reason: "示例查询", cached: false },
   }));
   await item.click();
-  const card = main.locator(".approval-item.is-target:focus").filter({ hasText: "测试请求" });
+  const card = main.locator(".nexus-approval-portal .approval-item.is-target:focus").filter({ hasText: "测试请求" });
   await card.getByText("静态规则 · curl").waitFor();
   await card.getByText("AI 未发现额外风险").waitFor();
   await card.getByText(/本机规则要求审批，低风险自动执行设置不适用/).waitFor();
@@ -946,7 +985,7 @@ async function checkShortcuts(main, pelican) {
   }));
   await card.getByText("示例写入").waitFor();
   assert.equal(await card.getByText("AI 建议人工确认").count(), 1, "原因与模型判定相同时不应重复标签");
-  console.log("通过 · 审批中心区分规则与模型意见，聚焦的鹈鹕气泡也显示审批原因");
+  console.log("通过 · AI 核心中枢审批浮窗区分规则与模型意见，聚焦的鹈鹕气泡也显示审批原因");
   await main.evaluate(() => window.fixture.approval(false));
   await pelican.bringToFront();
   await pelican.locator(".ask").click();
@@ -981,6 +1020,9 @@ async function checkNativeChime(context) {
   await main.addInitScript(installTauri, { label: "main", chime: "bubble", legacyChime: "coin" });
   await main.goto(origin);
   await main.waitForFunction(() => window.fixture.chimeCalls.length > 0);
+  // 切到非服务器页以验证右上角 ApprovalAlert 通知（在服务器页审批直接从 AI 核心中枢光球冒出）。
+  await main.locator("nav").getByRole("button", { name: "任务中心" }).click();
+  await main.locator(".tasks-page").waitFor();
   await main.evaluate(() => window.fixture.approval(true, {
     approvalReason: "静态规则 · mount",
     aiNote: { verdict: "pending", risk: null, reason: "模型审查中", cached: false },
@@ -1023,8 +1065,9 @@ async function checkApprovalFailures(context) {
   const main = await context.newPage();
   await main.addInitScript(installTauri, { label: "main", chime: "off" });
   await main.goto(origin);
-  await main.locator("nav").getByRole("button", { name: "审批中心" }).click();
-  const area = main.locator(".approvals-page");
+  assert.equal(await main.locator("nav").getByRole("button", { name: "审批中心" }).count(), 0, "左侧导航不应再显示审批中心");
+  await main.locator(".nexus-plaque").click();
+  const area = main.locator(".nexus-approval-portal.approvals-page");
   await area.getByText("暂无待审批请求").waitFor();
   const retry = area.getByRole("button", { name: "刷新" });
   const approve = area.getByRole("button", { name: "批准执行" });
@@ -1065,7 +1108,7 @@ async function checkApprovalFailures(context) {
   await main.evaluate(() => window.fixture.finishApprovals());
   assert.equal(await main.evaluate(() => window.fixture.decisions.length), 0);
   await area.getByRole("button", { name: "拒绝" }).click();
-  await area.getByText("暂无待审批请求").waitFor();
+  await area.waitFor({ state: "detached" });
   assert.deepEqual(await main.evaluate(() => window.fixture.decisions), [{ id: "pending", approve: false, revision: 1 }]);
   const click = name => area.getByRole("button", { name, exact: true }).click();
   await main.evaluate(() => window.fixture.approval(true, { id: "repeat", command: "df -h", rememberCount: 1 }));
@@ -1078,9 +1121,11 @@ async function checkApprovalFailures(context) {
   assert.equal(await main.evaluate(() => window.fixture.decisions.length), 1);
   await click("总是允许");
   await click("确认总是允许");
-  await area.getByText("暂无待审批请求").waitFor();
+  await area.waitFor({ state: "detached" });
   assert.deepEqual(await main.evaluate(() => window.fixture.decisions.at(-1)),
     { id: "repeat", revision: 1, approve: true, alwaysAllow: true });
+  await main.locator(".nexus-plaque").click();
+  await area.getByText("暂无待审批请求").waitFor();
   await click("长期授权");
   const grants = main.locator(".command-grants");
   await grants.getByText("df -h").waitFor();
@@ -1580,6 +1625,7 @@ async function checkAccountAndHistory(context) {
   const nav = name => main.locator("nav").getByRole("button", { name, exact: true }).click();
   const button = name => main.getByRole("button", { name, exact: true });
   const field = name => main.getByLabel(name, { exact: true });
+  await main.getByRole("button", { name: "列表视图", exact: true }).click();
   for (const i of [0, 1]) {
     const node = main.locator(".tree-server").nth(i);
     await node.hover();
@@ -1862,7 +1908,209 @@ async function checkBubbles(context) {
   console.log("通过 · 长命令与变更滚动核对，长目标完整展示，锁定或超时清空，截断预览无法直接批准");
 }
 
-const browser = await chromium.launch({ args: ["--mute-audio"] });
+async function checkDangerOnlyAndPipeline(context) {
+  const main = await context.newPage();
+  await main.addInitScript(installTauri, { label: "main" });
+  await main.goto(origin);
+  await main.locator("nav").getByRole("button", { name: "设置" }).click();
+  const area = main.locator("#sec-review");
+  const dangerSwitch = area.getByRole("switch", { name: "仅高危命令转人工审批" });
+  const enabledSwitch = area.getByRole("switch", { name: "启用 AI 审查" });
+  const save = area.getByRole("button", { name: "保存 AI 审查配置" });
+  const confirm = main.getByRole("button", { name: "我已了解风险，确认开启" });
+  await dangerSwitch.waitFor();
+  assert.equal(await dangerSwitch.getAttribute("aria-checked"), "false");
+  await dangerSwitch.click();
+  await main.getByText("权限边界说明", { exact: true }).waitFor();
+  await main.getByRole("button", { name: "取消", exact: true }).click();
+  await confirm.waitFor({ state: "hidden" });
+  assert.equal(await dangerSwitch.getAttribute("aria-checked"), "false");
+  await dangerSwitch.click();
+  await confirm.click();
+  assert.equal(await dangerSwitch.getAttribute("aria-checked"), "true");
+  await save.click();
+  assert.deepEqual(await main.evaluate(() => window.fixture.dangerOnlyChange), ["dangerous_only", true]);
+  await enabledSwitch.click();
+  await save.click();
+  await enabledSwitch.click();
+  assert.equal(await dangerSwitch.getAttribute("aria-checked"), "false", "重新启用 AI 审查后应恢复保守默认");
+
+  // 任务中心 5 阶段流水线与 AI 审查过程可视化
+  await main.evaluate(() => {
+    const id = "vis-demo-1";
+    const ts = new Date().toISOString();
+    window.fixture.receive("tool-activity", {
+      id, phase: "start", tool: "exec_command", server: "生产节点 A", detail: "curl -fsS http://127.0.0.1:8080/health",
+    });
+    window.fixture.receive("task-stage", {
+      requestId: id, stage: "gate", status: "passed", title: "接入校验通过", summary: "检查通过", ts,
+    });
+    window.fixture.receive("task-stage", {
+      requestId: id, stage: "static_guard", status: "warn", title: "静态规则需确认", summary: "静态规则 · curl", ts,
+      meta: { staticVerdict: "approval", contextual: true },
+    });
+    window.fixture.receive("task-stage", {
+      requestId: id, stage: "ai_review", status: "running", title: "AI 审查中", summary: "模型 deepseek-chat", ts,
+      meta: { model: "deepseek-chat", staticVerdict: "approval", threshold: "dangerous_only" },
+    });
+  });
+  await main.locator(".activity-track").getByText(/AI 审查中/).waitFor();
+  await main.locator("nav").getByRole("button", { name: "任务中心" }).click();
+  await main.locator(".tasks-page").getByRole("region", { name: "任务执行流水线" }).waitFor();
+  await main.locator(".tasks-page").getByRole("region", { name: "AI 审查过程" }).waitFor();
+  await main.locator(".tasks-page").getByText("推理中…").waitFor();
+
+  await main.evaluate(() => {
+    const id = "vis-demo-1";
+    const ts = new Date().toISOString();
+    window.fixture.reviewsByRequest = {
+      [id]: [{
+        id: 1, ts, requestId: id, tool: "exec_command", serverName: "生产节点 A",
+        commandDigest: "curl -fsS http://127.0.0.1:8080/health",
+        staticVerdict: "approval", aiVerdict: "allow", finalVerdict: "allow",
+        risk: "low", reason: "只读本机 HTTP 健康检查", categories: [],
+        model: "deepseek-chat", latencyMs: 320, tokensIn: 180, tokensOut: 32,
+        attempts: 1, tokenBudget: 1024, budgetRetried: false, cached: false, error: "",
+      }],
+    };
+    window.fixture.receive("task-stage", {
+      requestId: id, stage: "ai_review", status: "passed", title: "AI 自动放行",
+      summary: "只读本机 HTTP 健康检查", ts,
+      meta: {
+        staticVerdict: "approval", aiVerdict: "allow", finalVerdict: "allow",
+        risk: "low", model: "deepseek-chat", latencyMs: 320, tokensIn: 180, tokensOut: 32,
+        attempts: 1, tokenBudget: 1024, policyMode: "ai_cleared", threshold: "dangerous_only",
+      },
+    });
+    window.fixture.receive("task-stage", {
+      requestId: id, stage: "approval", status: "skipped", title: "AI 核验免审",
+      summary: "仅高危模式下 AI 确认安全，已跳过人工审批", ts,
+    });
+    window.fixture.receive("task-stage", {
+      requestId: id, stage: "execute", status: "passed", title: "执行完成",
+      summary: "success · 退出码 0", ts,
+    });
+    window.fixture.receive("tool-activity", {
+      id, phase: "done", tool: "exec_command", server: "生产节点 A",
+      detail: "curl -fsS http://127.0.0.1:8080/health", ok: true, status: "success",
+    });
+  });
+  await main.locator(".tasks-page").getByText("AI 核验通过·已免审").waitFor();
+  await main.locator(".tasks-page .node-badge", { hasText: "AI 核验免审" }).waitFor();
+  await main.locator(".tasks-page .xray-reason", { hasText: "只读本机 HTTP 健康检查" }).waitFor();
+  await main.locator(".tasks-page").getByText("320 ms").waitFor();
+  await main.close();
+  console.log("通过 · 仅高危转人工开关确认流程与任务中心 5 阶段/AI 审查过程可视化");
+}
+
+async function checkSpatialServerRoom3D(context) {
+  const main = await context.newPage();
+  await main.setViewportSize({ width: 1280, height: 800 });
+  await main.addInitScript(() => localStorage.removeItem("serverdesk.serversView"));
+  await main.addInitScript(installTauri, { label: "main" });
+  await main.goto(origin);
+  const stage = main.locator(".server-room-stage");
+  await stage.waitFor();
+  await main.waitForFunction(() => document.querySelector(".server-room-stage")?.getAttribute("data-stage-mode") === "interactive");
+  const isFallback = await stage.getAttribute("data-renderer") === "fallback";
+  if (isFallback) {
+    await main.locator(".optical-grid-pane").waitFor();
+    const cards = main.locator(".optical-card");
+    assert.equal(await cards.count(), 2, "降级光学网格视图应渲染全部测试服务器");
+  } else {
+    await main.locator(".rack-plaque").first().waitFor();
+    const blades = main.locator(".blade-plate");
+    await blades.first().waitFor();
+    assert.equal(await blades.count(), 2, "3D 机房应渲染全部测试服务器刀片");
+    assert.equal(await stage.getAttribute("data-connected-fibers"), "2", "两台已连接服务器均应建立 3D 发光光纤");
+    assert.equal(await main.locator(".detail-name").isVisible(), false, "进入服务器页不应默认打开服务器详情");
+    assert.equal(await main.locator("nav").getByRole("button", { name: "审批中心" }).count(), 0, "左侧导航不应再保留审批中心");
+    await main.waitForFunction(() => document.querySelector(".server-room-stage")?.getAttribute("data-pelican-patrol") === "active");
+    assert.equal(await main.locator(".pelican-patrol-pill").count(), 0, "3D 巡查鹈鹕不应展示常驻文字说明气泡");
+    // 点击机柜铭牌进入正面独显聚焦视角，验证仅当前机架铭牌可见，再点击「返回全景」恢复全景
+    await main.locator(".rack-plaque-btn").first().click();
+    await main.waitForFunction(() => Boolean(document.querySelector(".server-room-stage")?.getAttribute("data-focused-rack")));
+    await main.locator(".rack-focus-bar").waitFor();
+    assert.equal(await main.locator(".rack-plaque").evaluateAll(els => els.filter(el => el.style.opacity !== "0").length), 1, "聚焦单机架时应仅显示当前机架铭牌");
+    await main.getByRole("button", { name: "返回全景", exact: true }).click();
+    await main.waitForFunction(() => document.querySelector(".server-room-stage")?.getAttribute("data-focused-rack") === "");
+    // 推送新审批时应直接从「AI 核心中枢」光球冒出浮窗，收起后点击光球铭牌可重新展开
+    await main.evaluate(() => window.fixture.approval(true, { id: "nexus-pop", serverName: "测试节点 B", command: "systemctl status nginx" }));
+    const portal = main.locator(".nexus-approval-portal");
+    await portal.getByText("systemctl status nginx").waitFor();
+    await portal.getByRole("button", { name: "收起审批窗口" }).click();
+    await portal.waitFor({ state: "detached" });
+    await main.locator(".nexus-plaque.is-warn").click();
+    await portal.getByText("systemctl status nginx").waitFor();
+    await portal.getByRole("button", { name: "收起审批窗口" }).click();
+    await portal.waitFor({ state: "detached" });
+    await main.evaluate(() => window.fixture.approval(false));
+    // 点击刀片 B 触发选中抽拉、自动聚焦对应机架与详情展开
+    const bladeB = blades.filter({ hasText: "测试节点 B" });
+    await bladeB.click();
+    await main.locator(".blade-plate.is-pulled").filter({ hasText: "测试节点 B" }).waitFor();
+    await main.waitForFunction(() => Boolean(document.querySelector(".server-room-stage")?.getAttribute("data-focused-rack")));
+    await main.locator(".detail-name").filter({ hasText: "测试节点 B" }).waitFor();
+    // 切换刀片 A 连接开关断开，实时减少连接光纤数量
+    const toggleA = blades.filter({ hasText: "测试节点 A" }).getByRole("switch");
+    await toggleA.click();
+    await main.waitForFunction(() => document.querySelector(".server-room-stage")?.getAttribute("data-connected-fibers") === "1");
+    // 触发 AI MCP 实时脉冲
+    await main.evaluate(() => {
+      window.fixture.receive("tool-activity", {
+        id: "pulse-demo-1", phase: "start", tool: "exec_command", server: "测试节点 B", detail: "uptime",
+      });
+    });
+    await main.waitForFunction(() => document.querySelector(".server-room-stage")?.getAttribute("data-pulsing") === "true");
+    // 900x600 窄窗无横向溢出
+    await main.setViewportSize({ width: 900, height: 600 });
+    assert(await main.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "900x600 窗口不应出现横向滚动条");
+  }
+  // 切换到任务中心后 3D 舞台进入 ambient 环境模式，且页面容器必须完全可见（opacity=1）
+  await main.locator("nav").getByRole("button", { name: "任务中心", exact: true }).click();
+  await main.locator(".tasks-page").waitFor();
+  await main.waitForFunction(() => document.querySelector(".server-room-stage")?.getAttribute("data-stage-mode") === "ambient");
+  await main.waitForFunction(() => {
+    const el = document.querySelector(".tasks-page");
+    return el && getComputedStyle(el).opacity === "1";
+  });
+  // 锁定保险库后进入 locked 匿名模式且 DOM 不泄露任何服务器名或待审批内容
+  await main.evaluate(() => window.fixture.approval(true, { id: "lock-check", serverName: "测试节点 A", command: "cat /etc/hosts" }));
+  await main.locator("nav").getByRole("button", { name: "服务器", exact: true }).click();
+  await main.locator(".nexus-approval-portal").waitFor();
+  await main.locator(".nav-lock").click();
+  await main.waitForFunction(() => document.querySelector(".server-room-stage")?.getAttribute("data-stage-mode") === "locked");
+  assert.equal(await main.locator(".blade-plate, .rack-plaque, .nexus-approval-portal, .pelican-patrol-pill").count(), 0, "锁屏状态下不得渲染任何机柜、服务器面板、审批浮窗或巡查气泡");
+  const bodyText = await main.locator("body").innerText();
+  assert(!bodyText.includes("测试节点 A") && !bodyText.includes("测试节点 B") && !bodyText.includes("cat /etc/hosts"), "锁屏状态下不得泄露服务器名称或待审批命令");
+  await main.close();
+  console.log(`通过 · 3D 机房空间舞台（${isFallback ? "fallback 降级模式" : "WebGL 3D 模式"}）、刀片抽拉/开关/光纤脉冲、ambient 切换及锁屏匿名隔离正常`);
+}
+
+async function checkWindowsDropdownMenu(context) {
+  const winPage = await context.newPage();
+  await winPage.setViewportSize({ width: 1280, height: 800 });
+  await winPage.addInitScript(installTauri, { label: "main", platform: "Win32" });
+  await winPage.goto(origin);
+  const trigger = winPage.locator(".app-menu .menu-trigger");
+  await trigger.waitFor();
+  await trigger.click();
+  const panel = winPage.locator("#win-app-menu.menu-panel");
+  await panel.waitFor();
+  const items = panel.locator("button[role='menuitem']");
+  assert.equal(await items.count(), 3, "Windows 下拉菜单应包含 3 个操作项");
+  const rects = await items.evaluateAll(els => els.map(el => el.getBoundingClientRect().toJSON()));
+  assert(rects[1].top >= rects[0].bottom - 1 && rects[2].top >= rects[1].bottom - 1, "Windows 菜单项应纵向堆叠为下拉菜单");
+  await winPage.keyboard.press("Escape");
+  await panel.waitFor({ state: "detached" });
+  await winPage.close();
+  console.log("通过 · Windows 右上角下拉菜单垂直展开、层级正常且可用 Esc 收起");
+}
+
+const browser = await chromium.launch({
+  executablePath: process.env.PLAYWRIGHT_CHROME_PATH || undefined,
+  args: ["--mute-audio"],
+});
 try {
   const context = await browser.newContext({ locale: "zh-CN", reducedMotion: "reduce", serviceWorkers: "block" });
   const errors = [];
@@ -1871,6 +2119,7 @@ try {
   await serveInMemory(context);
   await checkLowRisk(context);
   await checkAccountAndHistory(context);
+  await checkLinuxPetAudio(context);
   await checkBubbles(context);
   const pelican = await context.newPage();
   await pelican.setViewportSize({ width: 216, height: 156 });
@@ -1896,6 +2145,9 @@ try {
   await checkHealth(context);
   await checkWorkbench(context);
   await checkNativeChime(context);
+  await checkDangerOnlyAndPipeline(context);
+  await checkSpatialServerRoom3D(context);
+  await checkWindowsDropdownMenu(context);
   assert.deepEqual(errors, [], "页面出现未处理异常");
 } finally {
   await browser.close();

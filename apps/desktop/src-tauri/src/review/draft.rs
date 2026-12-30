@@ -98,6 +98,7 @@ impl Reviewer {
                             generation,
                             command,
                             mode,
+                            state: None,
                         },
                         &cfg,
                         key,

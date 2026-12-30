@@ -48,7 +48,7 @@ onUnmounted(() => {alive=false;});
         <div v-else-if="!valid" class="blocked">预演已过期或目标配置已变更，请关闭后重新检查。</div>
         <ol v-if="plan.steps.length"><li v-for="step in plan.steps" :key="step">{{ step }}</li></ol>
         <div class="impact">{{ plan.impact }}</div>
-        <span v-if="valid" class="expiry">预演在 {{ time(plan.expiresAt) }} 前有效，仅限一次。提交后仍须在审批中心批准。</span>
+        <span v-if="valid" class="expiry">预演在 {{ time(plan.expiresAt) }} 前有效，仅限一次。提交后仍须在审批窗口批准。</span>
       </template>
     </div>
     <template #footer>

@@ -2,15 +2,21 @@
 import { computed, onUnmounted, ref, watch } from "vue";
 import { NAlert, NButton, NEmpty, NIcon, NInput, NTag } from "naive-ui";
 import { RefreshOutline, SearchOutline, TimeOutline } from "@vicons/ionicons5";
-import { api, type AuditEntry } from "../api";
+import { api, type AuditEntry, type ReviewEntry } from "../api";
 import { reviewOutcome } from "../api/review";
+import { buildTaskPipeline } from "../api/taskPipeline";
 import { callOutcome } from "../api/callOutcome";
-import { activityLabel, sizeLabel, toolLabel, useActivityStore, type ActivityItem } from "../stores/activity";
+import { activityLabel, currentStageText, sizeLabel, toolLabel, useActivityStore, type ActivityItem } from "../stores/activity";
+import { useSpatialStore } from "../stores/spatial";
+import { useServersStore } from "../stores/servers";
+import TaskPipeline from "../components/TaskPipeline.vue";
 import TransferProgress from "../components/TransferProgress.vue";
 
 const props = defineProps<{ taskId?: string }>();
 const emit = defineEmits<{ openBackup: [id: string]; approvals: []; audit: []; server: [id: string] }>();
 const activity = useActivityStore();
+const spatial = useSpatialStore();
+const servers = useServersStore();
 const selectedId = ref("");
 const query = ref("");
 const filter = ref("全部");
@@ -22,13 +28,32 @@ const rows = computed(() => activity.entries.filter(item => {
   return [item.server, toolLabel(item), item.id].join(" ").toLowerCase().includes(query.value.trim().toLowerCase());
 }));
 const selected = computed(() => activity.entries.find(item => item.id === selectedId.value));
+const selectedLiveStages = computed(() => selectedId.value ? activity.stages[selectedId.value] ?? [] : []);
 const records = ref<AuditEntry[]>([]);
+const reviews = ref<ReviewEntry[]>([]);
 const loading = ref(false);
 const error = ref(false);
 const now = ref(Date.now());
 let version = 0;
-const timer = window.setInterval(() => { now.value = Date.now(); }, 1000);
-onUnmounted(() => { version++; window.clearInterval(timer); });
+const timer = window.setInterval(() => {
+  if (activity.runningCount > 0) now.value = Date.now();
+}, 1000);
+onUnmounted(() => {
+  version++;
+  window.clearInterval(timer);
+  spatial.highlightedServerId = null;
+});
+function miniDots(item: ActivityItem) {
+  return buildTaskPipeline({
+    task: item,
+    liveStages: activity.stages[item.id] ?? [],
+    auditRecords: item.id === selectedId.value ? records.value : [],
+    reviewRecords: item.id === selectedId.value ? reviews.value : [],
+  });
+}
+function rowBadge(item: ActivityItem) {
+  return currentStageText(item, activity.stages) || activityLabel(item);
+}
 function clock(ts: string) { return new Date(ts).toLocaleTimeString("zh-CN", { hour12: false }); }
 function duration(item: ActivityItem) {
   const ms = Math.max(0, (item.running ? now.value : Date.parse(item.ts)) - item.startedAt);
@@ -70,8 +95,17 @@ async function refresh() {
   loading.value = true;
   error.value = false;
   try {
-    const result = await api.auditPage(1, 200, undefined, undefined, undefined, { requestId });
-    if (current === version) records.value = result.entries.filter(row => row.requestId === requestId).reverse();
+    const [auditRes, reviewRes] = await Promise.allSettled([
+      api.auditPage(1, 200, undefined, undefined, undefined, { requestId }),
+      api.aiReviewByRequest(requestId),
+    ]);
+    if (current !== version) return;
+    if (auditRes.status === "fulfilled") {
+      records.value = auditRes.value.entries.filter(row => row.requestId === requestId).reverse();
+    } else {
+      error.value = true;
+    }
+    reviews.value = reviewRes.status === "fulfilled" ? reviewRes.value : [];
   } catch {
     if (current === version) error.value = true;
   } finally {
@@ -85,7 +119,12 @@ watch(() => props.taskId, id => {
 }, { immediate: true });
 watch(rows, list => { if (!selectedId.value && list.length) selectedId.value = list[0].id; });
 watch([filter, query], () => { selectedId.value = rows.value[0]?.id ?? ""; });
-watch(selectedId, () => { records.value = []; void refresh(); }, { immediate: true });
+watch(selectedId, () => { records.value = []; reviews.value = []; void refresh(); }, { immediate: true });
+watch([selected, () => servers.servers], ([item]) => {
+  if (!item) { spatial.highlightedServerId = null; return; }
+  const id = item.serverId || servers.servers.find((s) => s.name === item.server)?.id || null;
+  spatial.highlightedServerId = id;
+}, { immediate: true });
 watch(() => selected.value?.running, (running, before) => {
   if (before && !running) void refresh();
 });
@@ -112,8 +151,14 @@ watch(() => selected.value?.running, (running, before) => {
             <template #extra><n-button size="small" @click="emit('audit')">查找历史审计</n-button></template>
           </n-empty>
           <button v-for="item in rows" :key="item.id" class="task" :aria-pressed="selectedId === item.id" @click="selectedId = item.id">
-            <span class="row"><strong>{{ toolLabel(item) }}</strong><n-tag size="small" :type="tone(item)" :bordered="false">{{ activityLabel(item) }}</n-tag></span>
-            <span class="row"><span class="target">{{ item.manual ? '手动' : 'AI' }} · {{ item.server || '全局' }}</span><time>{{ clock(item.ts) }}</time></span>
+            <span class="row"><strong>{{ toolLabel(item) }}</strong><n-tag size="small" :type="tone(item)" :bordered="false">{{ rowBadge(item) }}</n-tag></span>
+            <span class="row">
+              <span class="target">{{ item.manual ? '手动' : 'AI' }} · {{ item.server || '全局' }}</span>
+              <span class="mini-pipeline" aria-hidden="true">
+                <i v-for="dot in miniDots(item)" :key="dot.id" :class="`dot-${dot.status}`" :title="`${dot.label}：${dot.badge}`" />
+              </span>
+              <time>{{ clock(item.ts) }}</time>
+            </span>
           </button>
         </div>
       </section>
@@ -133,11 +178,17 @@ watch(() => selected.value?.running, (running, before) => {
             <template v-if="selected.bytes != null && !selected.running"> · {{ sizeLabel(selected.bytes) }}</template>
           </p>
           <code>{{ selectedId }}</code>
+          <TaskPipeline
+            :task="selected"
+            :live-stages="selectedLiveStages"
+            :audit-records="records"
+            :review-records="reviews"
+          />
           <TransferProgress v-if="selected?.running && selected.tool.startsWith('sftp_')" :key="selected.id" :task="selected" />
           <n-alert v-if="selected?.status === 'unknown' || selected?.status === 'timeout'" type="warning">请先核对远端实际状态，避免重复执行。</n-alert>
           <div class="actions">
             <n-button v-if="selected?.serverId || target?.serverId" size="small" secondary @click="emit('server', selected?.serverId || target?.serverId || '')">定位服务器</n-button>
-            <n-button v-if="selected?.running && !selected.manual || hasApproval" size="small" secondary @click="emit('approvals')">审批中心</n-button>
+            <n-button v-if="selected?.running && !selected.manual || hasApproval" size="small" secondary @click="emit('approvals')">处理审批</n-button>
           </div>
           <h3>操作与审计</h3>
           <n-alert v-if="error" type="error">暂时无法读取审计，请刷新重试。</n-alert>
@@ -176,7 +227,14 @@ header span, .row:last-child, p, time { color:var(--muted); font-size:13px; }
 .scroll { overflow:auto; min-height:0; }
 .task { display:grid; gap:8px; width:100%; padding:14px 17px; text-align:left; color:var(--text); border-bottom:1px solid var(--line-soft); }
 .task[aria-pressed=true] { box-shadow:inset 3px 0 var(--accent); }
-.target { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.target { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+.mini-pipeline { display:inline-flex; align-items:center; gap:3px; flex:none; }
+.mini-pipeline i { width:6px; height:6px; border-radius:50%; background:var(--line); }
+.mini-pipeline .dot-passed { background:var(--success); }
+.mini-pipeline .dot-running { background:var(--accent); }
+.mini-pipeline .dot-warn { background:var(--warning); }
+.mini-pipeline .dot-blocked, .mini-pipeline .dot-failed { background:var(--danger); }
+.mini-pipeline .dot-skipped { background:transparent; border:1px dashed var(--muted); }
 time { font-variant-numeric:tabular-nums; white-space:nowrap; }
 .detail { padding:18px 20px; overflow-wrap:anywhere; }
 .overview { font-size:18px; }

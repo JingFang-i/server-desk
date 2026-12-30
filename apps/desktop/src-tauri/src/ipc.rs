@@ -313,11 +313,36 @@ async fn run_tracked_call(
         "id": call.id, "phase": "start", "tool": tool, "server": server, "detail": detail,
         "serverId": server_id,
     }));
+    crate::task_trace::emit(
+        state,
+        "gate",
+        if gate.is_ok() { "passed" } else { "blocked" },
+        if gate.is_ok() { "接入校验通过" } else { "接入校验拦截" },
+        match &gate {
+            Ok(()) => "MCP 开关、保险库与速率检查通过",
+            Err(e) => e.as_str(),
+        },
+        Some(serde_json::json!({ "tool": tool })),
+    );
     let mut resp = match gate {
         Err(e) => error_response("rejected", e),
         Ok(()) => run_until_deadline(state, call, tool, args).await,
     };
     let status = resp.status.as_deref().unwrap_or("unknown");
+    let finish_stage_status = match status {
+        "success" => "passed",
+        "partial" | "timeout" | "unknown" => "warn",
+        "rejected" => "blocked",
+        _ => "failed",
+    };
+    crate::task_trace::emit(
+        state,
+        "finish",
+        finish_stage_status,
+        "调用结束",
+        &format!("最终状态：{status}"),
+        Some(serde_json::json!({ "status": status })),
+    );
     if query {
         ops::audit(state, "ai", None, shared::action::MCP_GET_CALL_STATUS, &detail,
             if status == "success" { "ok" } else { status });

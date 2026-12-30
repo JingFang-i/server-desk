@@ -21,6 +21,29 @@ export interface ActivityItem {
   bytes?: number;
 }
 
+export interface TaskStageEvent {
+  requestId: string;
+  stage: "gate" | "static_guard" | "ai_review" | "approval" | "execute" | "finish";
+  status: "running" | "passed" | "warn" | "blocked" | "skipped" | "failed";
+  title: string;
+  summary: string;
+  ts: string;
+  meta?: Record<string, unknown>;
+}
+
+export function currentStageText(
+  item: Pick<ActivityItem, "id" | "running">,
+  stages: Record<string, TaskStageEvent[]>,
+): string {
+  if (!item.running) return "";
+  const list = stages[item.id];
+  if (!list?.length) return "";
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].stage !== "finish" && list[i].title) return list[i].title;
+  }
+  return "";
+}
+
 export function activityLabel(item: ActivityItem) {
   if (item.cancelled) return "已取消";
   if (item.running) return "执行中";
@@ -88,11 +111,13 @@ export function startDesktopTask({ id: serverId, name: server }: { id: string; n
 interface Progress { transferId: string; bytes: number; total: number | null }
 
 const MAX_ENTRIES = 50;
+const MAX_STAGES_PER_TASK = 40;
 let subscribed = false;
 
 export const useActivityStore = defineStore("activity", {
   state: () => ({
     entries: [] as ActivityItem[],
+    stages: {} as Record<string, TaskStageEvent[]>,
   }),
   getters: {
     runningCount: (s) => s.entries.filter((e) => e.running).length,
@@ -109,6 +134,9 @@ export const useActivityStore = defineStore("activity", {
         subscribed = false;
         throw error;
       }
+      await listen<TaskStageEvent>("task-stage", ({ payload }) => {
+        if (isVisible()) this.acceptStage(payload);
+      });
       await listen<Progress>("sftp-progress", ({ payload }) => {
         if (!isVisible()) return;
         const entry = this.entries.find(item => item.id === payload.transferId && item.running);
@@ -116,6 +144,13 @@ export const useActivityStore = defineStore("activity", {
         entry.bytes = payload.bytes;
         entry.total = payload.total;
       });
+    },
+    acceptStage(event: TaskStageEvent) {
+      if (!event?.requestId) return;
+      const list = this.stages[event.requestId] ?? [];
+      list.push(event);
+      if (list.length > MAX_STAGES_PER_TASK) list.splice(0, list.length - MAX_STAGES_PER_TASK);
+      this.stages[event.requestId] = [...list];
     },
     accept(payload: ActivityEvent) {
       const index = this.entries.findIndex(entry => entry.id === payload.id);
@@ -136,10 +171,15 @@ export const useActivityStore = defineStore("activity", {
       if (this.entries.length > MAX_ENTRIES) {
         let finished = 0;
         this.entries = this.entries.filter(entry => entry.running || ++finished <= MAX_ENTRIES);
+        const keep = new Set(this.entries.map(e => e.id));
+        for (const id of Object.keys(this.stages)) {
+          if (!keep.has(id)) delete this.stages[id];
+        }
       }
     },
     clear() {
       this.entries = [];
+      this.stages = {};
     },
   },
 });

@@ -851,6 +851,7 @@ pub fn ai_review_save(
     clear_key: Option<bool>,
     saved_action: Option<crate::review::SavedAction>,
     low_risk_acknowledged: Option<bool>,
+    danger_only_acknowledged: Option<bool>,
 ) -> Result<crate::review::ReviewInfo, String> {
     require_review_access(&window, &state)?;
     use crate::review::KeyUpdate;
@@ -863,6 +864,7 @@ pub fn ai_review_save(
     let options = crate::review::SaveOptions {
         saved_action,
         low_risk_acknowledged: low_risk_acknowledged.unwrap_or(false),
+        danger_only_acknowledged: danger_only_acknowledged.unwrap_or(false),
     };
     let saved = state.reviewer.save_draft(
         &state.store, &state.vault, &state.guard, config, update, options,
@@ -874,8 +876,9 @@ pub fn ai_review_save(
         "ai_review_save",
         &truncate(
             &format!(
-                "AI 审查配置 启用={} 低风险转人工={} 超时={}ms 输出预算={} 截断重试={} 失败策略={} 拒绝策略={} 密钥={}",
+                "AI 审查配置 启用={} 审批模式={} 低风险转人工={} 超时={}ms 输出预算={} 截断重试={} 失败策略={} 拒绝策略={} 密钥={}",
                 saved.enabled,
+                saved.effective_threshold().as_str(),
                 saved.low_risk_manual_approval,
                 saved.timeout_ms,
                 saved.max_tokens,
@@ -931,6 +934,23 @@ pub fn ai_review_recent(
 ) -> Result<Vec<crate::review::ReviewEntry>, String> {
     require_review_access(&window, &state)?;
     let mut entries = state.store.recent_reviews(limit.unwrap_or(20))?;
+    crate::review::with_display_redactor(&state, |redact| {
+        for entry in &mut entries {
+            entry.sanitize(redact);
+        }
+    });
+    Ok(entries)
+}
+
+/// 按请求 ID 查询关联的 AI 审查记录，供任务中心过程回放。
+#[tauri::command]
+pub fn ai_review_by_request(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    request_id: String,
+) -> Result<Vec<crate::review::ReviewEntry>, String> {
+    require_review_access(&window, &state)?;
+    let mut entries = state.store.reviews_by_request(&request_id)?;
     crate::review::with_display_redactor(&state, |redact| {
         for entry in &mut entries {
             entry.sanitize(redact);

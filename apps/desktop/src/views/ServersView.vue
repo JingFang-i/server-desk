@@ -26,21 +26,25 @@ import {
   type FormRules,
 } from "naive-ui";
 import {
-  AddOutline, CheckmarkOutline, ChevronDownOutline, ChevronForwardOutline,
-  ContractOutline, CopyOutline, CreateOutline, ExpandOutline, FlashOutline, FolderOpenOutline,
-  KeyOutline, LayersOutline, PersonOutline, PulseOutline, RefreshOutline, ReorderThreeOutline,
+  AddOutline, CheckmarkOutline, ChevronDownOutline, ChevronForwardOutline, CloseOutline,
+  ContractOutline, CopyOutline, CreateOutline, CubeOutline, ExpandOutline, FlashOutline, FolderOpenOutline,
+  InformationCircleOutline, KeyOutline, LayersOutline, ListOutline, PersonOutline, PulseOutline, RefreshOutline, ReorderThreeOutline,
   SearchOutline, ShieldCheckmarkOutline, SwapVerticalOutline, TerminalOutline,
 } from "@vicons/ionicons5";
 import { baseName, useServerTasks } from "../composables/useServerTasks";
 import TransferProgress from "../components/TransferProgress.vue";
 import { callOutcome } from "../api/callOutcome";
 import ServerRack from "../components/ServerRack.vue";
+import ServerOpticalGrid, { type GridConnState, type GridGroup, type GridHealthInfo } from "../components/ServerOpticalGrid.vue";
 import { api, type AuthMethod, type LayoutItem, type SaveServerInput, type ServerConfig } from "../api";
+import { healthApi } from "../api/health";
 import { open } from "@tauri-apps/plugin-dialog";
 import { matchesServer, useServersStore } from "../stores/servers";
 import { startDesktopTask } from "../stores/activity";
+import { clearSpatialHandlers, registerSpatialHandlers, useSpatialStore } from "../stores/spatial";
 
 const store = useServersStore();
+const spatial = useSpatialStore();
 const message = useMessage();
 const dialog = useDialog();
 
@@ -83,6 +87,37 @@ const connectFailures = reactive(new Map<string, string>());
 const connectingIds = reactive(new Set<string>());
 const disconnectingIds = reactive(new Set<string>());
 const justConnected = ref<string | null>(null);
+const viewMode = ref<"room" | "tree">(localStorage.getItem("serverdesk.serversView") === "tree" ? "tree" : "room");
+function setViewMode(mode: "room" | "tree") {
+  viewMode.value = mode;
+  localStorage.setItem("serverdesk.serversView", mode);
+  if (mode === "room" && !firstServer.value) spatial.stageMode = "interactive";
+  else spatial.stageMode = "ambient";
+}
+const healthMap = ref<Record<string, GridHealthInfo>>({});
+async function refreshHealthSnapshots() {
+  try {
+    const overview = await healthApi.overview();
+    const map: Record<string, GridHealthInfo> = {};
+    for (const s of overview.servers) {
+      const latest = s.latest;
+      if (!latest) continue;
+      const load = latest.metrics.load;
+      const memory = latest.metrics.memory;
+      const disk = latest.metrics.disk;
+      const highLoad =
+        latest.level === "critical" ||
+        (load != null && load >= 80) ||
+        (memory != null && memory >= 85) ||
+        (disk != null && disk >= 90);
+      map[s.id] = { highLoad, level: latest.level, load, memory, disk };
+    }
+    healthMap.value = map;
+    spatial.mergeHealthMap(map);
+  } catch {
+    // 巡检接口不可用或锁屏时静默保持无告警
+  }
+}
 const connLabels = {
   connected: "已连接",
   error: "连接异常",
@@ -92,7 +127,26 @@ const connLabels = {
 let statusTimer: number | undefined;
 let statusVersion = 0;
 
+function shallowEqualMap<T>(a: Record<string, T>, b: Record<string, T>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const v of a) {
+    if (!b.has(v)) return false;
+  }
+  return true;
+}
+
 async function refreshConnStatus() {
+  if (document.hidden) return;
   const version = ++statusVersion;
   try {
     const list = await api.sshStatus();
@@ -105,7 +159,9 @@ async function refreshConnStatus() {
     for (const id of connectFailures.keys()) {
       if (map[id] !== "connected") map[id] = "error";
     }
-    connMap.value = map;
+    if (!shallowEqualMap(connMap.value, map)) {
+      connMap.value = map;
+    }
   } catch {
     // 保险库锁定时由主窗口切换到锁屏。
   }
@@ -118,17 +174,76 @@ function connState(id: string) {
 
 function markConn(id: string, state: ConnState) {
   statusVersion++;
+  if (connMap.value[id] === state) return;
   connMap.value = { ...connMap.value, [id]: state };
 }
 
+let serversActive = false;
+
+function syncSpatialState() {
+  const statusMap: Record<string, GridConnState> = {};
+  for (const s of store.servers) {
+    statusMap[s.id] = connState(s.id);
+  }
+  spatial.groups = gridGroups.value;
+  if (!shallowEqualMap(spatial.connMap, statusMap)) {
+    spatial.connMap = statusMap;
+  }
+  spatial.selectedServerId = selectedServer.value?.id ?? null;
+  if (!sameStringSet(spatial.disconnectingIds, disconnectingIds)) {
+    spatial.disconnectingIds = new Set(disconnectingIds);
+  }
+  spatial.filterStatus = statusFilter.value;
+  spatial.filterKeyword = keyword.value;
+  if (serversActive) {
+    spatial.stageMode = viewMode.value === "room" && !firstServer.value && !spatial.webglFallback
+      ? "interactive"
+      : "ambient";
+  }
+}
+
+async function runPelicanInspect(serverId: string) {
+  if (spatial.patrolCheckingId) return;
+  const target = store.servers.find((s) => s.id === serverId);
+  if (!target || !target.allowAi) return;
+  spatial.patrolCheckingId = serverId;
+  try {
+    await healthApi.check([serverId]);
+    await refreshHealthSnapshots();
+    message.success(`鹈鹕已完成「${target.name}」健康检测`);
+  } catch (e) {
+    message.warning(`「${target.name}」检测未完成：${String(e)}`);
+  } finally {
+    if (spatial.patrolCheckingId === serverId) spatial.patrolCheckingId = null;
+  }
+}
+
 onActivated(() => {
+  serversActive = true;
+  registerSpatialHandlers({
+    onSelect: (id) => {
+      selectedKey.value = id;
+      spatial.inspectorOpen = true;
+    },
+    onConnect: (server) => { void connectRow(server); },
+    onDisconnect: (server) => { void disconnectRow(server); },
+    onCancelConnect: (server) => { void cancelConnect(server); },
+    onContextMenu: (e, server) => { onGridContextMenu(e, server); },
+    onCreateInGroup: (groupName) => { openCreate(groupName); },
+    onInspectServer: (id) => { void runPelicanInspect(id); },
+  });
   if (!savingLayout.value) void store.load();
   void refreshConnStatus();
+  void refreshHealthSnapshots();
+  syncSpatialState();
   statusTimer = window.setInterval(refreshConnStatus, 1500);
   window.addEventListener("focus", refreshConnStatus);
   document.addEventListener("visibilitychange", onVisibleRefresh);
 });
 onDeactivated(() => {
+  serversActive = false;
+  clearSpatialHandlers();
+  spatial.stageMode = "ambient";
   cancelDrag();
   closeServerMenu();
   statusVersion++;
@@ -195,6 +310,29 @@ const groupings = computed(() => {
   }
   return { groups, ungrouped };
 });
+
+const gridGroups = computed<GridGroup[]>(() => {
+  const { groups, ungrouped } = groupings.value;
+  const out: GridGroup[] = [];
+  const names = [...groups.keys()].sort((a, b) => a.localeCompare(b, "zh-CN"));
+  for (const name of names) {
+    out.push({ key: `g:${name}`, name, isUngrouped: false, servers: groups.get(name)! });
+  }
+  if (ungrouped.length || (!filtering.value && groups.size > 0 && viewMode.value === "tree")) {
+    out.push({ key: UNGROUPED_KEY, name: DEFAULT_GROUP, isUngrouped: true, servers: ungrouped });
+  }
+  return out;
+});
+
+const copiedPair = computed(() =>
+  selectedServer.value && copiedField.value
+    ? { id: selectedServer.value.id, field: copiedField.value }
+    : null,
+);
+function onGridContextMenu(e: MouseEvent, server: ServerConfig) {
+  selectedKey.value = server.id;
+  serverMenu.value = { id: server.id, x: e.clientX, y: e.clientY };
+}
 
 const treeData = computed<TreeOption[]>(() => {
   const { groups, ungrouped } = groupings.value;
@@ -300,6 +438,11 @@ const selectedKeys = computed<string[]>(() =>
   selectedKey.value ? [selectedKey.value] : []
 );
 const selectedServer = computed(() => store.servers.find((server) => server.id === selectedKey.value) ?? null);
+watch(
+  [gridGroups, connMap, () => connectingIds.size, () => disconnectingIds.size, () => selectedKey.value, viewMode, firstServer, () => spatial.webglFallback],
+  () => { syncSpatialState(); },
+  { deep: false },
+);
 const selectedGroup = computed(() => {
   if (!selectedKey.value) return null;
   const info = nodeInfo.value.get(selectedKey.value);
@@ -312,6 +455,7 @@ const selectedGroup = computed(() => {
 
 function onSelect(keys: string[]) {
   selectedKey.value = keys[0] ?? null;
+  if (keys[0]) spatial.inspectorOpen = true;
 }
 
 const expandedKeys = ref<string[]>([]);
@@ -331,10 +475,10 @@ watch(
   (nodes) => {
     const keys = nodes.map((n) => String(n.key));
     expandedKeys.value = keys.filter((key) => filtering.value || !collapsedGroups.has(key));
-    // 列表和详情共用同一筛选范围，操作按钮始终对应可见资产。
-    if (!selectedKey.value || !nodeInfo.value.has(selectedKey.value)) {
-      const first = nodes.find(node => node.children?.length)?.children?.[0];
-      selectedKey.value = first ? String(first.key) : null;
+    // 列表和详情共用同一筛选范围；初始进入不默认选中或展开首台服务器，仅在已选中项被过滤移除时清空。
+    if (selectedKey.value && !nodeInfo.value.has(selectedKey.value)) {
+      selectedKey.value = null;
+      spatial.inspectorOpen = false;
     }
   },
   { immediate: true }
@@ -346,7 +490,19 @@ async function revealServer(server: ServerConfig) {
   const key = group ? `g:${group}` : UNGROUPED_KEY;
   collapsedGroups.delete(key);
   selectedKey.value = server.id;
+  spatial.inspectorOpen = true;
   if (!expandedKeys.value.includes(key)) expandedKeys.value.push(key);
+  // 若当前处于单机架聚焦态，自动切到包含目标服务器的机架（含多机柜拆分键 #1/#2）
+  if (spatial.focusedGroupKey) {
+    const owner = gridGroups.value.find((g) => g.servers.some((s) => s.id === server.id));
+    if (owner) {
+      const idx = owner.servers.findIndex((s) => s.id === server.id);
+      const nextKey = owner.servers.length <= 6 ? owner.key : `${owner.key}#${Math.floor(idx / 6) + 1}`;
+      spatial.focusedGroupKey = nextKey;
+    } else {
+      spatial.focusedGroupKey = null;
+    }
+  }
   await nextTick();
   treeScroll.value?.querySelector(".n-tree-node--selected")?.scrollIntoView({ block: "nearest" });
   detailTitle.value?.focus({ preventScroll: true });
@@ -990,33 +1146,110 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page server-page">
+  <div class="page server-page" :class="{ 'is-room-mode': !firstServer && viewMode === 'room' && !spatial.webglFallback }">
     <div v-if="!firstServer" class="toolbar server-toolbar">
+      <n-button class="btn-add-server" type="primary" strong @click="openCreate()">
+        <template #icon><n-icon :component="AddOutline" /></template>新增服务器
+      </n-button>
       <div class="status-filters" role="group" aria-label="按连接状态筛选">
         <button v-for="option in statusOptions" :key="option.key" type="button"
           class="status-filter" :class="'filter-' + option.key" :aria-pressed="statusFilter === option.key"
           @click="statusFilter = option.key">
-          <n-icon v-if="option.key === 'all'" :component="LayersOutline" size="16" />
+          <n-icon v-if="option.key === 'all'" :component="LayersOutline" size="15" />
           <span v-else class="srv-dot" :class="`s-${option.key}`" aria-hidden="true" />
           <span>{{ option.label }}</span><strong>{{ option.count }}</strong>
         </button>
       </div>
       <div class="toolbar-spacer" />
-      <n-button :loading="store.loading" :disabled="savingLayout" @click="store.load()">
-        <template #icon><n-icon :component="RefreshOutline" /></template>
-        刷新
-      </n-button>
-      <n-button type="primary" strong @click="openCreate()">
-        <template #icon><n-icon :component="AddOutline" /></template>新增服务器
-      </n-button>
+      <n-input v-if="viewMode === 'room' && spatial.webglFallback" v-model:value="keyword" class="grid-search" placeholder="名称、地址或标签" clearable
+        :input-props="{ 'aria-label': '筛选服务器' }">
+        <template #prefix><n-icon :component="SearchOutline" /></template>
+      </n-input>
+      <div class="view-toggle" role="group" aria-label="切换视图">
+        <button type="button" :aria-pressed="viewMode === 'room'" aria-label="3D 机房" title="3D 机房" @click="setViewMode('room')">
+          <n-icon :component="CubeOutline" size="15" />
+        </button>
+        <button type="button" :aria-pressed="viewMode === 'tree'" aria-label="列表视图" title="列表视图" @click="setViewMode('tree')">
+          <n-icon :component="ListOutline" size="15" />
+        </button>
+      </div>
+      <button type="button" class="pill-refresh" :disabled="savingLayout || store.loading" @click="store.load()">
+        <n-icon :component="RefreshOutline" size="15" />
+        <span>刷新</span>
+      </button>
     </div>
 
-    <n-alert v-if="store.loadError" type="error" title="服务器列表加载失败">
+    <n-alert v-if="store.loadError" type="error" title="服务器列表加载失败" class="hud-alert">
       {{ store.loadError }}
     </n-alert>
 
-    <div class="servers-layout" :class="{ 'initial-layout': firstServer }">
-      <aside v-if="!firstServer" class="tree-pane" aria-label="服务器分组">
+    <div
+      class="servers-layout"
+      :class="{
+        'initial-layout': firstServer,
+        'room-layout': !firstServer && viewMode === 'room' && !spatial.webglFallback,
+        'grid-layout': !firstServer && viewMode === 'room' && spatial.webglFallback,
+        'inspector-closed': !firstServer && viewMode === 'room' && !spatial.inspectorOpen,
+      }"
+    >
+      <!-- WebGL 不可用时的 2D 光学网格优雅降级 -->
+      <section v-if="!firstServer && viewMode === 'room' && spatial.webglFallback" class="optical-grid-pane" aria-label="服务器光学网格">
+        <div v-if="filtering" class="tree-filter grid-filter-bar">
+          <span>匹配 {{ filteredServers.length }} 台</span>
+          <button type="button" @click="clearFilters">清除筛选</button>
+        </div>
+        <ServerOpticalGrid
+          v-if="gridGroups.length"
+          :groups="gridGroups"
+          :selected-id="selectedKey"
+          :conn-state="connState"
+          :disconnecting-ids="disconnectingIds"
+          :health-map="healthMap"
+          :copied="copiedPair"
+          @select="id => { selectedKey = id; spatial.inspectorOpen = true; }"
+          @connect="connectRow"
+          @disconnect="disconnectRow"
+          @cancel-connect="cancelConnect"
+          @exec="openExec"
+          @files="openFiles"
+          @copy="copyServerField"
+          @contextmenu="onGridContextMenu"
+        />
+        <n-empty v-else size="small" class="tree-empty"
+          :description="store.loading ? '正在加载服务器…' : store.loadError ? '请刷新重试' : filtering ? '没有匹配的服务器' : '还没有服务器'" />
+        <n-dropdown trigger="manual" placement="bottom-start" role="menu" aria-label="服务器右键菜单"
+          :show="serverMenu !== null" :x="serverMenu?.x ?? 0" :y="serverMenu?.y ?? 0" :options="serverMenuOptions"
+          :node-props="() => ({ role: 'menuitem' })"
+          @clickoutside="closeServerMenu" @update:show="closeServerMenu" @select="onServerMenuSelect" />
+      </section>
+
+      <!-- 3D 机房模式：左侧留空直透 WebGL 3D 舞台，仅保留右键菜单与空筛选提示 -->
+      <div v-else-if="!firstServer && viewMode === 'room'" class="room-stage-spacer">
+        <div v-if="filtering && !filteredServers.length" class="room-empty-hint">
+          <n-empty size="small" description="没有匹配的服务器">
+            <template #extra><n-button size="small" @click="clearFilters">清除筛选</n-button></template>
+          </n-empty>
+        </div>
+        <div v-else-if="!store.servers.length && store.loading" class="room-empty-hint">
+          <n-empty size="small" description="正在加载服务器…" />
+        </div>
+        <button
+          v-if="!spatial.inspectorOpen && selectedServer"
+          type="button"
+          class="inspector-restore-pill"
+          @click="spatial.inspectorOpen = true"
+        >
+          <n-icon :component="InformationCircleOutline" size="15" />
+          <span>展开详情</span>
+        </button>
+        <n-dropdown trigger="manual" placement="bottom-start" role="menu" aria-label="服务器右键菜单"
+          :show="serverMenu !== null" :x="serverMenu?.x ?? 0" :y="serverMenu?.y ?? 0" :options="serverMenuOptions"
+          :node-props="() => ({ role: 'menuitem' })"
+          @clickoutside="closeServerMenu" @update:show="closeServerMenu" @select="onServerMenuSelect" />
+      </div>
+
+      <!-- 传统列表模式（保留完整拖拽排序与分组管理） -->
+      <aside v-else-if="!firstServer" class="tree-pane" aria-label="服务器分组">
         <div class="tree-tools">
           <n-input v-model:value="keyword" placeholder="名称、地址或标签" clearable
             :input-props="{ 'aria-label': '筛选服务器' }">
@@ -1048,11 +1281,17 @@ onBeforeUnmount(() => {
         <div v-if="savingLayout" class="tree-foot" role="status">正在保存排序…</div>
       </aside>
 
-      <section ref="detailPane" class="detail-pane" aria-label="服务器详情">
+      <section
+        v-show="firstServer || viewMode === 'tree' || (spatial.inspectorOpen && Boolean(selectedServer || selectedGroup))"
+        ref="detailPane"
+        class="detail-pane"
+        :class="{ 'floating-inspector': !firstServer && viewMode === 'room' && !spatial.webglFallback }"
+        aria-label="服务器详情"
+      >
         <article v-if="selectedServer" class="detail-card">
-          <header class="asset-header">
-            <ServerRack class="asset-rack" :state="selectedConnState" />
-            <div class="detail-heading">
+          <header class="asset-header" :class="{ 'compact-header': viewMode === 'room' && !spatial.webglFallback }">
+            <ServerRack v-if="viewMode === 'tree' || spatial.webglFallback" class="asset-rack" :state="selectedConnState" />
+            <div class="detail-heading" :class="{ 'full-width': viewMode === 'room' && !spatial.webglFallback }">
               <div class="detail-name-row">
                 <h2 ref="detailTitle" tabindex="-1" class="detail-name">{{ selectedServer.name }}</h2>
                 <n-button quaternary size="tiny" class="copy-btn"
@@ -1066,6 +1305,16 @@ onBeforeUnmount(() => {
                     aria-hidden="true" @animationend="justConnected = null" />
                   {{ connLabels[selectedConnState] }}
                 </span>
+                <button
+                  v-if="viewMode === 'room'"
+                  type="button"
+                  class="inspector-close-btn"
+                  aria-label="收起详情面板"
+                  title="收起详情面板"
+                  @click="spatial.inspectorOpen = false"
+                >
+                  <n-icon :component="CloseOutline" size="15" />
+                </button>
               </div>
               <div class="addr-wrap">
                 <code>{{ selectedServer.host }}:{{ selectedServer.port }}</code>
@@ -1443,24 +1692,220 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.server-page { flex: 1; min-height: 0; }
-.server-toolbar { flex: none; }
+.server-page { flex: 1; min-height: 0; pointer-events: none; }
+.server-page.is-room-mode { gap: 12px; }
+.server-toolbar { flex: none; pointer-events: auto; gap: 8px; }
+.hud-alert { pointer-events: auto; }
 .toolbar-spacer { flex: 1; }
+
+/* 主按钮：冰蓝实心发光胶囊（严格还原参考图） */
+.btn-add-server {
+  border-radius: 10px !important;
+  height: 36px !important;
+  padding-inline: 14px !important;
+  background: linear-gradient(135deg, #86d8ff, #5bbcff) !important;
+  color: #061322 !important;
+  border: 1px solid rgba(205, 240, 255, 0.72) !important;
+  box-shadow: 0 0 22px -6px rgba(104, 198, 255, 0.78), 0 8px 20px -12px rgba(0, 0, 0, 0.85) !important;
+}
+.btn-add-server:hover {
+  background: linear-gradient(135deg, #a6e4ff, #74c7ff) !important;
+}
+
+/* 顶部独立磨砂筛选胶囊 */
 .inline-status, .status-filters, .status-filter { display: inline-flex; align-items: center; }
-.status-filters { gap: 5px; flex-wrap: wrap; }
+.status-filters { gap: 6px; flex-wrap: wrap; }
 .status-filter {
-  gap: 8px; border: 0; padding: 0 12px; min-height: 35px; border-radius: var(--radius-control);
-  font-size: 13px; background: transparent; color: var(--emphasis); cursor: pointer;
+  gap: 7px;
+  border: 1px solid rgba(148, 197, 255, 0.16);
+  padding: 0 12px;
+  min-height: 34px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  background: rgba(13, 23, 39, 0.66);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 8px 20px -14px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(210, 238, 255, 0.09);
+  color: #d3e1f4;
+  cursor: pointer;
+  transition: border-color 160ms ease, background 160ms ease, color 160ms ease, box-shadow 160ms ease;
 }
-.status-filter strong { font: 600 13px var(--mono); color: var(--muted); }
-.status-filter:hover { background: var(--surface); }
-.status-filter[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.status-filter[aria-pressed="true"] strong { color: inherit; }
-.servers-layout { display: grid; grid-template-columns: clamp(258px, 25vw, 340px) minmax(0, 1fr); gap: 16px; flex: 1; min-height: 0; }
+.status-filter strong { font: 600 12.5px var(--mono); color: #9eb4cf; }
+.status-filter:hover {
+  background: rgba(22, 38, 64, 0.8);
+  border-color: rgba(148, 197, 255, 0.36);
+}
+.status-filter[aria-pressed="true"] {
+  background: rgba(34, 82, 134, 0.44);
+  border-color: rgba(114, 208, 255, 0.68);
+  color: #eaf7ff;
+  font-weight: 600;
+  box-shadow: 0 0 18px -6px rgba(92, 200, 255, 0.56);
+}
+.status-filter[aria-pressed="true"] strong { color: #a5e3ff; }
+
+.pill-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 197, 255, 0.18);
+  background: rgba(13, 23, 39, 0.66);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  color: #d8e4f5;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 160ms ease, color 160ms ease, background 160ms ease;
+}
+.pill-refresh:hover:not(:disabled) {
+  border-color: rgba(108, 203, 255, 0.55);
+  color: #f4f9ff;
+  background: rgba(22, 38, 64, 0.82);
+}
+.pill-refresh:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.servers-layout {
+  display: grid;
+  grid-template-columns: clamp(258px, 25vw, 340px) minmax(0, 1fr);
+  gap: 16px;
+  flex: 1;
+  min-height: 0;
+  pointer-events: none;
+}
+.servers-layout > * { pointer-events: auto; }
+.servers-layout.room-layout {
+  grid-template-columns: minmax(0, 1fr) clamp(310px, 27vw, 372px);
+  align-items: start;
+}
+.servers-layout.grid-layout { grid-template-columns: minmax(0, 1.35fr) minmax(300px, 380px); }
+.servers-layout.room-layout.inspector-closed,
+.servers-layout.grid-layout.inspector-closed {
+  grid-template-columns: minmax(0, 1fr);
+}
 .servers-layout.initial-layout { grid-template-columns: minmax(0, 1fr); }
-.tree-pane, .detail-card, .detail-empty {
-  border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface);
+
+.room-stage-spacer {
+  position: relative;
+  min-height: 0;
+  height: 100%;
+  pointer-events: none;
 }
+.room-empty-hint {
+  position: absolute;
+  top: 42%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 20px 26px;
+  border-radius: 14px;
+  background: rgba(12, 22, 38, 0.78);
+  border: 1px solid rgba(148, 197, 255, 0.22);
+  backdrop-filter: blur(18px);
+  pointer-events: auto;
+}
+.inspector-restore-pill {
+  position: fixed;
+  right: 20px;
+  bottom: 54px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(108, 203, 255, 0.48);
+  background: rgba(13, 24, 42, 0.78);
+  backdrop-filter: blur(18px);
+  color: #e6f4ff;
+  font-size: 12.5px;
+  cursor: pointer;
+  pointer-events: auto;
+  box-shadow: 0 12px 26px -14px rgba(0, 0, 0, 0.86);
+}
+.inspector-restore-pill:hover {
+  border-color: rgba(124, 214, 255, 0.85);
+  background: rgba(20, 38, 66, 0.88);
+}
+
+.optical-grid-pane {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  border: 1px solid var(--line); border-radius: var(--radius-panel);
+  background: rgba(8, 15, 29, 0.42);
+  backdrop-filter: blur(14px);
+  padding: 12px 14px 0;
+  overflow: hidden;
+}
+.grid-filter-bar { padding: 0 4px 8px; flex: none; }
+.grid-search { width: 184px; }
+.view-toggle {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 10px;
+  background: rgba(13, 23, 39, 0.66);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(148, 197, 255, 0.18);
+}
+.view-toggle button {
+  width: 28px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+.view-toggle button:hover { color: var(--text); }
+.view-toggle button[aria-pressed="true"] {
+  background: rgba(108, 203, 255, 0.22);
+  color: #8ee0ff;
+  box-shadow: inset 0 0 0 1px rgba(114, 208, 255, 0.48);
+}
+.tree-pane, .detail-card, .detail-empty {
+  border: 1px solid rgba(148, 197, 255, 0.2);
+  border-radius: var(--radius-panel);
+  background: rgba(13, 23, 40, 0.74);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  box-shadow: 0 24px 52px -24px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(210, 238, 255, 0.16);
+}
+.detail-pane.floating-inspector {
+  max-height: calc(100% - 4px);
+  align-self: center;
+  margin-right: 2px;
+}
+.detail-pane.floating-inspector .detail-card {
+  min-height: 0;
+  background: linear-gradient(160deg, rgba(16, 28, 48, 0.78), rgba(10, 19, 34, 0.82));
+  border-color: rgba(136, 198, 255, 0.24);
+}
+.inspector-close-btn {
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #93abc7;
+  cursor: pointer;
+}
+.inspector-close-btn:hover {
+  background: rgba(148, 197, 255, 0.14);
+  color: #f1f5f9;
+}
+.asset-header.compact-header {
+  padding: 20px 20px 16px;
+  background: linear-gradient(135deg, rgba(28, 48, 78, 0.42), rgba(14, 24, 42, 0.18));
+}
+.detail-heading.full-width { width: 100%; }
 .tree-pane {
   display: flex; flex-direction: column; gap: 10px; min-height: 0; padding: 14px 8px 8px;
 }
@@ -1651,14 +2096,15 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 880px) {
   .servers-layout { grid-template-columns: minmax(215px, 34%) minmax(0, 1fr); }
+  .servers-layout.room-layout { grid-template-columns: minmax(0, 1fr) 292px; }
   .server-toolbar { gap: 6px; }
-  .status-filter { padding: 5px 7px; gap: 4px; }
+  .status-filter { padding: 0 8px; gap: 5px; font-size: 12px; }
 }
 @media (max-width: 700px) {
   .editor-grid { display: block; }
   .editor-wide { margin-top: 16px; }
   .server-page { flex: none; }
-  .servers-layout { grid-template-columns: minmax(0, 1fr); }
+  .servers-layout, .servers-layout.room-layout { grid-template-columns: minmax(0, 1fr); }
   .tree-pane { max-height: 36vh; }
   .detail-pane { overflow: visible; }
 }

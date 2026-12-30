@@ -88,7 +88,11 @@ export function reviewOutcome(value: string) {
   }
   const outcome = verdict === "review" && code === "low_risk_auto"
     ? { label: "低风险自动放行", type: "success" as const }
-    : reviewVerdict(verdict);
+    : verdict === "review" && code === "danger_only_auto"
+      ? { label: "仅高危策略·自动放行", type: "success" as const }
+      : verdict === "allow" && code === "ai_cleared"
+        ? { label: "AI 核验通过·自动放行", type: "success" as const }
+        : reviewVerdict(verdict);
   return { label: `${cached ? "审查缓存" : "AI 审查"} · ${outcome.label}`, type: outcome.type };
 }
 

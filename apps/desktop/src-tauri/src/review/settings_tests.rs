@@ -213,6 +213,7 @@ fn disabling_low_risk_approval_requires_current_consent() {
             SaveOptions {
                 saved_action: None,
                 low_risk_acknowledged: acknowledged,
+                ..Default::default()
             },
         )
     };
@@ -402,4 +403,50 @@ async fn public_configuration_is_checked_before_saving_or_sending() {
             .unwrap()
             .contains("fixture-sensitive-value"));
     }
+}
+
+#[test]
+fn danger_only_requires_explicit_acknowledgement_and_resets_on_reenable() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let vault = crate::vault::Vault::unlocked_for_test([7; 32]);
+    let guard = crate::guard::Guard::load(&store);
+    let reviewer = Reviewer::load(&store);
+    let mut cfg = ReviewConfig {
+        enabled: true,
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        model: "fixture".into(),
+        approval_threshold: Some(config::ApprovalThreshold::DangerousOnly),
+        low_risk_manual_approval: false,
+        ..Default::default()
+    };
+    let save = |cfg: ReviewConfig, ack: bool| {
+        reviewer.save_draft(
+            &store,
+            &vault,
+            &guard,
+            cfg,
+            KeyUpdate::Keep,
+            SaveOptions {
+                danger_only_acknowledged: ack,
+                ..Default::default()
+            },
+        )
+    };
+    let generation = || reviewer.approval_snapshot().0;
+    assert!(save(cfg.clone(), false).is_err(), "首次开启仅高危模式必须确认");
+    save(cfg.clone(), true).unwrap();
+    let active_gen = generation();
+    assert!(reviewer.danger_only_authorized(active_gen));
+    assert_eq!(
+        reviewer.config().effective_threshold(),
+        config::ApprovalThreshold::DangerousOnly
+    );
+    // 禁用再重新启用需重新确认
+    cfg.enabled = false;
+    save(cfg.clone(), false).unwrap();
+    assert!(!reviewer.danger_only_authorized(active_gen));
+    cfg.enabled = true;
+    assert!(save(cfg.clone(), false).is_err(), "重新启用时必须重新确认");
+    save(cfg.clone(), true).unwrap();
+    assert!(reviewer.danger_only_authorized(generation()));
 }

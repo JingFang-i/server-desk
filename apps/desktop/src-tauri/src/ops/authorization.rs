@@ -12,6 +12,7 @@ mod tests;
 pub(super) struct CommandAccess {
     pub once: bool,
     pub low_risk_generation: Option<u64>,
+    pub danger_only_generation: Option<u64>,
     pub grants: HashMap<String, Ticket>,
 }
 
@@ -235,14 +236,55 @@ pub(super) async fn authorize_command(
         Decision::NeedsApproval(raw) => Some(reason_label(raw, None)),
         _ => None,
     };
+    let (static_stage_status, static_stage_title, static_stage_summary) = match &decision {
+        Decision::Allow => ("passed", "静态规则通过", "未命中拦截或强制审批规则"),
+        Decision::Blocked(r) => ("blocked", "静态规则拦截", r.as_str()),
+        Decision::NeedsApproval(r) => (
+            "warn",
+            "静态规则需确认",
+            static_reason.as_deref().unwrap_or(r.as_str()),
+        ),
+    };
+    let contextual_rule = static_reason
+        .as_deref()
+        .is_some_and(crate::guard::is_contextual_approval_reason);
+    crate::task_trace::emit(
+        state,
+        "static_guard",
+        static_stage_status,
+        static_stage_title,
+        static_stage_summary,
+        Some(serde_json::json!({
+            "staticVerdict": match decision {
+                Decision::Allow => "allow",
+                Decision::NeedsApproval(_) => "approval",
+                Decision::Blocked(_) => "blocked",
+            },
+            "contextual": contextual_rule,
+            "reason": static_stage_summary,
+        })),
+    );
+    let review_cfg = state.reviewer.config();
+    let defer_for_danger_only = review_cfg.enabled
+        && review_cfg.effective_threshold()
+            == crate::review::config::ApprovalThreshold::DangerousOnly
+        && contextual_rule;
     let early = static_reason
         .as_ref()
-        .filter(|_| plan.as_ref().is_none_or(|p| p.existing.is_empty()));
+        .filter(|_| !defer_for_danger_only && plan.as_ref().is_none_or(|p| p.existing.is_empty()));
     let mut access = CommandAccess::default();
     let (reason, rx) = if let Some(reason) = early {
         let count = plan.as_ref().map_or(0, |p| p.missing.len());
         let rx = start_static_approval(
             state, tool, command, reason, ctx, server_id, label, &preview, count,
+        );
+        crate::task_trace::emit(
+            state,
+            "approval",
+            "running",
+            "等待人工审批",
+            reason,
+            Some(serde_json::json!({ "source": "static", "reason": reason })),
         );
         (reason.clone(), rx)
     } else {
@@ -255,6 +297,17 @@ pub(super) async fn authorize_command(
             }
             Decision::Allow => {
                 access.low_risk_generation = outcome.low_risk_generation;
+                access.danger_only_generation = outcome.danger_only_generation;
+                if static_reason.is_some() && access.danger_only_generation.is_some() {
+                    crate::task_trace::emit(
+                        state,
+                        "approval",
+                        "skipped",
+                        "AI 核验免审",
+                        "仅高危模式下 AI 确认安全，已跳过人工审批",
+                        Some(serde_json::json!({ "policyMode": "ai_cleared" })),
+                    );
+                }
                 return Ok(access);
             }
             Decision::NeedsApproval(reason) => {
@@ -280,6 +333,14 @@ pub(super) async fn authorize_command(
             }
             if p.missing.is_empty() {
                 p.apply(state, command, &mut access);
+                crate::task_trace::emit(
+                    state,
+                    "approval",
+                    "passed",
+                    "命中长期授权",
+                    "已复用本机保存的长期命令授权",
+                    Some(serde_json::json!({ "source": "grant" })),
+                );
                 return Ok(access);
             }
             if !p.existing.is_empty() {
@@ -304,6 +365,14 @@ pub(super) async fn authorize_command(
             note,
             preview,
             count,
+        );
+        crate::task_trace::emit(
+            state,
+            "approval",
+            "running",
+            "等待人工审批",
+            &reason,
+            Some(serde_json::json!({ "source": "review", "reason": reason })),
         );
         (reason, rx)
     };
@@ -348,6 +417,15 @@ pub(super) async fn authorize_command(
     };
     if let Err(error) = result {
         record(tool, error.status(false));
+        let rejected = error.status(false) == "rejected";
+        crate::task_trace::emit(
+            state,
+            "approval",
+            if rejected { "blocked" } else { "failed" },
+            if rejected { "人工已拒绝" } else { "审批未通过" },
+            error.message(),
+            Some(serde_json::json!({ "status": error.status(false) })),
+        );
         return Err(error);
     }
     if let Some(p) = plan {
@@ -356,6 +434,14 @@ pub(super) async fn authorize_command(
     record(
         shared::action::MCP_APPROVAL_GRANTED,
         if batch { "batch" } else { "ok" },
+    );
+    crate::task_trace::emit(
+        state,
+        "approval",
+        "passed",
+        "人工已批准",
+        if batch { "批量命令已获人工批准" } else { "命令已获人工批准" },
+        None,
     );
     Ok(access)
 }

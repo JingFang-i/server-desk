@@ -183,10 +183,32 @@ fn command_params(
     let approved = access.once;
     let grant = access.grants.get(&cfg.id).cloned();
     let low_risk_generation = access.low_risk_generation;
+    let danger_only_generation = access.danger_only_generation;
     guarded_params(state, cfg, move |guard, store, id| {
         if let Some(ticket) = &grant {
             let current = app.upgrade().ok_or_else(|| ToolError::rejected("应用已退出"))?;
             return ticket.check(&current, id, &command);
+        }
+        if let Some(generation) = danger_only_generation {
+            if !app.upgrade().is_some_and(|app| app.reviewer.danger_only_authorized(generation)) {
+                return Err(ToolError::rejected("仅高危转人工设置已变更，请重新提交"));
+            }
+            enforce_group(guard, store, id, false)?;
+            if crate::guard::has_dangerous_shell_pattern(&command) {
+                return Err(ToolError::rejected("命令包含危险或破坏性构造，已拒绝自动放行"));
+            }
+            return match guard.evaluate(&command) {
+                Decision::Blocked(reason) => Err(ToolError::rejected(format!("已拦截：{reason}"))),
+                Decision::NeedsApproval(reason)
+                    if crate::guard::is_contextual_approval_reason(&reason) =>
+                {
+                    Ok(())
+                }
+                Decision::NeedsApproval(_) => {
+                    Err(ToolError::rejected("当前规则要求人工审批，请重新提交"))
+                }
+                Decision::Allow => Ok(()),
+            };
         }
         if let Some(generation) = low_risk_generation {
             if !app.upgrade().is_some_and(|app| app.reviewer.low_risk_authorized(generation)) {
@@ -444,6 +466,14 @@ pub(crate) async fn run_template(
         .unwrap_or(Decision::Allow);
     let reason = read_approval_reason(state, cfg, path_decision)?;
     let approved = reason.is_some();
+    crate::task_trace::emit(
+        state,
+        "static_guard",
+        if approved { "warn" } else { "passed" },
+        if approved { "模板需人工确认" } else { "固定模板校验通过" },
+        reason.as_deref().unwrap_or("固定只读模板，跳过自由命令审批"),
+        Some(serde_json::json!({ "action": action })),
+    );
     if let Some(reason) = reason {
         request_approval(state, cfg, command, &reason, ApprovalPreview::default()).await?;
     }
@@ -557,10 +587,55 @@ pub async fn run_command(
         params = command_params(state, &cfg, &command, &access);
     }
 
+    if source == "ai" {
+        crate::task_trace::emit(
+            state,
+            "execute",
+            "running",
+            "远端执行中",
+            &format!("正在目标「{}」执行命令", cfg.name),
+            Some(serde_json::json!({ "server": cfg.name })),
+        );
+    }
     let result = state
         .ssh
         .exec(&state.store, &cfg.id, &params, &command, timeout)
         .await;
+    if source == "ai" {
+        match &result {
+            Ok(out) => {
+                let (st, title) = if out.timed_out {
+                    ("warn", "执行超时")
+                } else if out.status == shared::CommandOutcome::Succeeded.as_str() {
+                    ("passed", "执行完成")
+                } else {
+                    ("failed", "执行未成功")
+                };
+                crate::task_trace::emit(
+                    state,
+                    "execute",
+                    st,
+                    title,
+                    &format!("{} · 退出码 {}", out.status, out.exit_code.map_or("未知".into(), |c| c.to_string())),
+                    Some(serde_json::json!({
+                        "status": out.status,
+                        "exitCode": out.exit_code,
+                        "timedOut": out.timed_out,
+                    })),
+                );
+            }
+            Err(err) => {
+                crate::task_trace::emit(
+                    state,
+                    "execute",
+                    "failed",
+                    "执行失败",
+                    err.message(),
+                    Some(serde_json::json!({ "status": err.status(false) })),
+                );
+            }
+        }
+    }
     let action = if source == "ai" {
         shared::action::MCP_EXEC_COMMAND
     } else {
@@ -623,6 +698,14 @@ pub(crate) async fn request_approval(
         summary,
         kind,
     );
+    crate::task_trace::emit(
+        state,
+        "approval",
+        "running",
+        "等待人工审批",
+        kind,
+        Some(serde_json::json!({ "reason": kind })),
+    );
     let result = match await_approval(rx).await {
         Ok(Reply::Once(true)) => Ok(()),
         Ok(_) => Err(ToolError::rejected("该操作仅允许单次批准")),
@@ -631,9 +714,19 @@ pub(crate) async fn request_approval(
     if let Err(error) = result {
         audit(state, "ai", Some(&cfg.id), shared::action::MCP_APPROVAL_REQUESTED,
             summary, error.status(false));
+        let rejected = error.status(false) == "rejected";
+        crate::task_trace::emit(
+            state,
+            "approval",
+            if rejected { "blocked" } else { "failed" },
+            if rejected { "人工已拒绝" } else { "审批未通过" },
+            error.message(),
+            Some(serde_json::json!({ "status": error.status(false) })),
+        );
         return Err(error);
     }
     audit(state, "ai", Some(&cfg.id), shared::action::MCP_APPROVAL_GRANTED, summary, "ok");
+    crate::task_trace::emit(state, "approval", "passed", "人工已批准", "操作已获单次批准", None);
     Ok(())
 }
 
@@ -896,6 +989,14 @@ pub async fn remote_read_file(
     let action = if source == "ai" { shared::action::MCP_READ_FILE } else { "sftp_read" };
     let (path, params) = if source == "ai" {
         let (target, params) = approved_read(state, &cfg, path).await?;
+        crate::task_trace::emit(
+            state,
+            "execute",
+            "running",
+            "读取远端文件",
+            &format!("正在读取 {}", target.canonical),
+            Some(serde_json::json!({ "server": cfg.name })),
+        );
         (target.canonical, params)
     } else {
         (path.to_owned(), conn_params(&cfg))
@@ -987,6 +1088,14 @@ pub async fn remote_write_file(
         backup_note = backup_before_overwrite(
             state, &cfg, &params, &target, original.as_deref(), shared::action::MCP_WRITE_FILE,
         ).await?;
+        crate::task_trace::emit(
+            state,
+            "execute",
+            "running",
+            "写入远端文件",
+            &format!("正在写入 {}", target.canonical),
+            Some(serde_json::json!({ "server": cfg.name })),
+        );
         (target.canonical, params)
     } else {
         (path.to_owned(), conn_params(&cfg))
@@ -1535,11 +1644,22 @@ pub async fn exec_batch(
     let access = Arc::new(access);
     let batch_session = current_session();
     let call = crate::ipc::current_call();
+    let total_targets = rows.len();
+    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    crate::task_trace::emit(
+        state,
+        "execute",
+        "running",
+        "批量执行中",
+        &format!("0 / {total_targets} 台已完成"),
+        Some(serde_json::json!({ "total": total_targets, "completed": 0 })),
+    );
     let mut handles = Vec::new();
     for r in rows {
         let access = Arc::clone(&access);
         let st = state.clone();
         let sem = sem.clone();
+        let completed = Arc::clone(&completed);
         let cmd = command.clone();
         handles.push(tokio::spawn(crate::ipc::with_call(call.clone(), with_session(batch_session.clone(), async move {
             // 真·并发上限：拿到许可才发起远程操作，并持有到该台服务器执行结束。
@@ -1561,6 +1681,12 @@ pub async fn exec_batch(
                 entry["ok"] = serde_json::json!(false);
                 entry["error"] = serde_json::json!("未开放 AI 操作（allowAi=false）");
                 audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, "blocked:not_allow_ai");
+                let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                crate::task_trace::emit(
+                    &st, "execute", "running", "批量执行中",
+                    &format!("{done} / {total_targets} 台已完成"),
+                    Some(serde_json::json!({ "total": total_targets, "completed": done })),
+                );
                 return entry;
             }
             let cfg = match load_server_config(&st, &r.id) {
@@ -1571,6 +1697,12 @@ pub async fn exec_batch(
                     entry["ok"] = serde_json::json!(false);
                     entry["error"] = serde_json::json!(display_text(&st, error.message()));
                     audit(&st, "ai", Some(&r.id), shared::action::MCP_EXEC_BATCH, &cmd, error.status(false));
+                    let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    crate::task_trace::emit(
+                        &st, "execute", "running", "批量执行中",
+                        &format!("{done} / {total_targets} 台已完成"),
+                        Some(serde_json::json!({ "total": total_targets, "completed": done })),
+                    );
                     return entry;
                 }
             };
@@ -1603,6 +1735,12 @@ pub async fn exec_batch(
                     entry["error"] = serde_json::json!(truncate(&display_text(&st, e.message()), crate::text::ERROR_MAX));
                 }
             }
+            let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            crate::task_trace::emit(
+                &st, "execute", "running", "批量执行中",
+                &format!("{done} / {total_targets} 台已完成"),
+                Some(serde_json::json!({ "total": total_targets, "completed": done })),
+            );
             entry
         }))));
     }
@@ -1619,6 +1757,21 @@ pub async fn exec_batch(
     }
 
     let ok_count = results.iter().filter(|r| r["ok"] == serde_json::json!(true)).count();
+    let batch_status = if ok_count == results.len() {
+        "passed"
+    } else if ok_count > 0 {
+        "warn"
+    } else {
+        "failed"
+    };
+    crate::task_trace::emit(
+        state,
+        "execute",
+        batch_status,
+        "批量执行完成",
+        &format!("成功 {ok_count} / {} 台", results.len()),
+        Some(serde_json::json!({ "total": results.len(), "completed": results.len(), "ok": ok_count })),
+    );
     audit_named(
         state, "ai", None, &batch_label, shared::action::MCP_EXEC_BATCH, &command,
         &format!("done ok={ok_count}/{}", results.len()),

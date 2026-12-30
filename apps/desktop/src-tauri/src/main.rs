@@ -22,15 +22,14 @@ mod review;
 mod ssh;
 mod state;
 mod store;
+mod task_trace;
 mod text;
 mod tool_error;
 mod vault;
 mod workbench;
 
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 use tauri::menu::SubmenuBuilder;
-#[cfg(not(any(target_os = "macos", windows)))]
-use tauri::menu::PredefinedMenuItem;
 #[cfg(not(windows))]
 use tauri::menu::MenuBuilder;
 #[cfg(not(windows))]
@@ -184,10 +183,13 @@ fn main() {
                     let quit_item = MenuItem::with_id(
                         app, "menu-quit", "退出 ServerDesk", true, Some("Ctrl+Q"),
                     )?;
-                    let sep_item = PredefinedMenuItem::separator(app)?;
-                    let menu = MenuBuilder::new(app)
-                        .items(&[&check_item, &lock_item, &sep_item, &quit_item])
+                    let app_menu = SubmenuBuilder::new(app, "ServerDesk")
+                        .item(&check_item)
+                        .item(&lock_item)
+                        .separator()
+                        .item(&quit_item)
                         .build()?;
+                    let menu = MenuBuilder::new(app).item(&app_menu).build()?;
                     main.set_menu(menu)?;
                 }
             }
@@ -416,6 +418,7 @@ fn main() {
             commands::ai_review_save,
             commands::ai_review_test,
             commands::ai_review_recent,
+            commands::ai_review_by_request,
             // 悬浮窗 ↔ 主窗口
             float::show_main_window,
             float::panel::toggle_float_panel,
@@ -432,6 +435,8 @@ fn main() {
             float::set_float_preferences,
             float::get_float_enabled,
             float::set_float_enabled,
+            #[cfg(target_os = "linux")]
+            notify::chime::play_pelican_sound,
             // 审批
             notify::take_notification_page,
             notify::approval_notification_permission,
